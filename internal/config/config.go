@@ -1,0 +1,194 @@
+// Package config loads ~/.config/norman/config.yaml and resolves the ledger and state paths.
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/goccy/go-yaml"
+)
+
+type Duration time.Duration
+
+func (d *Duration) UnmarshalYAML(unmarshal func(any) error) error {
+	var s string
+	if err := unmarshal(&s); err != nil {
+		return err
+	}
+	v, err := ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+func (d Duration) MarshalYAML() (any, error) { return FormatDuration(time.Duration(d)), nil }
+
+// ParseDuration accepts Go durations plus a "d" (day) suffix, as used in workflows ("7d", "30d").
+func ParseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if strings.HasSuffix(s, "d") {
+		var n float64
+		if _, err := fmt.Sscanf(strings.TrimSuffix(s, "d"), "%g", &n); err != nil {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(n * float64(24*time.Hour)), nil
+	}
+	return time.ParseDuration(s)
+}
+
+func FormatDuration(d time.Duration) string {
+	switch {
+	case d == 0:
+		return "0s"
+	case d%(24*time.Hour) == 0:
+		return fmt.Sprintf("%dd", d/(24*time.Hour))
+	case d%time.Hour == 0:
+		return fmt.Sprintf("%dh", d/time.Hour)
+	case d%time.Minute == 0:
+		return fmt.Sprintf("%dm", d/time.Minute)
+	}
+	return d.String()
+}
+
+type Config struct {
+	Ledger string `yaml:"ledger,omitempty"`
+	Herdr  struct {
+		Session string `yaml:"session"`
+	} `yaml:"herdr"`
+	Limits struct {
+		Concurrency int `yaml:"concurrency"`
+		StepsPerJob int `yaml:"steps_per_job"`
+		IssueDepth  int `yaml:"issue_depth"`
+	} `yaml:"limits"`
+	Timeouts struct {
+		Agent   Duration `yaml:"agent"`
+		Command Duration `yaml:"command"`
+		Poll    Duration `yaml:"poll"`
+		// NoResult is how long an agent may sit idle without a valid result.json before the
+		// human is asked.
+		NoResult Duration `yaml:"no_result"`
+	} `yaml:"timeouts"`
+	Wait struct {
+		IdleReturn Duration `yaml:"idle_return"`
+	} `yaml:"wait"`
+}
+
+func Default() *Config {
+	c := &Config{}
+	c.Herdr.Session = "default"
+	c.Limits.Concurrency = 2
+	c.Limits.StepsPerJob = 100
+	c.Limits.IssueDepth = 3
+	c.Timeouts.Agent = Duration(60 * time.Minute)
+	c.Timeouts.Command = Duration(30 * time.Minute)
+	c.Timeouts.Poll = Duration(7 * 24 * time.Hour)
+	c.Timeouts.NoResult = Duration(10 * time.Minute)
+	c.Wait.IdleReturn = Duration(10 * time.Minute)
+	return c
+}
+
+// Dir honors XDG_CONFIG_HOME so tests and alternative setups never touch the real ~/.config.
+func Dir() (string, error) {
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
+		return filepath.Join(x, "norman"), nil
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(h, ".config", "norman"), nil
+}
+
+func Path() (string, error) {
+	d, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(d, "config.yaml"), nil
+}
+
+// Load reads the config file; a missing file yields the defaults.
+func Load() (*Config, error) {
+	c := Default()
+	p, err := Path()
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return c, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := yaml.Unmarshal(b, c); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	return c, nil
+}
+
+// SetLedger writes the ledger path into the config file, keeping the other keys.
+func SetLedger(path string) error {
+	p, err := Path()
+	if err != nil {
+		return err
+	}
+	c, err := Load()
+	if err != nil {
+		return err
+	}
+	c.Ledger = path
+	b, err := yaml.Marshal(c)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, b, 0o644)
+}
+
+func ExpandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(h, strings.TrimPrefix(p, "~"))
+		}
+	}
+	return p
+}
+
+// StateBase honors XDG_STATE_HOME. Tests point it at a short directory because macOS limits
+// Unix socket paths to 104 bytes, which t.TempDir() paths can exceed.
+func StateBase() (string, error) {
+	if x := os.Getenv("XDG_STATE_HOME"); x != "" {
+		return filepath.Join(x, "norman"), nil
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(h, ".local", "state", "norman"), nil
+}
+
+// LedgerHash is derived from the absolute path; the path itself is not used as a directory
+// name so that the socket path stays within the macOS limit.
+func LedgerHash(absLedger string) string {
+	sum := sha256.Sum256([]byte(absLedger))
+	return hex.EncodeToString(sum[:])[:12]
+}
+
+func StateDir(absLedger string) (string, error) {
+	b, err := StateBase()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(b, LedgerHash(absLedger)), nil
+}

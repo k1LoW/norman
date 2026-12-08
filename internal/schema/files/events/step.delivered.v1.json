@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "step.delivered v1 data",
+  "type": "object",
+  "required": [
+    "seq",
+    "attempt"
+  ],
+  "properties": {
+    "seq": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "attempt": {
+      "type": "string"
+    },
+    "pane": {
+      "type": "string"
+    },
+    "launched": {
+      "type": "boolean"
+    },
+    "kind": {
+      "enum": [
+        "launch",
+        "prompt",
+        "answer",
+        "askback",
+        "retry",
+        "resume",
+        "command"
+      ]
+    }
+  }
+}

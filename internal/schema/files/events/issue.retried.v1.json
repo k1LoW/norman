@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "issue.retried v1 data",
+  "type": "object",
+  "properties": {"workflow_rev": {"type": "string"}}
+}

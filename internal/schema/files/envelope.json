@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "norman event envelope",
+  "type": "object",
+  "required": ["type", "version", "id", "job", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "type": {"type": "string"},
+    "version": {"type": "integer", "minimum": 1},
+    "id": {"type": "string", "format": "uuid"},
+    "job": {"type": "string", "format": "uuid"},
+    "subject": {"type": "string"},
+    "data": {"type": "object"}
+  }
+}

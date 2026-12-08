@@ -1,0 +1,585 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/k1LoW/norman/internal/config"
+	"github.com/k1LoW/norman/internal/gitx"
+	"github.com/k1LoW/norman/internal/herdr"
+	"github.com/k1LoW/norman/internal/hooks"
+	"github.com/k1LoW/norman/internal/job"
+	"github.com/k1LoW/norman/internal/ledger"
+	"github.com/k1LoW/norman/internal/ops"
+)
+
+type env struct {
+	t     *testing.T
+	ctx   context.Context
+	l     *ledger.Ledger
+	fake  *herdr.Fake
+	srv   *Server
+	state string
+	// reply decides what the fake claude writes for a prompt.
+	reply func(dir, prompt string) any
+}
+
+var resultPathRe = regexp.MustCompile(`(/\S+)/result\.json`)
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	ctx := context.Background()
+	l, err := ledger.Init(ctx, filepath.Join(t.TempDir(), "ledger.git"), "/bin/true", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{t: t, ctx: ctx, l: l, fake: herdr.NewFake(), state: t.TempDir()}
+	e.fake.OnPrompt = func(p *herdr.FakePane, text string) {
+		m := resultPathRe.FindStringSubmatch(text)
+		if m == nil || e.reply == nil {
+			return
+		}
+		r := e.reply(m[1], text)
+		if r == nil {
+			return
+		}
+		b, _ := json.Marshal(r)
+		_ = os.WriteFile(filepath.Join(m[1], "result.json"), b, 0o644)
+		p.Status = herdr.StatusIdle
+	}
+	e.fake.OnRun = func(p *herdr.FakePane, text string) {
+		out, err := exec.Command("bash", "-c", text).CombinedOutput()
+		if err != nil {
+			t.Logf("run %q: %v %s", text, err, out)
+		}
+	}
+	cfg := config.Default()
+	log := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	e.srv = New(l, cfg, e.state, "/bin/true", e.fake, log)
+	e.srv.Grace = 0
+	e.srv.NoResult = 0
+	e.srv.started = time.Now()
+	return e
+}
+
+// push writes files to main as a human push would.
+func (e *env) push(files map[string]string) {
+	e.t.Helper()
+	_, err := e.l.Commit(e.ctx, ledger.MainRef, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+		for p, c := range files {
+			tx.Put(p, []byte(c))
+		}
+		tx.SetMessage("add workflow\n")
+		return nil
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *env) file(workflow, subject string) string {
+	e.t.Helper()
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: workflow, Subject: subject, Body: "please"})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return is.ID
+}
+
+// passes runs reconcile passes; each pass takes at most one outward action per job, so tests
+// run several.
+func (e *env) passes(n int) {
+	for range n * 3 {
+		e.srv.Pass(e.ctx)
+	}
+}
+
+func (e *env) state_(id string) string {
+	is, _, err := e.l.Current(e.ctx, id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return is.State
+}
+
+const flow = `
+import { s, type Workflow } from "norman";
+export default function (w: Workflow) {
+  const r = w.agent({ label: "count", prompt: "count things", outputs: s.object({ n: s.int() }) });
+  const c = w.command(["echo", "{\"n\":" + r.outputs.n + "}"]);
+  const ans = w.ask("ship it?", ["yes", "no"]);
+  if (ans !== "yes") return;
+  w.poll(["echo", "{\"state\":\"MERGED\"}"], { every: "1m", timeout: "1h", state: "review", until: (o: { state: string }) => o.state === "MERGED" });
+  w.command(["echo", String((c.outputs as { n: number }).n)]);
+}
+`
+
+func TestEndToEnd(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/flow/main.ts": flow})
+	e.reply = func(dir, prompt string) any {
+		return map[string]any{"status": "succeeded", "summary": "counted", "outputs": map[string]any{"n": 3}}
+	}
+	id := e.file("flow", "o/r#7")
+	e.passes(3)
+	if got := e.state_(id); got != ledger.StateWaiting {
+		e.dump(id)
+		t.Fatalf("want waiting on ask, got %s", got)
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	if len(v.Issue.Panes) != 2 || v.Issue.Tab == "" || len(v.Issue.Sessions) != 1 {
+		t.Fatalf("panes/tab/sessions not recorded: %+v", v.Issue)
+	}
+	// The agent's result and the command's result are in the ledger, logs are not.
+	head, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id))
+	if ok, _ := e.l.Repo.Exists(e.ctx, head, "jobs/"+id+"/steps/0/result.json"); !ok {
+		t.Fatal("agent result.json not committed")
+	}
+	if ok, _ := e.l.Repo.Exists(e.ctx, head, "jobs/"+id+"/steps/1/stdout.log"); ok {
+		t.Fatal("logs must not be committed")
+	}
+	var cmdRes CommandResult
+	b, _, _ := e.l.Repo.ReadFile(e.ctx, head, "jobs/"+id+"/steps/1/result.json")
+	_ = json.Unmarshal(b, &cmdRes)
+	var outs struct{ N int }
+	_ = json.Unmarshal(cmdRes.Outputs, &outs)
+	if cmdRes.ExitCode != 0 || outs.N != 3 {
+		t.Fatalf("command result: %s", b)
+	}
+	qs := v.OpenQuestions()
+	if len(qs) != 1 {
+		t.Fatalf("questions: %+v", qs)
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "yes"); err == nil {
+		// fine
+	} else {
+		t.Fatal(err)
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "no"); err == nil {
+		t.Fatal("second answer must be refused")
+	}
+	e.passes(4)
+	if got := e.state_(id); got != ledger.StateDone {
+		v, _ := job.Load(e.ctx, e.l, id)
+		var kinds []string
+		for _, s := range v.Steps {
+			kinds = append(kinds, s.Kind)
+		}
+		t.Fatalf("want done, got %s steps=%v", got, kinds)
+	}
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha != "" {
+		t.Fatal("job branch should be merged and deleted")
+	}
+	main, _ := e.l.Repo.Resolve(e.ctx, ledger.MainRef)
+	is, err := e.l.IssueAt(e.ctx, main, id)
+	if err != nil || !strings.HasPrefix(is.Path, "issues/done/") || len(is.Panes) != 0 {
+		t.Fatalf("archived issue: %+v %v", is, err)
+	}
+	ref, _ := ledger.SubjectClaimRef("flow", "o/r#7")
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ref); sha != "" {
+		t.Fatal("subject claim must be released")
+	}
+	calls, _ := e.fake.Snapshot()
+	closed := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, "pane.close") {
+			closed++
+		}
+	}
+	if closed != 2 {
+		t.Fatalf("panes not closed: %v", calls)
+	}
+}
+
+func TestNeedsHumanAndAskBack(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		switch turn {
+		case 1:
+			return map[string]any{"status": "needs_human", "summary": "?", "questions": []any{
+				map[string]any{"question": "which way?", "options": []any{map[string]any{"label": "A", "recommended": true}, map[string]any{"label": "B"}}},
+			}}
+		case 2:
+			if !strings.Contains(prompt, "聞き返し") {
+				t.Errorf("turn 2 should be the ask-back: %s", prompt)
+			}
+			return map[string]any{"status": "needs_human", "summary": "?", "questions": []any{map[string]any{"question": "A or B, now with facts?"}}}
+		default:
+			if !strings.Contains(prompt, "B") {
+				t.Errorf("answer prompt lacks the answer: %s", prompt)
+			}
+			return map[string]any{"status": "succeeded", "summary": "done"}
+		}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateWaiting {
+		t.Fatalf("want waiting, got %s", e.state_(id))
+	}
+	if err := ops.AskBack(e.ctx, e.l, id, "q1", "why A?"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	v, _ := job.Load(e.ctx, e.l, id)
+	open := v.OpenQuestions()
+	if len(open) != 1 || open[0].QID != "q2" || !v.Question("q1").Replaced {
+		e.dump(id)
+		t.Fatalf("ask-back should replace q1 with q2: %+v", open)
+	}
+	if !strings.Contains(v.Issue.Body, "聞き返しで置き換え") || !strings.Contains(v.Issue.Body, "聞き返し: why A?") {
+		t.Fatalf("body:\n%s", v.Issue.Body)
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, "q2", "B"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if e.state_(id) != ledger.StateDone {
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if turn != 3 {
+		t.Fatalf("claude turns: %d", turn)
+	}
+	// The needs_human results were moved aside before each delivery.
+	if _, err := os.Stat(filepath.Join(e.state, "jobs", id, "steps", "0", "result.1.json")); err != nil {
+		t.Fatal("result.json was not archived")
+	}
+}
+
+func TestStepFailureFailsJobAndRetry(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/f/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.command(["true"]);
+  w.command(["sh", "-c", "test -e " + String(w.params.flag)]);
+}`})
+	flag := filepath.Join(t.TempDir(), "flag")
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "f", Params: map[string]any{"flag": flag}, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if e.state_(is.ID) != ledger.StateFailed {
+		t.Fatalf("want failed, got %s", e.state_(is.ID))
+	}
+	_ = os.WriteFile(flag, nil, 0o644)
+	if err := ops.Retry(e.ctx, e.l, is.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if e.state_(is.ID) != ledger.StateDone {
+		e.dump(is.ID)
+		t.Fatalf("want done after retry, got %s", e.state_(is.ID))
+	}
+	evs, _ := e.l.JobEvents(e.ctx, is.ID)
+	started := 0
+	for _, ev := range evs {
+		if ev.Type == ledger.EvStepStarted {
+			started++
+		}
+	}
+	if started != 3 {
+		t.Fatalf("the succeeded step must come from the record, not run again: %d step.started", started)
+	}
+}
+
+func TestAskHookAndStopHook(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	e.reply = func(dir, prompt string) any { return nil } // claude keeps working
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	sid := v.Issue.Sessions[0]
+
+	var out bytes.Buffer
+	in := `{"session_id":"` + sid + `","stop_hook_active":false}`
+	if err := hooks.Stop(e.ctx, e.l, e.state, strings.NewReader(in), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"decision":"block"`) {
+		t.Fatalf("stop without result must block: %s", out.String())
+	}
+
+	out.Reset()
+	ask := `{"session_id":"` + sid + `","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"merge?","header":"merge","options":[{"label":"yes","description":"go"},{"label":"no"}],"multiSelect":false}]}}`
+	changed, err := hooks.Ask(e.ctx, e.l, e.state, strings.NewReader(ask), &out)
+	if err != nil || !changed || !strings.Contains(out.String(), `"permissionDecision":"deny"`) {
+		t.Fatalf("ask hook: %v %v %s", changed, err, out.String())
+	}
+	if e.state_(id) != ledger.StateWaiting {
+		t.Fatal("ask hook should put the issue in waiting")
+	}
+	// Right after the takeover the stop must pass, or claude asks the same question again.
+	out.Reset()
+	if err := hooks.Stop(e.ctx, e.l, e.state, strings.NewReader(in), &out); err != nil || out.Len() != 0 {
+		t.Fatalf("stop after takeover must pass: %v %s", err, out.String())
+	}
+	// The server leaves a waiting agent alone.
+	for _, p := range e.fake.Panes {
+		p.Status = herdr.StatusIdle
+	}
+	e.passes(2)
+	v, _ = job.Load(e.ctx, e.l, id)
+	if len(v.Questions) != 1 {
+		t.Fatalf("the idle agent must not be turned into another question: %d", len(v.Questions))
+	}
+}
+
+func TestResumeWhenClaudeIsGone(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	e.reply = func(dir, prompt string) any { return nil }
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	pane := v.Issue.Panes[0]
+	sid := v.Issue.Sessions[0]
+	e.fake.ExitAgent(pane)
+	// A new server (as after a restart) picks the job up.
+	e.srv = New(e.l, config.Default(), e.state, "/bin/true", e.fake, e.srv.Log)
+	e.srv.Grace = 0
+	e.srv.NoResult = 0
+	e.passes(1)
+	v, _ = job.Load(e.ctx, e.l, id)
+	if len(v.Issue.Panes) != 2 {
+		t.Fatalf("resume should open a new pane: %v", v.Issue.Panes)
+	}
+	np := e.fake.Panes[v.Issue.Panes[1]]
+	if np == nil || len(np.Args) < 2 || np.Args[0] != "--resume" || np.Args[1] != sid {
+		t.Fatalf("expected claude --resume %s, got %+v", sid, np)
+	}
+}
+
+var _ = gitx.ZeroSHA
+
+func (e *env) dump(id string) {
+	evs, _ := e.l.JobEvents(e.ctx, id)
+	for _, ev := range evs {
+		e.t.Logf("%s %s", ev.Type, string(ev.Data))
+	}
+	is, _, _ := e.l.Current(e.ctx, id)
+	b, _ := is.Marshal()
+	e.t.Logf("%s", b)
+}
+
+const oneAgent = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work", timeout: "1h" }); }`
+
+func TestBlockedBecomesQuestion(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.fake.OnStart = func(p *herdr.FakePane, _ []string) {
+		p.Status, p.Screen = herdr.StatusBlocked, "Do you trust the files in this folder?"
+	}
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	qs := v.OpenQuestions()
+	if v.Issue.State != ledger.StateWaiting || len(qs) != 1 || qs[0].Source != "blocked" || !strings.Contains(qs[0].Question.Question, "trust") {
+		e.dump(id)
+		t.Fatalf("blocked must become a question")
+	}
+	if len(v.Issue.Panes) != 1 {
+		t.Fatalf("one pane expected: %v", v.Issue.Panes)
+	}
+}
+
+func TestStartFailureDoesNotLeakPanes(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.fake.StartErr = &herdr.APIError{Method: "agent.start", Code: "spawn_failed", Message: "boom"}
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateFailed {
+		e.dump(id)
+		t.Fatalf("want failed, got %s", e.state_(id))
+	}
+	calls, _ := e.fake.Snapshot()
+	starts := 0
+	for _, c := range calls {
+		if strings.HasPrefix(c, "agent.start") {
+			starts++
+		}
+	}
+	if starts != 1 {
+		t.Fatalf("claude was started %d times", starts)
+	}
+}
+
+func TestAgentTimeout(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil } // working forever
+	id := e.file("one", "")
+	e.passes(2)
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	e.passes(1)
+	e.srv.Now = func() time.Time { return now.Add(2*time.Hour + 5*time.Second) }
+	e.passes(2)
+	if e.state_(id) != ledger.StateFailed {
+		e.dump(id)
+		t.Fatalf("want failed, got %s", e.state_(id))
+	}
+	calls, _ := e.fake.Snapshot()
+	joined := strings.Join(calls, "\n")
+	if !strings.Contains(joined, "[esc]") || !strings.Contains(joined, "[ctrl+c]") {
+		t.Fatalf("timeout must send esc then ctrl+c: %v", calls)
+	}
+}
+
+func TestIdleWithoutResultWaitsBeforeAsking(t *testing.T) {
+	e := newEnv(t)
+	e.srv.NoResult = 10 * time.Minute
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	id := e.file("one", "")
+	e.passes(2)
+	v, err := job.Load(e.ctx, e.l, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pane := v.Issue.Panes[0]
+	e.fake.SetStatus(pane, herdr.StatusWorking)
+	e.passes(1)
+	// claude ended its turn while background work it started was still running.
+	e.fake.SetStatus(pane, herdr.StatusIdle)
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now }
+	e.passes(1)
+	e.srv.Now = func() time.Time { return now.Add(5 * time.Minute) }
+	e.passes(1)
+	if e.state_(id) != ledger.StateRunning {
+		e.dump(id)
+		t.Fatalf("an idle agent must be given time before the human is asked, got %s", e.state_(id))
+	}
+	e.srv.Now = func() time.Time { return now.Add(11 * time.Minute) }
+	e.passes(1)
+	if e.state_(id) != ledger.StateWaiting {
+		e.dump(id)
+		t.Fatalf("want waiting after the no-result timeout, got %s", e.state_(id))
+	}
+}
+
+func TestStartRetriesWhileShellStarts(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }
+	e.fake.StartBusy = 2
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+}
+
+func TestUndetectedAgentRightAfterStartIsNotResumed(t *testing.T) {
+	e := newEnv(t)
+	e.srv.Grace = 20 * time.Second
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.fake.Undetected = true
+	e.file("one", "")
+	e.passes(2)
+	calls, _ := e.fake.Snapshot()
+	if n := strings.Count(strings.Join(calls, "\n"), "agent.start"); n != 1 {
+		t.Fatalf("an agent still being detected must not be resumed, agent.start called %d times: %v", n, calls)
+	}
+}
+
+func TestStopRunningJob(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	id := e.file("one", "")
+	e.passes(2)
+	if err := ops.Stop(e.ctx, e.l, id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(1)
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha != "" {
+		t.Fatal("canceled job branch must be merged")
+	}
+	if e.state_(id) != ledger.StateCanceled {
+		t.Fatalf("want canceled, got %s", e.state_(id))
+	}
+	calls, _ := e.fake.Snapshot()
+	if !strings.Contains(strings.Join(calls, "\n"), "[ctrl+c]") {
+		t.Fatalf("stop must interrupt the agent: %v", calls)
+	}
+	is, _, _ := e.l.Current(e.ctx, id)
+	if len(is.Panes) != 1 {
+		t.Fatal("panes are kept after stop")
+	}
+}
+
+func TestPollRecordsChangesAndReview(t *testing.T) {
+	e := newEnv(t)
+	marker := filepath.Join(t.TempDir(), "state")
+	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o644)
+	e.push(map[string]string{"workflows/p/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.poll(["cat", String(w.params.f)], { every: "1m", timeout: "1h", state: "review", until: (o: { state: string }) => o.state === "MERGED" });
+}`})
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "p", Params: map[string]any{"f": marker}, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	if e.state_(is.ID) != ledger.StateReview {
+		e.dump(is.ID)
+		t.Fatalf("want review, got %s", e.state_(is.ID))
+	}
+	countPolled := func() int {
+		evs, _ := e.l.JobEvents(e.ctx, is.ID)
+		n := 0
+		for _, ev := range evs {
+			if ev.Type == ledger.EvStepPolled {
+				n++
+			}
+		}
+		return n
+	}
+	if countPolled() != 1 {
+		t.Fatalf("first result must be recorded once: %d", countPolled())
+	}
+	// Not due yet, no new check.
+	e.passes(1)
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Minute) }
+	e.passes(1)
+	if countPolled() != 1 {
+		t.Fatalf("an unchanged result must not be committed: %d", countPolled())
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o644)
+	e.srv.Now = func() time.Time { return now.Add(4 * time.Minute) }
+	e.passes(2)
+	if e.state_(is.ID) != ledger.StateDone {
+		e.dump(is.ID)
+		t.Fatalf("want done, got %s", e.state_(is.ID))
+	}
+}

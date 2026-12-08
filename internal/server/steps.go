@@ -1,0 +1,553 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/k1LoW/norman/internal/config"
+	"github.com/k1LoW/norman/internal/herdr"
+	"github.com/k1LoW/norman/internal/job"
+	"github.com/k1LoW/norman/internal/ledger"
+	"github.com/k1LoW/norman/internal/ops"
+	"github.com/k1LoW/norman/internal/workflow"
+)
+
+// checkInFlight advances the step that is in flight. again reports that the step finished at
+// once and the job can take its next step in the same pass.
+func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (again bool, err error) {
+	switch st.Kind {
+	case job.KindSession:
+		return true, s.finishStep(ctx, v, st, "succeeded", map[string]any{"id": st.Seq}, "", nil)
+	case job.KindWorktree:
+		return true, s.stepWorktree(ctx, v, st)
+	case job.KindAsk:
+		return s.stepAsk(ctx, v, st)
+	case job.KindPoll:
+		return s.stepPoll(ctx, v, st)
+	case job.KindCommand:
+		return s.stepCommand(ctx, v, st)
+	case job.KindAgent:
+		return s.stepAgent(ctx, v, st)
+	}
+	return false, fmt.Errorf("unknown step kind %q", st.Kind)
+}
+
+func (s *Server) timeout(spec string, def config.Duration) time.Duration {
+	if spec != "" {
+		if d, err := config.ParseDuration(spec); err == nil && d > 0 {
+			return d
+		}
+	}
+	return time.Duration(def)
+}
+
+// cwd is the step's cwd, else the first worktree of the job, else the job directory.
+func (s *Server) cwd(v *job.View, spec string) string {
+	if spec != "" {
+		return spec
+	}
+	if len(v.Issue.Worktrees) > 0 {
+		return v.Issue.Worktrees[0].Path
+	}
+	return s.Paths.JobDir(v.Issue.ID)
+}
+
+// --- ask ---
+
+func (s *Server) stepAsk(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
+	var a job.AskArgs
+	_ = json.Unmarshal(st.Args, &a)
+	var q *job.QState
+	for _, x := range v.Questions {
+		if x.Source == "ask" && x.Seq != nil && *x.Seq == st.Seq && x.AskedIdx > st.StartedIdx && !x.Replaced {
+			q = x
+		}
+	}
+	if q == nil {
+		seq := st.Seq
+		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "ask", []job.Question{{Question: a.Question, Options: a.Options}}, false)
+		return false, err
+	}
+	if !q.Answered {
+		return false, nil
+	}
+	return true, s.finishStep(ctx, v, st, "succeeded", q.Answer, "", nil)
+}
+
+// --- worktree ---
+
+func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) error {
+	var a job.WorktreeArgs
+	_ = json.Unmarshal(st.Args, &a)
+	repo := a.Repo
+	if repo == "" {
+		if o, r, _, ok := ledger.SubjectParts(v.Issue.Subject); ok {
+			repo = o + "/" + r
+		}
+	}
+	if repo == "" {
+		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "worktree: no repo (pass repo or file the issue with a subject)", nil)
+	}
+	ref := ledger.WorktreeClaimRef(repo, a.Branch)
+	ok, err := ops.ClaimFor(ctx, s.L, ref, v.Issue.ID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": "", "claimed": false}, "", nil)
+	}
+	dir, err := ghqPath(ctx, repo)
+	if err != nil {
+		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, err.Error(), nil)
+	}
+	path := filepath.Join(dir, ".worktrees", a.Branch)
+	if _, err := os.Stat(path); err != nil {
+		var args []string
+		if a.Existing {
+			if out, err := gitIn(ctx, dir, "fetch"); err != nil {
+				return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": true}, "git fetch: "+out, nil)
+			}
+			args = []string{"worktree", "add", path, a.Branch}
+		} else {
+			args = []string{"worktree", "add", "-b", a.Branch, path}
+		}
+		if out, err := gitIn(ctx, dir, args...); err != nil {
+			_ = s.L.Release(ctx, ref)
+			return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "git "+strings.Join(args, " ")+": "+out, nil)
+		}
+	}
+	wt := ledger.Worktree{Repo: repo, Branch: a.Branch, Path: path}
+	return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": path, "claimed": true}, "", func(is *ledger.Issue) {
+		for _, w := range is.Worktrees {
+			if w.Path == path {
+				return
+			}
+		}
+		is.Worktrees = append(is.Worktrees, wt)
+	})
+}
+
+func ghqPath(ctx context.Context, repo string) (string, error) {
+	find := func() string {
+		out, err := exec.CommandContext(ctx, "ghq", "list", "--full-path", "--exact", repo).Output()
+		if err != nil {
+			return ""
+		}
+		lines := strings.Fields(string(out))
+		if len(lines) == 0 {
+			return ""
+		}
+		return lines[0]
+	}
+	if p := find(); p != "" {
+		return p, nil
+	}
+	if out, err := exec.CommandContext(ctx, "ghq", "get", repo).CombinedOutput(); err != nil {
+		return "", fmt.Errorf("ghq get %s: %v: %s", repo, err, out)
+	}
+	if p := find(); p != "" {
+		return p, nil
+	}
+	return "", fmt.Errorf("ghq cannot find %s", repo)
+}
+
+func gitIn(ctx context.Context, dir string, args ...string) (string, error) {
+	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func removeWorktree(ctx context.Context, w ledger.Worktree) error {
+	if _, err := os.Stat(w.Path); err != nil {
+		return nil
+	}
+	common, err := gitIn(ctx, w.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, common)
+	}
+	out, err := gitIn(ctx, filepath.Dir(common), "worktree", "remove", w.Path)
+	if err != nil {
+		return fmt.Errorf("%v: %s", err, out)
+	}
+	return nil
+}
+
+// worktreeList returns the worktree paths of the repo containing dir.
+func worktreeList(ctx context.Context, dir string) map[string]string {
+	out, err := gitIn(ctx, dir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return nil
+	}
+	m := map[string]string{}
+	var path string
+	for _, l := range strings.Split(out, "\n") {
+		if p, ok := strings.CutPrefix(l, "worktree "); ok {
+			path = p
+			m[path] = ""
+		}
+		if b, ok := strings.CutPrefix(l, "branch refs/heads/"); ok && path != "" {
+			m[path] = b
+		}
+	}
+	return m
+}
+
+// --- poll ---
+
+// CommandResult is the result.json norman writes for command and poll steps.
+type CommandResult struct {
+	OK         bool            `json:"ok"`
+	Status     string          `json:"status"`
+	ExitCode   int             `json:"exit_code"`
+	StdoutTail string          `json:"stdout_tail"`
+	StderrTail string          `json:"stderr_tail"`
+	Dir        string          `json:"dir"`
+	Outputs    json.RawMessage `json:"outputs"`
+}
+
+func tail(b []byte, n int) string {
+	if len(b) > n {
+		b = b[len(b)-n:]
+	}
+	return string(b)
+}
+
+// outputsOf expands stdout when it is JSON; otherwise outputs is empty (not a failure).
+func outputsOf(stdout []byte) json.RawMessage {
+	t := bytes.TrimSpace(stdout)
+	if len(t) > 0 && json.Valid(t) {
+		return json.RawMessage(t)
+	}
+	return json.RawMessage("{}")
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o644)
+}
+
+func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
+	var a job.CommandArgs
+	_ = json.Unmarshal(st.Args, &a)
+	key := v.Issue.ID + "/" + strconv.Itoa(st.Seq)
+	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
+	now := s.Now()
+	if now.Sub(st.Started) > s.timeout(a.Timeout, s.Cfg.Timeouts.Poll) {
+		r := CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
+		_ = writeJSON(filepath.Join(dir, "result.json"), r)
+		return true, s.finishStep(ctx, v, st, "failed", r, "poll timed out", nil)
+	}
+	every := s.timeout(a.Every, config.Duration(time.Minute))
+	s.mu.Lock()
+	last, seen := s.pollLast[key]
+	s.mu.Unlock()
+	if seen && now.Sub(last) < every {
+		return false, nil
+	}
+	s.mu.Lock()
+	s.pollLast[key] = now
+	s.mu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, a.Argv[0], a.Argv[1:]...)
+	cmd.Dir = s.cwd(v, a.Cwd)
+	if err := os.MkdirAll(cmd.Dir, 0o755); err != nil {
+		return false, err
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		s.logf(slog.LevelWarn, "poll check failed; will retry", "job", ledger.ShortID(v.Issue.ID), "err", err, "stderr", tail(stderr.Bytes(), 300))
+		return false, nil
+	}
+	outputs := outputsOf(stdout.Bytes())
+	b, err := s.Loader.Load(ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
+	if err != nil {
+		return false, s.failJob(ctx, v, err.Error())
+	}
+	env, err := s.env(ctx, v)
+	if err != nil {
+		return false, err
+	}
+	out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), outputs)
+	if out.Err != nil {
+		return false, s.failJob(ctx, v, out.Err.Error())
+	}
+	if out.Next == nil || out.Next.Seq != st.Seq || out.Next.Until == nil {
+		return false, s.failJob(ctx, v, "replay did not reach the poll in flight")
+	}
+	if *out.Next.Until {
+		r := CommandResult{OK: true, Status: "succeeded", ExitCode: 0, StdoutTail: tail(stdout.Bytes(), 4000), StderrTail: tail(stderr.Bytes(), 4000), Dir: dir, Outputs: outputs}
+		if err := writeJSON(filepath.Join(dir, "result.json"), r); err != nil {
+			return false, err
+		}
+		s.mu.Lock()
+		delete(s.pollLast, key)
+		s.mu.Unlock()
+		return true, s.finishStep(ctx, v, st, "succeeded", r, "", nil)
+	}
+	if !st.HasPolled || !jsonEqual(st.Polled, outputs) {
+		_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvStepPolled, v.Issue.ID, v.Issue.Subject,
+			job.PolledData{Seq: st.Seq, Outputs: outputs}, nil)
+		return false, err
+	}
+	return false, nil
+}
+
+func jsonEqual(a, b json.RawMessage) bool {
+	var x, y any
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	xa, _ := json.Marshal(x)
+	ya, _ := json.Marshal(y)
+	return bytes.Equal(xa, ya)
+}
+
+// --- command ---
+
+// shellQuote quotes one argument for POSIX shells.
+func shellQuote(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./=:@%+,", r))
+	}) < 0 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// runScript is executed by bash regardless of the pane's shell. Output is tee'd with process
+// substitution so $? stays the command's status. Process substitutions finish asynchronously, so
+// each tee chain touches a marker when done and the script waits for both before writing
+// exit_code, a reader that sees exit_code also sees complete log files. (Waiting on $! for a
+// process substitution needs bash 4.4, and macOS ships bash 3.2.)
+func runScript(dir, cwd string, argv []string) string {
+	q := make([]string, len(argv))
+	for i, a := range argv {
+		q[i] = shellQuote(a)
+	}
+	d := shellQuote(dir)
+	return fmt.Sprintf(`#!/bin/bash
+d=%s
+rm -f "$d/exit_code" "$d/.out.done" "$d/.err.done"
+cd %s || { echo 127 > "$d/exit_code.tmp"; mv "$d/exit_code.tmp" "$d/exit_code"; echo "__exit=127"; exit 0; }
+%s > >(tee "$d/stdout.log" | tee -a "$d/output.log"; : > "$d/.out.done") 2> >(tee "$d/stderr.log" | tee -a "$d/output.log" >&2; : > "$d/.err.done")
+code=$?
+while [ ! -e "$d/.out.done" ] || [ ! -e "$d/.err.done" ]; do sleep 0.05; done
+echo "$code" > "$d/exit_code.tmp" && mv "$d/exit_code.tmp" "$d/exit_code"
+echo "__exit=$code"
+`, d, shellQuote(cwd), strings.Join(q, " "))
+}
+
+func (s *Server) stepCommand(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
+	var a job.CommandArgs
+	_ = json.Unmarshal(st.Args, &a)
+	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
+	if len(st.Deliveries) == 0 {
+		// A crash between sending and recording, files written since the step started show that
+		// it ran. Older files are left from an earlier attempt (before a retry) and are removed.
+		if newerThan(filepath.Join(dir, "exit_code"), st.Started) || newerThan(filepath.Join(dir, "output.log"), st.Started) {
+			return false, s.deliver(ctx, v, st, v.CommandPane(), job.DeliverCommand, false, nil)
+		}
+		for _, f := range []string{"exit_code", "stdout.log", "stderr.log", "output.log", "result.json"} {
+			_ = os.Remove(filepath.Join(dir, f))
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return false, err
+		}
+		cwd := s.cwd(v, a.Cwd)
+		_ = os.MkdirAll(cwd, 0o755)
+		script := filepath.Join(dir, "run.sh")
+		if err := os.WriteFile(script, []byte(runScript(dir, cwd, a.Argv)), 0o755); err != nil {
+			return false, err
+		}
+		pane := v.CommandPane()
+		created := false
+		if pane != "" {
+			if _, ok := s.paneAlive(ctx, pane); !ok {
+				pane = ""
+			}
+		}
+		var tab string
+		if pane == "" {
+			var err error
+			pane, tab, err = s.newPane(ctx, v, s.Paths.JobDir(v.Issue.ID), herdr.AgentName(ledger.ShortID(v.Issue.ID), "cmd"))
+			if err != nil {
+				return false, err
+			}
+			created = true
+		}
+		if err := s.H.RunInPane(ctx, pane, "bash "+shellQuote(script)); err != nil {
+			return false, err
+		}
+		go s.waitExit(ctx, pane)
+		return false, s.deliver(ctx, v, st, pane, job.DeliverCommand, false, func(is *ledger.Issue) {
+			if created {
+				addPane(is, pane)
+			}
+			if tab != "" {
+				is.Tab = tab
+			}
+		})
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "exit_code")); err == nil {
+		code, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+		stdout, _ := os.ReadFile(filepath.Join(dir, "stdout.log"))
+		stderr, _ := os.ReadFile(filepath.Join(dir, "stderr.log"))
+		r := CommandResult{OK: code == 0, Status: "succeeded", ExitCode: code, StdoutTail: tail(stdout, 4000), StderrTail: tail(stderr, 4000), Dir: dir, Outputs: outputsOf(stdout)}
+		reason := ""
+		if code != 0 {
+			r.Status = "failed"
+			reason = fmt.Sprintf("exit code %d", code)
+		}
+		if err := writeJSON(filepath.Join(dir, "result.json"), r); err != nil {
+			return false, err
+		}
+		return true, s.finishStep(ctx, v, st, r.Status, r, reason, nil)
+	}
+	if s.Now().Sub(st.Started) > s.timeout(a.Timeout, s.Cfg.Timeouts.Command) {
+		if p := st.Pane(); p != "" {
+			_ = s.H.PaneSendKeys(ctx, p, []string{"ctrl+c"})
+		}
+		r := CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
+		_ = writeJSON(filepath.Join(dir, "result.json"), r)
+		return true, s.finishStep(ctx, v, st, "failed", r, "command timed out", nil)
+	}
+	return false, nil
+}
+
+// waitExit only wakes the loop when the command prints its marker; the result is read from
+// files.
+func (s *Server) waitExit(ctx context.Context, pane string) {
+	if _, err := s.H.WaitOutput(ctx, pane, `__exit=\d+`, 24*time.Hour); err == nil {
+		s.Wake()
+	}
+}
+
+func newerThan(p string, t time.Time) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.ModTime().Before(t)
+}
+
+func addPane(is *ledger.Issue, pane string) {
+	for _, p := range is.Panes {
+		if p == pane {
+			return
+		}
+	}
+	is.Panes = append(is.Panes, pane)
+}
+
+// deliver commits step.delivered after something reached a pane.
+func (s *Server) deliver(ctx context.Context, v *job.View, st *job.Step, pane, kind string, launched bool, mutate func(*ledger.Issue)) error {
+	d := job.DeliveredData{Seq: st.Seq, Attempt: st.Attempt, Pane: pane, Launched: launched, Kind: kind}
+	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvStepDelivered, v.Issue.ID, v.Issue.Subject, d, func(tx *ledger.Tx, is *ledger.Issue) error {
+		if mutate != nil {
+			mutate(is)
+		}
+		return tx.PutIssue(is)
+	})
+	return err
+}
+
+// paneAlive returns the agent in a pane; ok is false when the pane is gone.
+func (s *Server) paneAlive(ctx context.Context, pane string) (herdr.Agent, bool) {
+	a, ok, err := s.H.GetAgent(ctx, pane)
+	if err == nil && ok {
+		return a, true
+	}
+	panes, err := s.H.ListPanes(ctx, "")
+	if err != nil {
+		return herdr.Agent{}, false
+	}
+	for _, p := range panes {
+		if p.PaneID == pane {
+			return herdr.Agent{PaneID: p.PaneID, TabID: p.TabID, WorkspaceID: p.WorkspaceID, Kind: p.Agent, Status: p.Status}, true
+		}
+	}
+	return herdr.Agent{}, false
+}
+
+// newPane opens a pane for the job, the root pane of a new tab when the job has no live tab,
+// otherwise a split in its tab. The factory workspace is found through the tabs of running jobs
+// (never by its label) and created when there is none.
+func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pane, newTab string, err error) {
+	is := v.Issue
+	_ = os.MkdirAll(cwd, 0o755)
+	if is.Tab != "" {
+		if _, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
+			for _, p := range is.Panes {
+				if a, ok := s.paneAlive(ctx, p); ok && a.TabID == is.Tab {
+					pane, err = s.H.SplitPane(ctx, p, cwd, paneEnv())
+					if err == nil {
+						_ = s.H.RenamePane(ctx, pane, name)
+						s.subscribePane(ctx, pane)
+					}
+					return pane, "", err
+				}
+			}
+		}
+	}
+	label := ledger.ShortID(is.ID)
+	if is.Subject != "" {
+		label += " " + is.Subject
+	} else if len(is.Worktrees) > 0 {
+		label += " " + is.Worktrees[0].Branch
+	}
+	ws := s.factoryWorkspace(ctx, is.ID)
+	var tab string
+	if ws == "" {
+		_, tab, pane, err = s.H.CreateWorkspace(ctx, "norman", cwd, paneEnv())
+	} else {
+		tab, pane, err = s.H.CreateTab(ctx, ws, label, cwd, paneEnv())
+	}
+	if err != nil {
+		return "", "", err
+	}
+	_ = s.H.RenamePane(ctx, pane, name)
+	s.subscribePane(ctx, pane)
+	return pane, tab, nil
+}
+
+// paneEnv carries the state and config locations into the panes, so the claude hooks running
+// there find the same state directory as the server.
+func paneEnv() map[string]string {
+	env := map[string]string{}
+	for _, k := range []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
+		if v := os.Getenv(k); v != "" {
+			env[k] = v
+		}
+	}
+	return env
+}
+
+func (s *Server) factoryWorkspace(ctx context.Context, except string) string {
+	issues, err := s.L.ListIssues(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, is := range issues {
+		if is.Tab == "" || is.ID == except {
+			continue
+		}
+		if t, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
+			return t.WorkspaceID
+		}
+	}
+	return ""
+}

@@ -1,0 +1,643 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/k1LoW/norman/internal/herdr"
+	"github.com/k1LoW/norman/internal/job"
+	"github.com/k1LoW/norman/internal/ledger"
+	"github.com/k1LoW/norman/internal/ops"
+)
+
+type agentCtx struct {
+	v    *job.View
+	st   *job.Step
+	args job.AgentArgs
+	dir  string
+	cwd  string
+}
+
+func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
+	a := &agentCtx{v: v, st: st, dir: s.Paths.StepDir(v.Issue.ID, st.Seq)}
+	_ = json.Unmarshal(st.Args, &a.args)
+	a.cwd = s.cwd(v, a.args.Cwd)
+	if err := os.MkdirAll(a.dir, 0o755); err != nil {
+		return false, err
+	}
+	// A session keeps the cwd and add-dirs it was started with.
+	if first := v.SessionFirstStep(st.Session); first != nil && first.Seq != st.Seq {
+		var fa job.AgentArgs
+		_ = json.Unmarshal(first.Args, &fa)
+		if s.cwd(v, fa.Cwd) != a.cwd || strings.Join(fa.AddDirs, "\x00") != strings.Join(a.args.AddDirs, "\x00") {
+			return true, s.finishAgent(ctx, a, "failed", nil, "a shared session cannot change cwd or addDirs")
+		}
+	}
+
+	pane := s.agentPane(ctx, a)
+	if pane == "" {
+		return false, s.launch(ctx, a, false)
+	}
+	ag, alive := s.paneAlive(ctx, pane)
+	if alive && ag.Kind == "" && s.starting(st, ag) {
+		return s.checkAgentTimeout(ctx, a, pane)
+	}
+	if !alive || ag.Kind == "" {
+		s.mu.Lock()
+		restarting := s.restarting[pane]
+		s.mu.Unlock()
+		if restarting {
+			return false, nil
+		}
+		s.logf(slog.LevelInfo, "claude is gone; resuming", "job", ledger.ShortID(v.Issue.ID), "pane", pane)
+		return false, s.launch(ctx, a, true)
+	}
+
+	trigger := v.LastPromptTrigger(st)
+	if ag.Status == herdr.StatusBlocked && v.Issue.State != ledger.StateWaiting {
+		// Judged before any prompt, a blocked agent rejects prompts, so the prompt branches below
+		// would retry forever without a question or a timeout.
+		screen, _ := s.H.ReadAgent(ctx, pane, 40)
+		screen = lastLines(screen, 15)
+		seq := st.Seq
+		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "blocked", []job.Question{{
+			Label:    "blocked",
+			Question: "claude が想定外の画面で止まった。画面は次のとおり。" + strings.TrimSpace(screen),
+			Options:  []string{ops.AnswerRetry, ops.AnswerStop},
+		}}, false)
+		return false, err
+	}
+	if v.Issue.State == ledger.StateWaiting {
+		if v.AskedBackPending(st) {
+			return false, s.sendAskBack(ctx, a, pane)
+		}
+		if !v.AwaitingAskedBackAnswer() {
+			return false, nil // waiting for answers; the timeout does not run
+		}
+		// An ask-back was delivered, its reply (a needs_human result.json) is judged below.
+	}
+	if v.PendingAnswerDelivery(st) {
+		return s.sendAnswers(ctx, a, pane)
+	}
+	if last := lastLaunch(st); last != nil && last.Kind == job.DeliverResume && !st.PromptDeliveredSince(last.Idx) && ag.Status != herdr.StatusWorking {
+		if _, err := job.ReadResult(a.dir, trigger, a.args.Outputs); err != nil {
+			text := fmt.Sprintf("中断した作業を続きから再開せよ。作業が終わったら %s/result.json を書け。\nattempt: %s\n", a.dir, st.Attempt)
+			return false, s.sendPrompt(ctx, a, pane, text, job.DeliverResume)
+		}
+	}
+	if !st.PromptDeliveredSince(st.StartedIdx) {
+		// Delivered before a crash without being recorded? The transcript has the attempt id.
+		if job.TranscriptContains(st.Session, st.Attempt) {
+			return false, s.deliver(ctx, v, st, pane, job.DeliverPrompt, false, nil)
+		}
+		if ag.Status == herdr.StatusWorking {
+			return false, nil
+		}
+		return false, s.sendPrompt(ctx, a, pane, s.buildPrompt(a), job.DeliverPrompt)
+	}
+
+	switch ag.Status {
+	case herdr.StatusWorking:
+		s.mu.Lock()
+		s.seenWorking[st.Attempt] = true
+		delete(s.idleSince, st.Attempt)
+		s.mu.Unlock()
+	case herdr.StatusIdle, herdr.StatusDone:
+		res, rerr := job.ReadResult(a.dir, trigger, a.args.Outputs)
+		if rerr == nil {
+			return s.handleResult(ctx, a, res)
+		}
+		s.mu.Lock()
+		seen := s.seenWorking[st.Attempt]
+		idle, ok := s.idleSince[st.Attempt]
+		if !ok || idle.Before(lastDelivery(st)) {
+			idle = s.Now()
+			s.idleSince[st.Attempt] = idle
+		}
+		s.mu.Unlock()
+		if !seen && s.Now().Sub(lastDelivery(st)) < s.Grace {
+			break
+		}
+		// claude may end its turn while background work it started is still running and resume by
+		// itself when that work reports back, so an idle agent is given time before it is asked about.
+		if s.Now().Sub(idle) < s.NoResult {
+			break
+		}
+		msg := job.LastAssistantText(st.Session)
+		if msg == "" {
+			msg = "result.json を書かずに止まった (" + rerr.Error() + ")"
+		}
+		seq := st.Seq
+		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "no_result", []job.Question{{
+			Label:    "no result",
+			Question: msg,
+			Options:  []string{ops.AnswerRetry, ops.AnswerStop},
+		}}, false)
+		return false, err
+	}
+	return s.checkAgentTimeout(ctx, a, pane)
+}
+
+// starting reports whether an undetected agent is still coming up. Herdr answers agent.start
+// before it has detected claude in the pane, so right after a launch an empty Kind does not mean
+// claude is gone, and resuming then collides with the name Herdr already holds.
+func (s *Server) starting(st *job.Step, ag herdr.Agent) bool {
+	if ag.LaunchPending {
+		return true
+	}
+	last := lastLaunch(st)
+	return last != nil && s.Now().Sub(last.Time) < s.Grace
+}
+
+// lastLines keeps the bottom of a screen. The top of a freshly started pane is the echoed claude
+// command line, which is long and says nothing about why claude stopped.
+func lastLines(screen string, n int) string {
+	var keep []string
+	for _, l := range strings.Split(screen, "\n") {
+		if strings.TrimSpace(l) != "" {
+			keep = append(keep, strings.TrimRight(l, " "))
+		}
+	}
+	if len(keep) > n {
+		keep = keep[len(keep)-n:]
+	}
+	return strings.Join(keep, "\n")
+}
+
+func lastLaunch(st *job.Step) *job.Delivery {
+	for i := len(st.Deliveries) - 1; i >= 0; i-- {
+		if st.Deliveries[i].Launched {
+			return &st.Deliveries[i]
+		}
+	}
+	return nil
+}
+
+func lastDelivery(st *job.Step) time.Time {
+	if n := len(st.Deliveries); n > 0 {
+		return st.Deliveries[n-1].Time
+	}
+	return st.Started
+}
+
+// agentPane is the pane the step's claude runs in, this attempt's pane, or for a shared session
+// the pane the session last ran in. "" means claude has to be launched.
+func (s *Server) agentPane(ctx context.Context, a *agentCtx) string {
+	for i := len(a.st.Deliveries) - 1; i >= 0; i-- {
+		d := a.st.Deliveries[i]
+		if d.Attempt == a.st.Attempt && d.Pane != "" {
+			return d.Pane
+		}
+	}
+	if a.args.Session != nil {
+		return a.v.SessionPane(a.st.Session)
+	}
+	return ""
+}
+
+// sessionUsedBefore reports whether claude already ran with this session id, so it must be
+// resumed rather than started fresh.
+func (a *agentCtx) sessionUsedBefore() bool {
+	for _, s := range a.v.Steps {
+		if s.Session != a.st.Session {
+			continue
+		}
+		for _, d := range s.Deliveries {
+			if d.Launched {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) paneName(a *agentCtx) string {
+	short := ledger.ShortID(a.v.Issue.ID)
+	if first := a.v.SessionFirstStep(a.st.Session); first != nil && first.Seq != a.st.Seq {
+		a = &agentCtx{v: a.v, st: first}
+		_ = json.Unmarshal(first.Args, &a.args)
+	}
+	label := a.args.Label
+	if label == "" {
+		return herdr.AgentName(short, strconv.Itoa(a.st.Seq))
+	}
+	name := herdr.AgentName(short, label)
+	for _, other := range a.v.Steps {
+		if other.Seq < a.st.Seq && other.Kind == job.KindAgent && other.Session != a.st.Session && other.Label != "" &&
+			herdr.AgentName(short, other.Label) == name {
+			return herdr.AgentName(short, label+"-"+strconv.Itoa(a.st.Seq))
+		}
+	}
+	return name
+}
+
+// launch opens a pane and starts claude with norman's settings. The pane is recorded in the
+// step.delivered that follows.
+func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
+	v, st := a.v, a.st
+	settings, err := s.writeSettings(ctx, a, v.Issue.WorkflowRev)
+	if err != nil {
+		return err
+	}
+	name := s.paneName(a)
+	pane, tab, err := s.newPane(ctx, v, a.cwd, name)
+	if err != nil {
+		return err
+	}
+	resume = resume || a.sessionUsedBefore()
+	args := s.claudeArgs(a, settings, resume)
+	startErr := s.startAgent(ctx, pane, name, args)
+	var ae *herdr.APIError
+	if errors.As(startErr, &ae) && ae.Code == "agent_not_ready" {
+		startErr = nil // blocked at startup; judged from the agent state next
+	}
+	kind := job.DeliverLaunch
+	if resume {
+		kind = job.DeliverResume
+	}
+	// The pane is recorded even when claude failed to start, so the next pass does not open
+	// another one.
+	if err := s.deliver(ctx, v, st, pane, kind, true, func(is *ledger.Issue) { addPane(is, pane); setTab(is, tab) }); err != nil {
+		return err
+	}
+	if startErr != nil {
+		what := "claude failed to start"
+		if resume {
+			what = "claude --resume failed"
+		}
+		reloaded, err := job.Load(ctx, s.L, v.Issue.ID)
+		if err != nil {
+			return err
+		}
+		a.v = reloaded
+		return s.finishAgent(ctx, a, "failed", nil, what+": "+startErr.Error())
+	}
+	return nil
+}
+
+// startAgent retries while a fresh pane's shell is still starting. Herdr refuses agent.start with
+// agent_pane_busy until the shell is ready, and failing the step then would fail the whole job.
+func (s *Server) startAgent(ctx context.Context, pane, name string, args []string) error {
+	for attempt := 1; ; attempt++ {
+		err := s.H.StartAgent(ctx, pane, name, args)
+		var ae *herdr.APIError
+		if !errors.As(err, &ae) || ae.Code != "agent_pane_busy" || attempt >= 30 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+func setTab(is *ledger.Issue, tab string) {
+	if tab != "" {
+		is.Tab = tab
+	}
+}
+
+func (s *Server) claudeArgs(a *agentCtx, settings string, resume bool) []string {
+	var args []string
+	if resume {
+		args = append(args, "--resume", a.st.Session)
+	} else {
+		args = append(args, "--session-id", a.st.Session)
+	}
+	args = append(args,
+		"--settings", settings,
+		"--add-dir", s.Paths.JobDir(a.v.Issue.ID),
+	)
+	for _, d := range a.args.AddDirs {
+		args = append(args, "--add-dir", d)
+	}
+	args = append(args,
+		"--permission-mode", "dontAsk",
+		"--append-system-prompt-file", filepath.Join(s.Paths.RevDir(a.v.Issue.WorkflowRev), "settings", "system-prompt.md"),
+	)
+	return args
+}
+
+// buildPrompt adds what norman needs to the workflow's prompt, the attempt id, the subject, where
+// to write result.json and its schema, and where artifacts go.
+func (s *Server) buildPrompt(a *agentCtx) string {
+	var b strings.Builder
+	b.WriteString(a.args.Prompt)
+	b.WriteString("\n\n---\n")
+	fmt.Fprintf(&b, "attempt: %s\n", a.st.Attempt)
+	if a.v.Issue.Subject != "" {
+		fmt.Fprintf(&b, "subject: %s\n", a.v.Issue.Subject)
+	}
+	fmt.Fprintf(&b, "作ったファイル (成果物) は %s/ に置け。\n", a.dir)
+	fmt.Fprintf(&b, "作業が終わったら、最後に %s/result.json を次の JSON Schema に合う形で書け。人間に判断を求めるときは status を needs_human にして questions を書いて止まれ。\n", a.dir)
+	b.Write(job.ResultSchema(a.args.Outputs))
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (s *Server) sendPrompt(ctx context.Context, a *agentCtx, pane, text, kind string) error {
+	if len(a.v.Issue.Worktrees) > 0 {
+		s.mu.Lock()
+		if _, ok := s.wtBefore[a.st.Attempt]; !ok {
+			s.wtBefore[a.st.Attempt] = worktreeList(ctx, a.v.Issue.Worktrees[0].Path)
+		}
+		s.mu.Unlock()
+	}
+	if err := s.H.Prompt(ctx, pane, text); err != nil {
+		var ae *herdr.APIError
+		if errors.As(err, &ae) && (ae.Code == "agent_blocked" || ae.Code == "agent_not_ready") {
+			return nil // judged on the next pass from the agent state
+		}
+		return err
+	}
+	s.mu.Lock()
+	delete(s.seenWorking, a.st.Attempt)
+	s.mu.Unlock()
+	_ = s.H.ReportMetadata(ctx, pane, fmt.Sprintf("%s#%d", labelOr(a.args.Label, "agent"), len(a.st.Deliveries)+1), nil)
+	return s.deliver(ctx, a.v, a.st, pane, kind, false, nil)
+}
+
+func labelOr(l, d string) string {
+	if l == "" {
+		return d
+	}
+	return l
+}
+
+// handleResult acts on a valid result.json.
+func (s *Server) handleResult(ctx context.Context, a *agentCtx, r *job.AgentResult) (bool, error) {
+	v, st := a.v, a.st
+	if r.Status == "needs_human" {
+		seq := st.Seq
+		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "needs_human", r.QuestionsFrom(), v.AwaitingAskedBackAnswer())
+		return false, err
+	}
+	if v.AwaitingAskedBackAnswer() {
+		return true, s.finishAgent(ctx, a, "failed", r, "an ask-back was answered with status "+r.Status+" instead of needs_human")
+	}
+	return true, s.finishAgent(ctx, a, r.Status, r, "")
+}
+
+func (s *Server) finishAgent(ctx context.Context, a *agentCtx, status string, r *job.AgentResult, reason string) error {
+	out := map[string]any{"ok": status == "succeeded", "status": status, "summary": "", "dir": a.dir, "outputs": map[string]any{}}
+	if r != nil {
+		out["summary"] = r.Summary
+		if len(r.Outputs) > 0 {
+			out["outputs"] = r.Outputs
+		}
+	}
+	if reason != "" && out["summary"] == "" {
+		out["summary"] = reason
+	}
+	if status != "succeeded" {
+		status = "failed"
+	}
+	adopted := s.adoptWorktrees(ctx, a)
+	return s.finishStep(ctx, a.v, a.st, status, out, reason, func(is *ledger.Issue) {
+		// Later steps default to the first worktree, so adopted ones go first.
+		is.Worktrees = append(adopted, is.Worktrees...)
+	})
+}
+
+// adoptWorktrees returns worktrees a skill created during the step, claimed for this job. Only
+// the difference from the list taken when the prompt was sent counts, so worktrees that existed
+// before (a human's) are never adopted. Without that list (after a server restart) nothing is
+// adopted.
+func (s *Server) adoptWorktrees(ctx context.Context, a *agentCtx) []ledger.Worktree {
+	if len(a.v.Issue.Worktrees) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	before, ok := s.wtBefore[a.st.Attempt]
+	delete(s.wtBefore, a.st.Attempt)
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	main := a.v.Issue.Worktrees[0]
+	var adopted []ledger.Worktree
+	for path, branch := range worktreeList(ctx, main.Path) {
+		if _, existed := before[path]; existed || branch == "" {
+			continue
+		}
+		if ok, _ := ops.ClaimFor(ctx, s.L, ledger.WorktreeClaimRef(main.Repo, branch), a.v.Issue.ID); !ok {
+			continue
+		}
+		adopted = append(adopted, ledger.Worktree{Repo: main.Repo, Branch: branch, Path: path})
+		s.logf(slog.LevelInfo, "adopted worktree", "job", ledger.ShortID(a.v.Issue.ID), "path", path)
+	}
+	return adopted
+}
+
+// sendAnswers delivers the answers once every question is answered.
+func (s *Server) sendAnswers(ctx context.Context, a *agentCtx, pane string) (bool, error) {
+	v, st := a.v, a.st
+	since := st.LastPromptIdx()
+	var answered []*job.QState
+	for _, q := range v.Questions {
+		if q.Answered && q.AskedIdx > since {
+			answered = append(answered, q)
+		}
+	}
+	for _, q := range answered {
+		switch q.Answer {
+		case ops.AnswerStop:
+			return false, ops.Stop(ctx, s.L, v.Issue.ID, q.QID+" で止めると答えた")
+		case ops.AnswerRetry:
+			_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
+			if err := job.ArchiveResult(a.dir); err != nil {
+				return false, err
+			}
+			return false, s.sendPrompt(ctx, a, pane, s.buildPrompt(a), job.DeliverRetry)
+		case ops.AnswerPermission:
+			if err := s.restartWithMainSettings(ctx, a, pane); err != nil {
+				return false, err
+			}
+		}
+	}
+	if err := job.ArchiveResult(a.dir); err != nil {
+		return false, err
+	}
+	var b strings.Builder
+	b.WriteString("人間からの答え:\n")
+	for _, q := range answered {
+		fmt.Fprintf(&b, "- %s (%s): %s\n", q.QID, oneLine(q.Question.Question), q.Answer)
+	}
+	fmt.Fprintf(&b, "\n答えはこれ。続きから再開せよ。作業が終わったら %s/result.json を書け。\n", a.dir)
+	return false, s.sendPrompt(ctx, a, pane, b.String(), job.DeliverAnswer)
+}
+
+func (s *Server) sendAskBack(ctx context.Context, a *agentCtx, pane string) error {
+	v := a.v
+	if err := job.ArchiveResult(a.dir); err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, q := range v.Questions {
+		if len(q.AskedBack) > 0 && q.Open() {
+			fmt.Fprintf(&b, "人間からの %s への聞き返し: %s\n", q.QID, q.AskedBack[len(q.AskedBack)-1])
+		}
+	}
+	var others []string
+	for _, q := range v.Questions {
+		if q.Answered && q.AskedIdx >= v.LastWaitingIdx {
+			others = append(others, fmt.Sprintf("- %s: %s", q.QID, q.Answer))
+		}
+	}
+	if len(others) > 0 {
+		b.WriteString("ほかの質問への答え:\n" + strings.Join(others, "\n") + "\n")
+	}
+	fmt.Fprintf(&b, "答えて、まだ決まっていない質問を直した %s/result.json を status needs_human で書いて止まれ。作業は進めるな。\n", a.dir)
+	return s.sendPrompt(ctx, a, pane, b.String(), job.DeliverAskback)
+}
+
+// restartWithMainSettings rebuilds the session's settings from main's settings/factory.json and
+// restarts claude in the same pane (settings are fixed at startup). Provisional. this is the one
+// place that reads settings from main instead of workflow_rev.
+func (s *Server) restartWithMainSettings(ctx context.Context, a *agentCtx, pane string) error {
+	mainHead, err := s.L.Repo.Resolve(ctx, ledger.MainRef)
+	if err != nil {
+		return err
+	}
+	if _, err := s.exportRev(ctx, mainHead); err != nil {
+		return err
+	}
+	settings, err := s.writeSettings(ctx, a, mainHead)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.restarting[pane] = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.restarting, pane)
+		s.mu.Unlock()
+	}()
+	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
+	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
+	for i := 0; i < 50; i++ {
+		if ag, ok := s.paneAlive(ctx, pane); !ok || ag.Kind == "" {
+			break
+		}
+		sleep(ctx, 200*time.Millisecond)
+	}
+	if err := s.H.StartAgent(ctx, pane, s.paneName(a), s.claudeArgs(a, settings, true)); err != nil {
+		var ae *herdr.APIError
+		if !(errors.As(err, &ae) && ae.Code == "agent_not_ready") {
+			return err
+		}
+	}
+	return s.deliver(ctx, a.v, a.st, pane, job.DeliverResume, true, nil)
+}
+
+// checkAgentTimeout interrupts a step past its timeout (time spent waiting for humans does not
+// count), esc first, then ctrl+c a little later, and the step fails.
+func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string) (bool, error) {
+	now := s.Now()
+	limit := s.timeout(a.args.Timeout, s.Cfg.Timeouts.Agent)
+	elapsed := now.Sub(a.st.Started) - a.v.WaitingDuration(a.st.Started, now)
+	if elapsed <= limit {
+		return false, nil
+	}
+	s.mu.Lock()
+	at, sent := s.interrupted[a.st.Attempt]
+	if !sent {
+		s.interrupted[a.st.Attempt] = now
+	}
+	s.mu.Unlock()
+	if !sent {
+		_ = s.H.SendKeys(ctx, pane, []string{"esc"})
+		return false, nil
+	}
+	if now.Sub(at) < 3*time.Second {
+		return false, nil
+	}
+	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
+	return true, s.finishAgent(ctx, a, "failed", nil, "timed out after "+limit.String())
+}
+
+// writeSettings generates the session's settings, factory.json at rev plus the hooks and the
+// Edit/Read permissions for this job's directories.
+func (s *Server) writeSettings(ctx context.Context, a *agentCtx, rev string) (string, error) {
+	base := map[string]any{}
+	if b, ok, err := s.L.Repo.ReadFile(ctx, rev, "settings/factory.json"); err != nil {
+		return "", err
+	} else if ok {
+		if err := json.Unmarshal(b, &base); err != nil {
+			return "", fmt.Errorf("settings/factory.json: %w", err)
+		}
+	}
+	perms, _ := base["permissions"].(map[string]any)
+	if perms == nil {
+		perms = map[string]any{}
+	}
+	allow := toStrings(perms["allow"])
+	deny := toStrings(perms["deny"])
+	edit := func(p string) string { return "Edit(/" + filepath.Clean(p) + "/**)" }
+	allow = append(allow, edit(s.Paths.JobDir(a.v.Issue.ID)))
+	for _, w := range a.v.Issue.Worktrees {
+		if w.Path == a.cwd {
+			allow = append(allow, edit(w.Path))
+		}
+	}
+	for _, d := range a.args.AddDirs {
+		allow = append(allow, edit(d))
+	}
+	allow = append(allow, "Read(/"+filepath.Clean(s.Paths.RevDir(a.v.Issue.WorkflowRev))+"/**)")
+	deny = append(deny, edit(filepath.Join(s.Paths.State, "rev")))
+	// Background work lets claude end its turn without a result, which norman cannot tell apart
+	// from a stop. Bash's run_in_background is a parameter and cannot be denied, the system prompt
+	// forbids it instead.
+	deny = append(deny, "Monitor")
+	perms["allow"], perms["deny"] = allow, deny
+	base["permissions"] = perms
+
+	hookCmd := func(name string) string {
+		return fmt.Sprintf("%s hook %s --ledger %s", shellQuote(s.Exe), name, shellQuote(s.L.Path))
+	}
+	hooks, _ := base["hooks"].(map[string]any)
+	if hooks == nil {
+		hooks = map[string]any{}
+	}
+	hooks["Stop"] = append(toAny(hooks["Stop"]), map[string]any{
+		"hooks": []any{map[string]any{"type": "command", "command": hookCmd("stop")}},
+	})
+	hooks["PreToolUse"] = append(toAny(hooks["PreToolUse"]), map[string]any{
+		"matcher": "AskUserQuestion",
+		"hooks":   []any{map[string]any{"type": "command", "command": hookCmd("ask")}},
+	})
+	base["hooks"] = hooks
+
+	p := s.Paths.Settings(a.st.Session)
+	if err := writeJSON(p, base); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+func toStrings(v any) []string {
+	var out []string
+	for _, x := range toAny(v) {
+		if s, ok := x.(string); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func toAny(v any) []any {
+	if a, ok := v.([]any); ok {
+		return a
+	}
+	return nil
+}

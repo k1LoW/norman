@@ -1,0 +1,98 @@
+// norman-sdk-version: 1
+// Type definitions for the norman workflow SDK. Placed by `norman init` / `norman types`.
+// Do not edit: `norman types` overwrites this file.
+
+export interface Schema<T> {
+  readonly __type?: T;
+}
+
+export declare const s: {
+  string(desc?: string): Schema<string>;
+  int(desc?: string): Schema<number>;
+  bool(desc?: string): Schema<boolean>;
+  array<T>(item: Schema<T>, desc?: string): Schema<T[]>;
+  object<P extends Record<string, Schema<unknown>>>(
+    props: P,
+  ): Schema<{ [K in keyof P]: P[K] extends Schema<infer U> ? U : never }>;
+};
+
+/** Fail the job with a reason. It cannot be caught. */
+export declare function fail(reason: string): never;
+
+/** A value that lets several agent steps share one claude conversation. */
+export interface Session {
+  readonly __session: number;
+}
+
+export interface AgentResult<T> {
+  ok: boolean;
+  status: "succeeded" | "failed";
+  summary: string;
+  /** Absolute path of the step directory. */
+  dir: string;
+  outputs: T;
+}
+
+export interface CommandResult<T = unknown> {
+  ok: boolean;
+  status: "succeeded" | "failed";
+  exit_code: number;
+  stdout_tail: string;
+  stderr_tail: string;
+  dir: string;
+  /** stdout parsed as JSON, or {} when stdout is not JSON. */
+  outputs: T;
+}
+
+export interface WorktreeResult {
+  repo: string;
+  branch: string;
+  path: string;
+  claimed: boolean;
+}
+
+export interface AgentOptions<T> {
+  prompt: string;
+  session?: Session;
+  outputs?: Schema<T>;
+  label?: string;
+  /** Duration such as "30m" or "2h". */
+  timeout?: string;
+  cwd?: string;
+  addDirs?: string[];
+  allowFailure?: boolean;
+}
+
+export interface CommandOptions {
+  label?: string;
+  timeout?: string;
+  cwd?: string;
+  allowFailure?: boolean;
+}
+
+export interface PollOptions<T> {
+  every: string;
+  timeout: string;
+  until: (outputs: T) => boolean;
+  label?: string;
+  state?: "review";
+  cwd?: string;
+}
+
+export interface Workflow {
+  agent<T = {}>(opts: AgentOptions<T>): AgentResult<T>;
+  command<T = unknown>(argv: string[], opts?: CommandOptions): CommandResult<T>;
+  poll<T = any>(argv: string[], opts: PollOptions<T>): CommandResult<T>;
+  ask(question: string, options?: string[]): string;
+  worktree(opts: { branch: string; repo?: string; existing?: boolean }): WorktreeResult;
+  session(): Session;
+  /** owner/repo#number, or undefined for issues without a subject. */
+  readonly subject: string | undefined;
+  /** owner/repo derived from the subject. */
+  readonly repo: string | undefined;
+  readonly params: Record<string, unknown>;
+  /** The body at filing time, not the current body of the issue file. */
+  readonly request: string;
+  /** Absolute path of the read-only export of playbooks/ and settings/ at workflow_rev. */
+  readonly ledger: string;
+}

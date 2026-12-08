@@ -1,0 +1,606 @@
+// Package job derives the state of one job from its issue file and its event history. The server
+// and the claude hooks both use it, so they read the ledger the same way.
+package job
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/k1LoW/norman/internal/ledger"
+	"github.com/k1LoW/norman/internal/workflow"
+)
+
+// Kinds of SDK calls.
+const (
+	KindAgent    = "agent"
+	KindCommand  = "command"
+	KindPoll     = "poll"
+	KindAsk      = "ask"
+	KindSession  = "session"
+	KindWorktree = "worktree"
+)
+
+// Delivery kinds recorded in step.delivered.
+const (
+	DeliverLaunch  = "launch"
+	DeliverPrompt  = "prompt"
+	DeliverAnswer  = "answer"
+	DeliverAskback = "askback"
+	DeliverRetry   = "retry"
+	DeliverResume  = "resume"
+	DeliverCommand = "command"
+)
+
+type StartedData struct {
+	Seq      int             `json:"seq"`
+	Kind     string          `json:"kind"`
+	ArgsHash string          `json:"args_hash"`
+	Site     string          `json:"site"`
+	Attempt  string          `json:"attempt"`
+	Session  string          `json:"session,omitempty"`
+	Label    string          `json:"label,omitempty"`
+	Args     json.RawMessage `json:"args,omitempty"`
+}
+
+type DeliveredData struct {
+	Seq      int    `json:"seq"`
+	Attempt  string `json:"attempt"`
+	Pane     string `json:"pane,omitempty"`
+	Launched bool   `json:"launched,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+type FinishedData struct {
+	Seq    int             `json:"seq"`
+	Status string          `json:"status"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Reason string          `json:"reason,omitempty"`
+}
+
+type PolledData struct {
+	Seq      int             `json:"seq"`
+	Outputs  json.RawMessage `json:"outputs,omitempty"`
+	ExitCode int             `json:"exit_code,omitempty"`
+}
+
+type Question struct {
+	QID         string   `json:"qid"`
+	Label       string   `json:"label,omitempty"`
+	Question    string   `json:"question"`
+	Options     []string `json:"options,omitempty"`
+	Recommended *int     `json:"recommended,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+}
+
+type WaitingData struct {
+	Seq       *int       `json:"seq,omitempty"`
+	Source    string     `json:"source,omitempty"`
+	Questions []Question `json:"questions"`
+	Replaces  []string   `json:"replaces,omitempty"`
+}
+
+type AnsweredData struct {
+	QID    string `json:"qid"`
+	Answer string `json:"answer"`
+}
+
+type AskedBackData struct {
+	QID  string `json:"qid"`
+	Text string `json:"text"`
+}
+
+type Delivery struct {
+	DeliveredData
+	Time time.Time
+	// Idx is the position of the event in the history. Commit times have one-second resolution,
+	// so the order of events is decided by position, not by time.
+	Idx int
+}
+
+// Step is everything recorded about one SDK call (one seq).
+type Step struct {
+	StartedData
+	Started    time.Time
+	StartedIdx int
+	Deliveries []Delivery
+	Finished   *FinishedData
+	FinishedAt time.Time
+	Polled     json.RawMessage
+	HasPolled  bool
+}
+
+func (s *Step) InFlight() bool { return s.Finished == nil }
+
+// Pane returns the pane the step's agent or command was last delivered to.
+func (s *Step) Pane() string {
+	for i := len(s.Deliveries) - 1; i >= 0; i-- {
+		if s.Deliveries[i].Pane != "" {
+			return s.Deliveries[i].Pane
+		}
+	}
+	return ""
+}
+
+// QState tracks one question.
+type QState struct {
+	Question
+	Source    string
+	Seq       *int
+	AskedAt   time.Time
+	AskedIdx  int
+	Answer    string
+	Answered  bool
+	Replaced  bool
+	AskedBack []string
+}
+
+func (q *QState) Open() bool { return !q.Answered && !q.Replaced }
+
+type View struct {
+	Issue  *ledger.Issue
+	Ref    string
+	Head   string
+	Events []ledger.EventCommit
+	Steps  []*Step
+	// Questions in the order they were asked.
+	Questions []*QState
+
+	StartedAt      time.Time // last issue.started
+	RetriedAt      time.Time
+	LastWaiting    time.Time // last issue.waiting
+	LastWaitingIdx int
+	Cleaned        bool
+	// Commit times and positions of the events after which a prompt must be (re)sent.
+	lastAnswered     time.Time
+	lastAskedBack    time.Time
+	lastAnsweredIdx  int
+	lastAskedBackIdx int
+}
+
+// Load builds the view of job id from the ledger.
+func Load(ctx context.Context, l *ledger.Ledger, id string) (*View, error) {
+	ref, head, err := l.Head(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	is, err := l.IssueAt(ctx, head, id)
+	if err != nil {
+		return nil, err
+	}
+	evs, err := l.EventsAt(ctx, head, id)
+	if err != nil {
+		return nil, err
+	}
+	return Build(is, ref, head, evs), nil
+}
+
+// Build derives the view from an issue and its events (oldest first).
+func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
+	v := &View{Issue: is, Ref: ref, Head: head, Events: evs, LastWaitingIdx: -1, lastAnsweredIdx: -1, lastAskedBackIdx: -1}
+	steps := map[int]*Step{}
+	qs := map[string]*QState{}
+	for i, e := range evs {
+		switch e.Type {
+		case ledger.EvIssueStarted:
+			// Use the first start because replay after a retry must see the same clock as the first run.
+			if v.StartedAt.IsZero() {
+				v.StartedAt = e.Time
+			}
+		case ledger.EvStepStarted:
+			var d StartedData
+			if e.Decode(&d) == nil {
+				steps[d.Seq] = &Step{StartedData: d, Started: e.Time, StartedIdx: i}
+			}
+		case ledger.EvStepDelivered:
+			var d DeliveredData
+			if e.Decode(&d) == nil {
+				if s := steps[d.Seq]; s != nil {
+					s.Deliveries = append(s.Deliveries, Delivery{DeliveredData: d, Time: e.Time, Idx: i})
+				}
+			}
+		case ledger.EvStepFinished:
+			var d FinishedData
+			if e.Decode(&d) == nil {
+				if s := steps[d.Seq]; s != nil {
+					s.Finished = &d
+					s.FinishedAt = e.Time
+				}
+			}
+		case ledger.EvStepPolled:
+			var d PolledData
+			if e.Decode(&d) == nil {
+				if s := steps[d.Seq]; s != nil {
+					s.Polled, s.HasPolled = d.Outputs, true
+				}
+			}
+		case ledger.EvIssueWaiting:
+			var d WaitingData
+			if e.Decode(&d) == nil {
+				v.LastWaiting, v.LastWaitingIdx = e.Time, i
+				for _, r := range d.Replaces {
+					if q := qs[r]; q != nil {
+						q.Replaced = true
+					}
+				}
+				for _, q := range d.Questions {
+					st := &QState{Question: q, Source: d.Source, Seq: d.Seq, AskedAt: e.Time, AskedIdx: i}
+					qs[q.QID] = st
+					v.Questions = append(v.Questions, st)
+				}
+			}
+		case ledger.EvIssueAnswered:
+			var d AnsweredData
+			if e.Decode(&d) == nil {
+				if q := qs[d.QID]; q != nil {
+					q.Answer, q.Answered = d.Answer, true
+				}
+				v.lastAnswered, v.lastAnsweredIdx = e.Time, i
+			}
+		case ledger.EvIssueAskedBack:
+			var d AskedBackData
+			if e.Decode(&d) == nil {
+				if q := qs[d.QID]; q != nil {
+					q.AskedBack = append(q.AskedBack, d.Text)
+				}
+				v.lastAskedBack, v.lastAskedBackIdx = e.Time, i
+			}
+		case ledger.EvIssueRetried:
+			v.RetriedAt = e.Time
+			// The step that failed the job and any step left in flight run again.
+			maxSeq := -1
+			for seq := range steps {
+				if seq > maxSeq {
+					maxSeq = seq
+				}
+			}
+			for seq, s := range steps {
+				if s.Finished == nil || (seq == maxSeq && s.Finished.Status == "failed") {
+					delete(steps, seq)
+				}
+			}
+			for _, q := range qs {
+				if q.Open() {
+					q.Replaced = true
+				}
+			}
+		case ledger.EvIssueCleaned:
+			v.Cleaned = true
+		}
+	}
+	seqs := make([]int, 0, len(steps))
+	for s := range steps {
+		seqs = append(seqs, s)
+	}
+	sort.Ints(seqs)
+	for i, s := range seqs {
+		if s != i {
+			break // a gap means later records cannot be replayed
+		}
+		v.Steps = append(v.Steps, steps[s])
+	}
+	return v
+}
+
+// Records turns the steps into replay records.
+func (v *View) Records() []workflow.Record {
+	recs := make([]workflow.Record, 0, len(v.Steps))
+	for _, s := range v.Steps {
+		r := workflow.Record{Seq: s.Seq, Kind: s.Kind, ArgsHash: s.ArgsHash, Site: s.Site, Time: s.Started}
+		if s.Finished != nil {
+			r.Result = s.Finished.Result
+			if len(r.Result) == 0 {
+				r.Result = json.RawMessage("null")
+			}
+			r.Time = s.FinishedAt
+		}
+		recs = append(recs, r)
+	}
+	return recs
+}
+
+// InFlight returns the step that was started and has no result yet.
+func (v *View) InFlight() *Step {
+	if n := len(v.Steps); n > 0 && v.Steps[n-1].InFlight() {
+		return v.Steps[n-1]
+	}
+	return nil
+}
+
+func (v *View) StepCount() int {
+	n := 0
+	for _, e := range v.Events {
+		if e.Type == ledger.EvStepStarted && !e.Time.Before(v.RetriedAt) {
+			n++
+		}
+	}
+	return n
+}
+
+// OpenQuestions returns questions without an answer that were not replaced.
+func (v *View) OpenQuestions() []*QState {
+	var out []*QState
+	for _, q := range v.Questions {
+		if q.Open() {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+func (v *View) Question(qid string) *QState {
+	for _, q := range v.Questions {
+		if q.QID == qid {
+			return q
+		}
+	}
+	return nil
+}
+
+// NextQID numbers questions per issue as q1, q2, ...
+func (v *View) NextQID() int {
+	max := 0
+	for _, q := range v.Questions {
+		if n, err := strconv.Atoi(strings.TrimPrefix(q.QID, "q")); err == nil && n > max {
+			max = n
+		}
+	}
+	return max + 1
+}
+
+// LastPromptTrigger is the time of the last commit after which a prompt goes to the step's
+// agent, step.started, issue.answered or issue.asked_back. A result.json counts only when it was
+// written after this time. step.delivered is not used, it is committed after delivery, and a
+// result written in between must not be treated as stale.
+func (v *View) LastPromptTrigger(s *Step) time.Time {
+	t := s.Started
+	if v.lastAnswered.After(t) {
+		t = v.lastAnswered
+	}
+	if v.lastAskedBack.After(t) {
+		t = v.lastAskedBack
+	}
+	return t
+}
+
+// PromptDeliveredSince reports whether a prompt (not just a launch) reached the step's agent
+// after the event at position idx.
+func (s *Step) PromptDeliveredSince(idx int) bool {
+	for _, d := range s.Deliveries {
+		if !d.Launched && d.Attempt == s.Attempt && d.Idx > idx {
+			return true
+		}
+	}
+	return false
+}
+
+// LastPromptIdx is the position of the last prompt delivered for the current attempt, or the
+// step's start.
+func (s *Step) LastPromptIdx() int {
+	idx := s.StartedIdx
+	for _, d := range s.Deliveries {
+		if !d.Launched && d.Attempt == s.Attempt && d.Idx > idx {
+			idx = d.Idx
+		}
+	}
+	return idx
+}
+
+// PendingAnswerDelivery reports whether questions were answered (or asked back) after the last
+// issue.waiting of this step and the agent has not been told yet.
+func (v *View) PendingAnswerDelivery(s *Step) bool {
+	if v.LastWaitingIdx < s.StartedIdx {
+		return false
+	}
+	trig := max(v.lastAnsweredIdx, v.lastAskedBackIdx)
+	if trig < v.LastWaitingIdx {
+		return false
+	}
+	return !s.PromptDeliveredSince(trig)
+}
+
+// AskedBackPending reports an asked-back that has not been delivered yet.
+func (v *View) AskedBackPending(s *Step) bool {
+	if v.lastAskedBackIdx < v.LastWaitingIdx {
+		return false
+	}
+	return !s.PromptDeliveredSince(v.lastAskedBackIdx)
+}
+
+// AwaitingAskedBackAnswer reports that an asked-back came after the last questions, the agent's
+// next result must be needs_human.
+func (v *View) AwaitingAskedBackAnswer() bool {
+	return v.lastAskedBackIdx > v.LastWaitingIdx
+}
+
+// WaitingDuration sums the time spent waiting for humans since t, from each issue.waiting to the
+// issue.answered that answered its last open question.
+func (v *View) WaitingDuration(since, now time.Time) time.Duration {
+	var total time.Duration
+	var start time.Time
+	open := map[string]bool{}
+	for _, e := range v.Events {
+		if e.Time.Before(since) {
+			continue
+		}
+		switch e.Type {
+		case ledger.EvIssueWaiting:
+			var d WaitingData
+			if e.Decode(&d) == nil {
+				for _, r := range d.Replaces {
+					delete(open, r)
+				}
+				for _, q := range d.Questions {
+					open[q.QID] = true
+				}
+				if start.IsZero() {
+					start = e.Time
+				}
+			}
+		case ledger.EvIssueAnswered:
+			var d AnsweredData
+			if e.Decode(&d) == nil {
+				delete(open, d.QID)
+				if len(open) == 0 && !start.IsZero() {
+					total += e.Time.Sub(start)
+					start = time.Time{}
+				}
+			}
+		}
+	}
+	if !start.IsZero() {
+		total += now.Sub(start)
+	}
+	return total
+}
+
+// SessionUUID returns the claude session UUID recorded for a session value (the index returned
+// by w.session()), or "" when no agent step used it yet.
+func (v *View) SessionUUID(sessionIdx int) string {
+	for _, s := range v.Steps {
+		if s.Kind != KindAgent || s.Session == "" {
+			continue
+		}
+		var a AgentArgs
+		if json.Unmarshal(s.Args, &a) == nil && a.Session != nil && *a.Session == sessionIdx {
+			return s.Session
+		}
+	}
+	return ""
+}
+
+// SessionPane returns the last pane a claude session ran in.
+func (v *View) SessionPane(uuid string) string {
+	pane := ""
+	for _, s := range v.Steps {
+		if s.Session == uuid {
+			if p := s.Pane(); p != "" {
+				pane = p
+			}
+		}
+	}
+	return pane
+}
+
+// SessionFirstStep returns the first agent step of a claude session (it fixed the cwd, addDirs
+// and pane name).
+func (v *View) SessionFirstStep(uuid string) *Step {
+	for _, s := range v.Steps {
+		if s.Kind == KindAgent && s.Session == uuid {
+			return s
+		}
+	}
+	return nil
+}
+
+// CommandPane returns the job's shell pane for w.command().
+func (v *View) CommandPane() string {
+	pane := ""
+	for _, s := range v.Steps {
+		if s.Kind == KindCommand {
+			if p := s.Pane(); p != "" {
+				pane = p
+			}
+		}
+	}
+	return pane
+}
+
+// StepBySession finds the in-flight agent step running claude session uuid.
+func (v *View) StepBySession(uuid string) *Step {
+	s := v.InFlight()
+	if s != nil && s.Kind == KindAgent && s.Session == uuid {
+		return s
+	}
+	return nil
+}
+
+type AgentArgs struct {
+	Prompt       string          `json:"prompt"`
+	Session      *int            `json:"session,omitempty"`
+	Outputs      json.RawMessage `json:"outputs,omitempty"`
+	Label        string          `json:"label,omitempty"`
+	Timeout      string          `json:"timeout,omitempty"`
+	Cwd          string          `json:"cwd,omitempty"`
+	AddDirs      []string        `json:"addDirs,omitempty"`
+	AllowFailure bool            `json:"allowFailure,omitempty"`
+}
+
+type CommandArgs struct {
+	Argv         []string `json:"argv"`
+	Label        string   `json:"label,omitempty"`
+	Timeout      string   `json:"timeout,omitempty"`
+	Cwd          string   `json:"cwd,omitempty"`
+	AllowFailure bool     `json:"allowFailure,omitempty"`
+	Every        string   `json:"every,omitempty"`
+	State        string   `json:"state,omitempty"`
+}
+
+type AskArgs struct {
+	Question string   `json:"question"`
+	Options  []string `json:"options"`
+}
+
+type WorktreeArgs struct {
+	Branch   string `json:"branch"`
+	Repo     string `json:"repo,omitempty"`
+	Existing bool   `json:"existing,omitempty"`
+}
+
+// Paths under the state directory.
+type Paths struct {
+	State string // ~/.local/state/norman/<hash>
+}
+
+func (p Paths) JobDir(id string) string { return filepath.Join(p.State, "jobs", id) }
+func (p Paths) StepDir(id string, seq int) string {
+	return filepath.Join(p.State, "jobs", id, "steps", strconv.Itoa(seq))
+}
+func (p Paths) RevDir(sha string) string      { return filepath.Join(p.State, "rev", sha) }
+func (p Paths) SessionDir(uuid string) string { return filepath.Join(p.State, "sessions", uuid) }
+func (p Paths) Settings(uuid string) string {
+	return filepath.Join(p.State, "sessions", uuid, "settings.json")
+}
+func (p Paths) LogDir() string { return filepath.Join(p.State, "log") }
+
+func FormatQuestion(ts string, q Question) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "- %s %s", ts, q.QID)
+	if q.Label != "" {
+		fmt.Fprintf(&b, " (%s)", q.Label)
+	}
+	fmt.Fprintf(&b, ": %s", oneLine(q.Question))
+	if len(q.Options) > 0 {
+		b.WriteString(sentenceEnd(b.String()) + "選択肢は")
+		for i, o := range q.Options {
+			fmt.Fprintf(&b, " %d) %s", i+1, oneLine(o))
+			if q.Recommended != nil && *q.Recommended == i {
+				b.WriteString(" (推奨)")
+			}
+		}
+	}
+	if q.Reason != "" {
+		fmt.Fprintf(&b, "%s根拠は %s", sentenceEnd(b.String()), oneLine(q.Reason))
+	}
+	return b.String()
+}
+
+// sentenceEnd returns the full stop to put after s, nothing when s already ends a sentence.
+func sentenceEnd(s string) string {
+	s = strings.TrimSpace(s)
+	for _, p := range []string{"。", "？", "！", "?", "!", "."} {
+		if strings.HasSuffix(s, p) {
+			return " "
+		}
+	}
+	return "。"
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(s, "\n", " ")), " ")
+}

@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "issue.asked_back v1 data",
+  "type": "object",
+  "required": ["qid", "text"],
+  "properties": {"qid": {"type": "string"}, "text": {"type": "string"}}
+}

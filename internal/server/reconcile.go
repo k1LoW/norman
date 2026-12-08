@@ -1,0 +1,569 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/k1LoW/norman/internal/job"
+	"github.com/k1LoW/norman/internal/ledger"
+	"github.com/k1LoW/norman/internal/ops"
+	"github.com/k1LoW/norman/internal/workflow"
+)
+
+var ErrLimit = errors.New("too many steps for one job (limits.steps_per_job)")
+
+// Pass is one reconcile pass over every issue. Nothing waits inside it for an agent to finish.
+func (s *Server) Pass(ctx context.Context) {
+	s.passMu.Lock()
+	defer s.passMu.Unlock()
+	if _, _, err := s.H.Ping(ctx); err != nil {
+		if s.herdrOK {
+			s.logf(slog.LevelWarn, "herdr session is not running; holding", "err", err)
+		}
+		s.mu.Lock()
+		s.herdrOK = false
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Lock()
+	s.herdrOK = true
+	s.mu.Unlock()
+
+	issues, err := s.L.ListIssues(ctx)
+	if err != nil {
+		s.logf(slog.LevelError, "list issues", "err", err)
+		return
+	}
+	var queued []*ledger.Issue
+	for _, is := range issues {
+		if ctx.Err() != nil {
+			return
+		}
+		if is.State == ledger.StateDone || is.State == ledger.StateCanceled {
+			if sha, _ := s.L.Repo.Resolve(ctx, ledger.JobRef(is.ID)); sha != "" {
+				s.finalize(ctx, is)
+			}
+			continue
+		}
+		jobSHA, _ := s.L.Repo.Resolve(ctx, ledger.JobRef(is.ID))
+		switch {
+		case jobSHA != "" && !ledger.Active(is.State):
+			s.finalize(ctx, is)
+		case jobSHA != "":
+			if err := s.reconcileJob(ctx, is.ID); err != nil {
+				s.logf(slog.LevelError, "reconcile", "job", ledger.ShortID(is.ID), "err", err)
+			}
+		case is.State == ledger.StateQueued:
+			queued = append(queued, is)
+		}
+		s.notifyState(ctx, is.ID)
+	}
+	sort.Slice(queued, func(i, j int) bool { return queued[i].ID < queued[j].ID })
+	for _, is := range queued {
+		if !s.slotAvailable(ctx) {
+			break
+		}
+		if err := s.startJob(ctx, is); err != nil {
+			s.logf(slog.LevelError, "start", "job", ledger.ShortID(is.ID), "err", err)
+			continue
+		}
+		if err := s.reconcileJob(ctx, is.ID); err != nil {
+			s.logf(slog.LevelError, "reconcile", "job", ledger.ShortID(is.ID), "err", err)
+		}
+	}
+}
+
+// slotAvailable counts running agent steps across the ledger (waiting jobs and polls do not
+// count).
+func (s *Server) slotAvailable(ctx context.Context) bool {
+	return s.runningAgents(ctx) < s.Cfg.Limits.Concurrency
+}
+
+func (s *Server) runningAgents(ctx context.Context) int {
+	refs, err := s.L.Repo.ForEachRef(ctx, strings.TrimSuffix(ledger.JobsPrefix, "/"))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, r := range refs {
+		id := strings.TrimPrefix(r.Name, ledger.JobsPrefix)
+		v, err := job.Load(ctx, s.L, id)
+		if err != nil || v.Issue.State != ledger.StateRunning {
+			continue
+		}
+		if st := v.InFlight(); st != nil && st.Kind == job.KindAgent {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) notifyState(ctx context.Context, id string) {
+	v, err := job.Load(ctx, s.L, id)
+	if err != nil {
+		return
+	}
+	last := time.Time{}
+	if n := len(v.Events); n > 0 {
+		last = v.Events[n-1].Time
+	}
+	if last.Before(s.started.Add(-time.Second)) {
+		return // entered before this server started; already notified then
+	}
+	short := ledger.ShortID(id)
+	switch v.Issue.State {
+	case ledger.StateWaiting:
+		if qs := v.OpenQuestions(); len(qs) > 0 {
+			q := qs[len(qs)-1]
+			s.notifyOnce(ctx, "w:"+id+":"+q.QID, "norman "+short+" waiting", q.QID+": "+firstLine(q.Question.Question))
+		}
+	case ledger.StateFailed:
+		s.notifyOnce(ctx, "f:"+id+":"+last.String(), "norman "+short+" failed", v.Issue.Workflow+" "+v.Issue.Subject)
+	case ledger.StateReview:
+		s.notifyOnce(ctx, "r:"+id+":"+v.LastWaiting.String()+fmt.Sprint(len(v.Steps)), "norman "+short+" review", v.Issue.Subject)
+	}
+}
+
+func firstLine(s string) string {
+	s, _, _ = strings.Cut(s, "\n")
+	return s
+}
+
+// startJob takes the subject claim, cuts jobs/<id> from main and records issue.started with the
+// main commit as workflow_rev.
+func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
+	mainHead, err := s.L.Repo.Resolve(ctx, ledger.MainRef)
+	if err != nil {
+		return err
+	}
+	if ok, _ := s.L.Repo.Exists(ctx, mainHead, "workflows/"+is.Workflow+"/main.ts"); !ok {
+		_, err := ops.Emit(ctx, s.L, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueFailed, is.ID, is.Subject,
+			map[string]any{"reason": "workflow " + is.Workflow + " does not exist"}, func(tx *ledger.Tx, cur *ledger.Issue) error {
+				if cur.State != ledger.StateQueued {
+					return ledger.ErrAbort
+				}
+				cur.State = ledger.StateFailed
+				cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 動かさない。workflow %s が無い", ledger.Timestamp(tx.Time), is.Workflow))
+				return tx.PutIssue(cur)
+			})
+		if errors.Is(err, ledger.ErrAbort) {
+			return nil
+		}
+		return err
+	}
+	if is.Subject != "" {
+		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
+		ok, err := ops.ClaimFor(ctx, s.L, ref, is.ID)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil // another job holds the subject; stay queued
+		}
+	}
+	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
+		ledger.EvIssueStarted, is.ID, is.Subject, map[string]any{"workflow_rev": mainHead}, func(tx *ledger.Tx, cur *ledger.Issue) error {
+			if cur.State != ledger.StateQueued {
+				return fmt.Errorf("issue is %s", cur.State)
+			}
+			cur.State = ledger.StateRunning
+			cur.WorkflowRev = mainHead
+			cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 着手する。workflow %s を %s の版で動かす", ledger.Timestamp(tx.Time), cur.Workflow, mainHead[:12]))
+			return tx.PutIssue(cur)
+		})
+	if err == nil {
+		s.logf(slog.LevelInfo, "started", "job", ledger.ShortID(is.ID), "workflow", is.Workflow, "subject", is.Subject)
+	}
+	return err
+}
+
+// reconcileJob is one reconcile step for a running job.
+func (s *Server) reconcileJob(ctx context.Context, id string) error {
+	for range 20 { // a pass may take several immediate steps (session, worktree, ...)
+		v, err := job.Load(ctx, s.L, id)
+		if err != nil {
+			return err
+		}
+		if !ledger.Active(v.Issue.State) {
+			return nil
+		}
+		if st := v.InFlight(); st != nil {
+			again, err := s.checkInFlight(ctx, v, st)
+			if err != nil || !again {
+				return err
+			}
+			continue
+		}
+		b, err := s.Loader.Load(ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
+		if err != nil {
+			return s.failJob(ctx, v, err.Error())
+		}
+		env, err := s.env(ctx, v)
+		if err != nil {
+			return err
+		}
+		out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), nil)
+		switch {
+		case out.Err != nil:
+			reason := out.Err.Error()
+			var me *workflow.MismatchError
+			if errors.As(out.Err, &me) {
+				reason += " (at " + b.OriginalSite(me.Site) + ")"
+			}
+			return s.failJob(ctx, v, reason)
+		case out.Done:
+			return s.completeJob(ctx, v)
+		case out.Next == nil:
+			return nil
+		case v.StepCount() >= s.Cfg.Limits.StepsPerJob:
+			return s.failJob(ctx, v, ErrLimit.Error())
+		case out.Next.Kind == job.KindAgent && !s.slotAvailable(ctx):
+			return nil
+		}
+		if err := s.startStep(ctx, v, out.Next, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// env builds what the workflow sees.
+func (s *Server) env(ctx context.Context, v *job.View) (workflow.Env, error) {
+	is := v.Issue
+	revDir, err := s.exportRev(ctx, is.WorkflowRev)
+	if err != nil {
+		return workflow.Env{}, err
+	}
+	e := workflow.Env{Subject: is.Subject, Params: is.Params, Ledger: revDir, Request: s.request(ctx, v)}
+	if o, r, _, ok := ledger.SubjectParts(is.Subject); ok {
+		e.Repo = o + "/" + r
+	}
+	sum := sha256.Sum256([]byte(is.ID))
+	e.Seed = [2]uint64{binary.BigEndian.Uint64(sum[:8]), binary.BigEndian.Uint64(sum[8:16])}
+	return e, nil
+}
+
+// request is the body at filing time, issue.created's request, or for a hand-pushed issue the
+// body in the commit that added the file (provisional).
+func (s *Server) request(ctx context.Context, v *job.View) string {
+	for _, e := range v.Events {
+		if e.Type == ledger.EvIssueCreated {
+			var d struct {
+				Request string `json:"request"`
+			}
+			if e.Decode(&d) == nil {
+				return d.Request
+			}
+		}
+	}
+	out, err := s.L.Repo.Git(ctx, "log", "--diff-filter=A", "--format=%H", v.Head, "--", ledger.IssuePath(v.Issue.ID))
+	if err == nil && out != "" {
+		lines := strings.Split(out, "\n")
+		sha := lines[len(lines)-1]
+		if b, ok, _ := s.L.Repo.ReadFile(ctx, sha, ledger.IssuePath(v.Issue.ID)); ok {
+			if is, err := ledger.ParseIssue(b); err == nil {
+				return ledger.Request(is.Body)
+			}
+		}
+	}
+	return ledger.Request(v.Issue.Body)
+}
+
+// exportRev writes playbooks/ and settings/ at rev to rev/<sha>/ once; it is never rewritten.
+func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
+	dir := s.Paths.RevDir(rev)
+	if _, err := os.Stat(dir); err == nil {
+		return dir, nil
+	}
+	tmp := dir + ".tmp-" + uuid.NewString()[:8]
+	for _, top := range []string{"playbooks", "settings"} {
+		entries, err := s.L.Repo.ListTree(ctx, rev, top, true)
+		if err != nil {
+			return "", err
+		}
+		for _, e := range entries {
+			if e.Type != "blob" {
+				continue
+			}
+			data, _, err := s.L.Repo.ReadFile(ctx, rev, e.Path)
+			if err != nil {
+				return "", err
+			}
+			p := filepath.Join(tmp, filepath.FromSlash(e.Path))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(p, data, 0o444); err != nil {
+				return "", err
+			}
+		}
+	}
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dir); err != nil {
+		os.RemoveAll(tmp)
+		if _, statErr := os.Stat(dir); statErr == nil {
+			return dir, nil
+		}
+		return "", err
+	}
+	return dir, nil
+}
+
+// startStep commits step.started, the intent, before anything is done.
+func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b *workflow.Bundle) error {
+	d := job.StartedData{Seq: n.Seq, Kind: n.Kind, ArgsHash: n.ArgsHash, Site: n.Site, Attempt: uuid.NewString(), Args: n.Args}
+	var label, state string
+	newSession := ""
+	switch n.Kind {
+	case job.KindAgent:
+		var a job.AgentArgs
+		_ = json.Unmarshal(n.Args, &a)
+		label = a.Label
+		if a.Session != nil {
+			d.Session = v.SessionUUID(*a.Session)
+		}
+		if d.Session == "" {
+			d.Session = uuid.NewString()
+			newSession = d.Session
+		}
+	case job.KindCommand, job.KindPoll:
+		var a job.CommandArgs
+		_ = json.Unmarshal(n.Args, &a)
+		label = a.Label
+		if n.Kind == job.KindPoll && a.State == ledger.StateReview {
+			state = ledger.StateReview
+		}
+	}
+	d.Label = label
+	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvStepStarted, v.Issue.ID, v.Issue.Subject, d, func(tx *ledger.Tx, is *ledger.Issue) error {
+		if is.State != ledger.StateRunning {
+			return fmt.Errorf("issue is %s", is.State)
+		}
+		if newSession != "" {
+			is.Sessions = append(is.Sessions, newSession)
+		}
+		if state != "" {
+			is.State = state
+		}
+		return tx.PutIssue(is)
+	})
+	if err == nil {
+		s.logf(slog.LevelInfo, "step started", "job", ledger.ShortID(v.Issue.ID), "seq", n.Seq, "kind", n.Kind, "label", label, "at", b.OriginalSite(n.Site))
+	}
+	return err
+}
+
+// finishStep commits step.finished with the step directory's result and artifacts (logs are
+// left out of the ledger). mutate may change the issue in the same commit.
+func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, status string, result any, reason string, mutate func(*ledger.Issue)) error {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
+	files := collectArtifacts(dir)
+	d := job.FinishedData{Seq: st.Seq, Status: status, Result: raw, Reason: reason}
+	_, err = ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvStepFinished, v.Issue.ID, v.Issue.Subject, d, func(tx *ledger.Tx, is *ledger.Issue) error {
+		for rel, data := range files {
+			tx.Put(fmt.Sprintf("jobs/%s/steps/%d/%s", is.ID, st.Seq, rel), data)
+		}
+		if is.State == ledger.StateReview {
+			is.State = ledger.StateRunning
+		}
+		if mutate != nil {
+			mutate(is)
+		}
+		if status == "failed" && reason != "" {
+			is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 工程 %d (%s) が失敗した。%s", ledger.Timestamp(tx.Time), st.Seq, st.Kind, reason))
+		}
+		return tx.PutIssue(is)
+	})
+	if err == nil {
+		s.logf(slog.LevelInfo, "step finished", "job", ledger.ShortID(v.Issue.ID), "seq", st.Seq, "status", status, "reason", reason)
+	}
+	return err
+}
+
+func collectArtifacts(dir string) map[string][]byte {
+	out := map[string][]byte{}
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasSuffix(p, ".log") {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return nil
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			out[filepath.ToSlash(rel)] = b
+		}
+		return nil
+	})
+	return out
+}
+
+// completeJob closes what the job opened, then records done with the IDs removed and the issue
+// archived, and merges the job branch. Closing first keeps the commit's IDs truthful; closing
+// again after a crash is harmless because closing a missing pane does nothing.
+func (s *Server) completeJob(ctx context.Context, v *job.View) error {
+	is := v.Issue
+	for _, p := range is.Panes {
+		if err := s.H.ClosePane(ctx, p); err != nil {
+			s.logf(slog.LevelWarn, "close pane", "pane", p, "err", err)
+		}
+	}
+	var ws string
+	if is.Tab != "" {
+		if t, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
+			ws = t.WorkspaceID
+			_ = s.H.CloseTab(ctx, is.Tab)
+		}
+	}
+	for _, w := range is.Worktrees {
+		if err := removeWorktree(ctx, w); err != nil {
+			s.logf(slog.LevelWarn, "remove worktree", "path", w.Path, "err", err)
+		}
+		_ = s.L.Release(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch))
+	}
+	if ws != "" {
+		s.closeWorkspaceIfEmpty(ctx, ws)
+	}
+	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
+		if !ledger.Active(cur.State) {
+			return ledger.ErrAbort
+		}
+		cur.State = ledger.StateDone
+		cur.Panes, cur.Tab, cur.Worktrees = nil, "", nil
+		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 終わった", ledger.Timestamp(tx.Time)))
+		return tx.MoveIssue(cur, ledger.DonePath(cur.ID, tx.Time))
+	})
+	if err != nil && !errors.Is(err, ledger.ErrAbort) {
+		return err
+	}
+	s.logf(slog.LevelInfo, "done", "job", ledger.ShortID(is.ID))
+	cur, _, err := s.L.Current(ctx, is.ID)
+	if err != nil {
+		return err
+	}
+	s.finalize(ctx, cur)
+	s.broadcastDone(is.ID)
+	return nil
+}
+
+func (s *Server) closeWorkspaceIfEmpty(ctx context.Context, ws string) {
+	panes, err := s.H.ListPanes(ctx, ws)
+	if err == nil && len(panes) == 0 {
+		_ = s.H.CloseWorkspace(ctx, ws)
+	}
+}
+
+// failJob records failed on the job branch; panes and worktrees stay for a human to look at.
+func (s *Server) failJob(ctx context.Context, v *job.View, reason string) error {
+	is := v.Issue
+	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueFailed, is.ID, is.Subject, map[string]any{"reason": reason}, func(tx *ledger.Tx, cur *ledger.Issue) error {
+		if !ledger.Active(cur.State) {
+			return ledger.ErrAbort
+		}
+		cur.State = ledger.StateFailed
+		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 失敗にする。%s", ledger.Timestamp(tx.Time), oneLine(reason)))
+		return tx.PutIssue(cur)
+	})
+	if err != nil && !errors.Is(err, ledger.ErrAbort) {
+		return err
+	}
+	s.logf(slog.LevelWarn, "failed", "job", ledger.ShortID(is.ID), "reason", reason)
+	cur, _, err := s.L.Current(ctx, is.ID)
+	if err != nil {
+		return err
+	}
+	s.finalize(ctx, cur)
+	return nil
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(s, "\n", " ")), " ")
+}
+
+// finalize handles a job branch whose issue has finished, interrupt a canceled job's running
+// work, merge the branch into main and release the subject claim.
+func (s *Server) finalize(ctx context.Context, is *ledger.Issue) {
+	if is.State == ledger.StateCanceled {
+		if v, err := job.Load(ctx, s.L, is.ID); err == nil {
+			if st := v.InFlight(); st != nil {
+				switch st.Kind {
+				case job.KindAgent:
+					if p := st.Pane(); p != "" {
+						_ = s.H.SendKeys(ctx, p, []string{"ctrl+c"})
+					}
+				case job.KindCommand:
+					if p := st.Pane(); p != "" {
+						_ = s.H.PaneSendKeys(ctx, p, []string{"ctrl+c"})
+					}
+				}
+			}
+		}
+	}
+	if err := s.L.MergeJob(ctx, is.ID); err != nil {
+		s.logf(slog.LevelError, "merge job branch", "job", ledger.ShortID(is.ID), "err", err)
+		s.notifyOnce(ctx, "m:"+is.ID, "norman "+ledger.ShortID(is.ID)+" merge failed", err.Error())
+		return
+	}
+	if is.Subject != "" {
+		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
+		if owner, _, _ := s.L.ClaimOwner(ctx, ref); owner == is.ID {
+			_ = s.L.Release(ctx, ref)
+		}
+	}
+}
+
+// recover runs once at start, release claims that no job owns.
+func (s *Server) recover(ctx context.Context) {
+	refs, err := s.L.Repo.ForEachRef(ctx, strings.TrimSuffix(ledger.ClaimsPrefix, "/"))
+	if err != nil {
+		return
+	}
+	for _, r := range refs {
+		owner, _, err := s.L.ClaimOwner(ctx, r.Name)
+		if err != nil {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(r.Name, ledger.ClaimsPrefix+"subjects/"):
+			if sha, _ := s.L.Repo.Resolve(ctx, ledger.JobRef(owner)); sha == "" {
+				if is, _, err := s.L.Current(ctx, owner); err == nil && is.State == ledger.StateQueued {
+					continue // claimed by retry, about to start
+				}
+				s.logf(slog.LevelInfo, "release orphaned claim", "ref", r.Name)
+				_ = s.L.Release(ctx, r.Name)
+			}
+		case strings.HasPrefix(r.Name, ledger.ClaimsPrefix+"worktrees/"):
+			is, _, err := s.L.Current(ctx, owner)
+			keep := false
+			if err == nil {
+				for _, w := range is.Worktrees {
+					if ledger.WorktreeClaimRef(w.Repo, w.Branch) == r.Name {
+						keep = true
+					}
+				}
+			}
+			if !keep {
+				s.logf(slog.LevelInfo, "release orphaned claim", "ref", r.Name)
+				_ = s.L.Release(ctx, r.Name)
+			}
+		}
+	}
+}

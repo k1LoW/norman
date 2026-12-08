@@ -1,0 +1,285 @@
+package ops
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/k1LoW/norman/internal/job"
+	"github.com/k1LoW/norman/internal/ledger"
+)
+
+// Answer texts with a special meaning for agent steps.
+const (
+	AnswerRetry      = "工程をやり直す"
+	AnswerStop       = "止める"
+	AnswerPermission = "許可を足したので続ける"
+)
+
+func loadTx(tx *ledger.Tx, id string) (*job.View, error) {
+	l := tx.Ledger()
+	evs, err := l.EventsAt(tx.Context(), tx.Base, id)
+	if err != nil {
+		return nil, err
+	}
+	is, err := tx.Issue(id)
+	if err != nil {
+		return nil, err
+	}
+	return job.Build(is, tx.Ref, tx.Base, evs), nil
+}
+
+// Wait records questions on the job branch, the issue goes to waiting, the questions get ids and
+// are copied into the 質問 section, all in one commit with issue.waiting. replaceOpen closes
+// questions still open (an asked-back answer re-asks them).
+func Wait(ctx context.Context, l *ledger.Ledger, id string, seq *int, source string, qs []job.Question, replaceOpen bool) ([]string, error) {
+	if len(qs) == 0 {
+		return nil, errors.New("no questions")
+	}
+	var qids []string
+	ref := ledger.JobRef(id)
+	_, err := l.Commit(ctx, ref, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+		v, err := loadTx(tx, id)
+		if err != nil {
+			return err
+		}
+		is := v.Issue
+		if !ledger.Active(is.State) {
+			return fmt.Errorf("issue %s is %s", id, is.State)
+		}
+		next := v.NextQID()
+		qids = nil
+		data := job.WaitingData{Seq: seq, Source: source}
+		if replaceOpen {
+			for _, q := range v.OpenQuestions() {
+				data.Replaces = append(data.Replaces, q.QID)
+			}
+		}
+		ts := ledger.Timestamp(tx.Time)
+		var lines []string
+		for i, q := range qs {
+			q.QID = "q" + strconv.Itoa(next+i)
+			qids = append(qids, q.QID)
+			data.Questions = append(data.Questions, q)
+			lines = append(lines, job.FormatQuestion(ts, q))
+		}
+		for _, r := range data.Replaces {
+			is.Body = appendUnderQuestion(is.Body, r, fmt.Sprintf("  - %s 聞き返しで置き換え (%s)", ts, strings.Join(qids, ", ")))
+		}
+		is.Body = ledger.AppendToSection(is.Body, ledger.SectionQuestions, lines...)
+		is.State = ledger.StateWaiting
+		if err := tx.PutIssue(is); err != nil {
+			return err
+		}
+		ev, err := ledger.NewEvent(ledger.EvIssueWaiting, id, is.Subject, data)
+		if err != nil {
+			return err
+		}
+		tx.SetEvent(ev)
+		return nil
+	})
+	return qids, err
+}
+
+// appendUnderQuestion inserts a sub-item after the question line for qid and its existing
+// sub-items.
+func appendUnderQuestion(body, qid, line string) string {
+	lines := strings.Split(body, "\n")
+	idx := -1
+	for i, l := range lines {
+		f := strings.Fields(l)
+		if len(f) >= 3 && f[0] == "-" && (f[2] == qid || strings.HasPrefix(f[2], qid+":")) {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return body
+	}
+	j := idx + 1
+	for j < len(lines) && strings.HasPrefix(lines[j], "  ") {
+		j++
+	}
+	out := append([]string{}, lines[:j]...)
+	out = append(out, line)
+	out = append(out, lines[j:]...)
+	return strings.Join(out, "\n")
+}
+
+// ResolveAnswer maps an option number to the option text.
+func ResolveAnswer(q *job.QState, answer string) string {
+	if n, err := strconv.Atoi(strings.TrimSpace(answer)); err == nil && n >= 1 && n <= len(q.Options) {
+		return q.Options[n-1]
+	}
+	return answer
+}
+
+// Answer records a human answer. When it answers the last open question the issue goes back to
+// running. A second answer to the same question is refused.
+func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (resolved string, err error) {
+	ref := ledger.JobRef(id)
+	if sha, _ := l.Repo.Resolve(ctx, ref); sha == "" {
+		return "", fmt.Errorf("issue %s has no running job", id)
+	}
+	_, err = l.Commit(ctx, ref, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+		v, err := loadTx(tx, id)
+		if err != nil {
+			return err
+		}
+		is := v.Issue
+		if is.State != ledger.StateWaiting {
+			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
+		}
+		q := v.Question(qid)
+		switch {
+		case q == nil:
+			return fmt.Errorf("issue %s has no question %s", id, qid)
+		case q.Answered:
+			return fmt.Errorf("%s is already answered: %s", qid, q.Answer)
+		case q.Replaced:
+			return fmt.Errorf("%s was replaced after an ask-back", qid)
+		}
+		resolved = ResolveAnswer(q, answer)
+		is.Body = ledger.AppendToSection(is.Body, ledger.SectionAnswers, fmt.Sprintf("- %s %s: %s", ledger.Timestamp(tx.Time), qid, oneLine(resolved)))
+		remaining := 0
+		for _, o := range v.OpenQuestions() {
+			if o.QID != qid {
+				remaining++
+			}
+		}
+		if remaining == 0 {
+			is.State = ledger.StateRunning
+		}
+		if err := tx.PutIssue(is); err != nil {
+			return err
+		}
+		ev, err := ledger.NewEvent(ledger.EvIssueAnswered, id, is.Subject, job.AnsweredData{QID: qid, Answer: resolved})
+		if err != nil {
+			return err
+		}
+		tx.SetEvent(ev)
+		return nil
+	})
+	return resolved, err
+}
+
+// AskBack records a question back to the agent about an open question.
+func AskBack(ctx context.Context, l *ledger.Ledger, id, qid, text string) error {
+	ref := ledger.JobRef(id)
+	if sha, _ := l.Repo.Resolve(ctx, ref); sha == "" {
+		return fmt.Errorf("issue %s has no running job", id)
+	}
+	_, err := l.Commit(ctx, ref, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+		v, err := loadTx(tx, id)
+		if err != nil {
+			return err
+		}
+		is := v.Issue
+		if is.State != ledger.StateWaiting {
+			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
+		}
+		q := v.Question(qid)
+		switch {
+		case q == nil:
+			return fmt.Errorf("issue %s has no question %s", id, qid)
+		case !q.Open():
+			return fmt.Errorf("%s is already answered or replaced", qid)
+		case q.Source == "ask" || q.Source == "blocked":
+			return fmt.Errorf("%s did not come from the agent's work; answer it instead", qid)
+		}
+		is.Body = appendUnderQuestion(is.Body, qid, fmt.Sprintf("  - %s 聞き返し: %s", ledger.Timestamp(tx.Time), oneLine(text)))
+		if err := tx.PutIssue(is); err != nil {
+			return err
+		}
+		ev, err := ledger.NewEvent(ledger.EvIssueAskedBack, id, is.Subject, job.AskedBackData{QID: qid, Text: text})
+		if err != nil {
+			return err
+		}
+		tx.SetEvent(ev)
+		return nil
+	})
+	return err
+}
+
+// Stop cancels an issue. A running job is canceled on its branch; the server then interrupts the
+// agent or command and merges the branch. Other states are canceled on main.
+func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
+	ref, _, err := l.Head(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = Emit(ctx, l, ref, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", map[string]any{"reason": reason}, func(tx *ledger.Tx, is *ledger.Issue) error {
+		switch is.State {
+		case ledger.StateDone, ledger.StateCanceled:
+			return fmt.Errorf("issue %s is already %s", id, is.State)
+		}
+		if ref == ledger.MainRef && !(is.State == ledger.StateProposed || is.State == ledger.StateQueued || is.State == ledger.StateFailed) {
+			return fmt.Errorf("issue %s is %s without a job branch", id, is.State)
+		}
+		is.State = ledger.StateCanceled
+		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 止めた。%s", ledger.Timestamp(tx.Time), oneLine(reason)))
+		return tx.PutIssue(is)
+	})
+	return err
+}
+
+// Retry puts a failed or canceled issue back in the queue after taking its subject claim again.
+func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
+	if sha, _ := l.Repo.Resolve(ctx, ledger.JobRef(id)); sha != "" {
+		return fmt.Errorf("issue %s still has a job branch; wait for it to finish", id)
+	}
+	is, err := l.IssueAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
+	if err != nil {
+		return err
+	}
+	if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
+		return fmt.Errorf("issue %s is %s; only failed or canceled issues can be retried", id, is.State)
+	}
+	evs, err := l.EventsAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
+	if err != nil {
+		return err
+	}
+	for _, e := range evs {
+		if e.Type == ledger.EvIssueCleaned {
+			return fmt.Errorf("issue %s was cleaned; file a new issue instead", id)
+		}
+	}
+	if is.Subject != "" {
+		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
+		ok, err := ClaimFor(ctx, l, ref, id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			owner, _, _ := l.ClaimOwner(ctx, ref)
+			return fmt.Errorf("another %s job for %s is running: %s", is.Workflow, is.Subject, owner)
+		}
+	}
+	_, err = Emit(ctx, l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueRetried, id, is.Subject, nil, func(tx *ledger.Tx, is *ledger.Issue) error {
+		if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
+			return fmt.Errorf("issue %s is %s", id, is.State)
+		}
+		is.State = ledger.StateQueued
+		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s やり直す", ledger.Timestamp(tx.Time)))
+		return tx.PutIssue(is)
+	})
+	return err
+}
+
+// ClaimFor takes a claim for job id; a claim the job already holds counts as taken.
+func ClaimFor(ctx context.Context, l *ledger.Ledger, ref, id string) (bool, error) {
+	ok, err := l.Claim(ctx, ref, id)
+	if err != nil || ok {
+		return ok, err
+	}
+	owner, _, err := l.ClaimOwner(ctx, ref)
+	if err != nil {
+		return false, err
+	}
+	return owner == id, nil
+}
+
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(s, "\n", " ")), " ")
+}

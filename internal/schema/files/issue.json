@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "norman issue frontmatter",
+  "type": "object",
+  "required": ["id", "workflow", "state"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "format": "uuid"},
+    "workflow": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+    "workflow_rev": {"type": ["string", "null"]},
+    "subject": {"type": ["string", "null"], "pattern": "^$|^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$"},
+    "params": {"type": ["object", "null"]},
+    "state": {"enum": ["proposed", "queued", "running", "waiting", "review", "done", "failed", "canceled"]},
+    "parent": {"type": ["string", "null"]},
+    "created_by": {"type": ["string", "null"]},
+    "sessions": {"type": ["array", "null"], "items": {"type": "string", "format": "uuid"}},
+    "tab": {"type": ["string", "null"]},
+    "panes": {"type": ["array", "null"], "items": {"type": "string"}},
+    "worktrees": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "required": ["repo", "branch", "path"],
+        "properties": {
+          "repo": {"type": "string"},
+          "branch": {"type": "string"},
+          "path": {"type": "string"}
+        }
+      }
+    }
+  }
+}

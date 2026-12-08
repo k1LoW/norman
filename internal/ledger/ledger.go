@@ -1,0 +1,536 @@
+// Package ledger reads and writes the norman ledger, a bare git repo that is the only source of
+// truth for issues and job history.
+package ledger
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/k1LoW/norman/internal/gitx"
+	"github.com/k1LoW/norman/internal/schema"
+)
+
+const (
+	MainRef      = "refs/heads/main"
+	JobsPrefix   = "refs/heads/jobs/"
+	ClaimsPrefix = "refs/norman/claims/"
+)
+
+func JobRef(id string) string { return JobsPrefix + id }
+
+func SubjectClaimRef(workflow, subject string) (string, bool) {
+	owner, repo, num, ok := SubjectParts(subject)
+	if !ok {
+		return "", false
+	}
+	return fmt.Sprintf("%ssubjects/%s/%s/%s/%s", ClaimsPrefix, workflow, owner, repo, num), true
+}
+
+func WorktreeClaimRef(repo, branch string) string {
+	return ClaimsPrefix + "worktrees/" + repo + "/" + branch
+}
+
+func ValidateFrontmatter(v any) error { return schema.ValidateIssue(v) }
+
+type Ledger struct {
+	Path string
+	Repo *gitx.Repo
+	// Now is the clock for commit times; tests replace it.
+	Now func() time.Time
+	Log *slog.Logger
+}
+
+var ErrNotLedger = errors.New("not a norman ledger")
+
+// Open checks that path is a bare repo whose main tree has the ledger layout.
+func Open(ctx context.Context, path string) (*Ledger, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	r := gitx.Open(abs)
+	if !r.IsBare(ctx) {
+		return nil, fmt.Errorf("%w: %s is not a bare git repository", ErrNotLedger, abs)
+	}
+	l := &Ledger{Path: abs, Repo: r, Now: time.Now, Log: slog.Default()}
+	head, err := r.Resolve(ctx, MainRef)
+	if err != nil {
+		return nil, err
+	}
+	if head == "" {
+		return nil, fmt.Errorf("%w: %s has no main branch", ErrNotLedger, abs)
+	}
+	for _, p := range []string{"issues", "workflows"} {
+		if ok, _ := r.Exists(ctx, head, p); !ok {
+			return nil, fmt.Errorf("%w: main of %s has no %s/", ErrNotLedger, abs, p)
+		}
+	}
+	return l, nil
+}
+
+// Tx is one commit being prepared against the current head of a ref.
+type Tx struct {
+	l       *Ledger
+	ctx     context.Context
+	Ref     string
+	Head    string // "" when the ref does not exist yet
+	Base    string // commit whose tree the changes apply to (Head, or the fork point)
+	Time    time.Time
+	changes []gitx.Change
+	written map[string][]byte
+	deleted map[string]bool
+	event   *Event
+	message string
+	parents []string
+}
+
+func (tx *Tx) Context() context.Context { return tx.ctx }
+
+// ReadFile reads a path as it will be after the changes staged so far.
+func (tx *Tx) ReadFile(path string) ([]byte, bool, error) {
+	if tx.deleted[path] {
+		return nil, false, nil
+	}
+	if b, ok := tx.written[path]; ok {
+		return b, true, nil
+	}
+	if tx.Base == "" {
+		return nil, false, nil
+	}
+	return tx.l.Repo.ReadFile(tx.ctx, tx.Base, path)
+}
+
+func (tx *Tx) Put(path string, data []byte) {
+	delete(tx.deleted, path)
+	tx.written[path] = data
+	tx.changes = append(tx.changes, gitx.Change{Path: path, Data: data})
+}
+
+func (tx *Tx) Delete(path string) {
+	delete(tx.written, path)
+	tx.deleted[path] = true
+	tx.changes = append(tx.changes, gitx.Change{Path: path, Delete: true})
+}
+
+// Issue reads issue id at the base of the transaction.
+func (tx *Tx) Issue(id string) (*Issue, error) {
+	return tx.l.issueAt(tx.ctx, tx.Base, id, tx)
+}
+
+// PutIssue validates and stages an issue file at its Path.
+func (tx *Tx) PutIssue(is *Issue) error {
+	if err := is.Validate(); err != nil {
+		return err
+	}
+	b, err := is.Marshal()
+	if err != nil {
+		return err
+	}
+	if is.Path == "" {
+		is.Path = IssuePath(is.ID)
+	}
+	tx.Put(is.Path, b)
+	return nil
+}
+
+// MoveIssue stages moving an issue file to a new path (used once, when it is archived as done).
+func (tx *Tx) MoveIssue(is *Issue, newPath string) error {
+	if is.Path != "" && is.Path != newPath {
+		tx.Delete(is.Path)
+	}
+	is.Path = newPath
+	return tx.PutIssue(is)
+}
+
+// SetEvent sets the event carried by this commit.
+func (tx *Tx) SetEvent(e *Event) { tx.event = e }
+
+// SetMessage sets the commit message for commits that carry no event (definitions, merges).
+func (tx *Tx) SetMessage(m string) { tx.message = m }
+
+func (tx *Tx) SetParents(p ...string) { tx.parents = p }
+
+// ErrAbort lets a Tx function stop without committing and without being treated as a failure.
+var ErrAbort = errors.New("aborted")
+
+type CommitOptions struct {
+	// CreateFrom is the commit a missing ref is created from (its tree is the base and it is the
+	// parent). Without it, a missing ref is an error.
+	CreateFrom string
+	// MustNotExist creates the ref only when it does not exist yet.
+	MustNotExist bool
+}
+
+const maxRetries = 30
+
+// Commit runs fn against the current head of ref and commits the result with an expected-value
+// update-ref. On a lost race it re-reads the head and runs fn again, so fn must decide from what
+// it reads in tx whether the operation is still allowed.
+func (l *Ledger) Commit(ctx context.Context, ref string, opts CommitOptions, fn func(tx *Tx) error) (string, error) {
+	for range maxRetries {
+		head, err := l.Repo.Resolve(ctx, ref)
+		if err != nil {
+			return "", err
+		}
+		if head != "" && opts.MustNotExist {
+			return "", fmt.Errorf("%s already exists", ref)
+		}
+		base := head
+		if head == "" {
+			if opts.CreateFrom == "" {
+				return "", fmt.Errorf("%s does not exist", ref)
+			}
+			base = opts.CreateFrom
+		}
+		tx := &Tx{
+			l: l, ctx: ctx, Ref: ref, Head: head, Base: base,
+			Time:    l.Now().Truncate(time.Second),
+			written: map[string][]byte{}, deleted: map[string]bool{},
+		}
+		if err := fn(tx); err != nil {
+			return "", err
+		}
+		sha, err := l.write(ctx, tx)
+		if errors.Is(err, gitx.ErrRefConflict) {
+			continue
+		}
+		return sha, err
+	}
+	return "", fmt.Errorf("gave up committing to %s after %d conflicts", ref, maxRetries)
+}
+
+func (l *Ledger) write(ctx context.Context, tx *Tx) (string, error) {
+	issueChanged := false
+	for _, c := range tx.changes {
+		if strings.HasPrefix(c.Path, "issues/") && strings.HasSuffix(c.Path, ".md") {
+			issueChanged = true
+		}
+	}
+	var msg string
+	switch {
+	case tx.event != nil:
+		if err := tx.event.Validate(); err != nil {
+			return "", err
+		}
+		m, err := tx.event.Message()
+		if err != nil {
+			return "", err
+		}
+		msg = m
+	case issueChanged:
+		return "", errors.New("an issue change must be committed together with its event")
+	case tx.message != "":
+		msg = tx.message
+	default:
+		return "", errors.New("commit has neither an event nor a message")
+	}
+	var baseTree string
+	if tx.Base != "" {
+		baseTree = tx.Base + "^{tree}"
+	}
+	tree, err := l.Repo.BuildTree(ctx, baseTree, tx.changes)
+	if err != nil {
+		return "", err
+	}
+	parents := tx.parents
+	if parents == nil && tx.Base != "" {
+		parents = []string{tx.Base}
+	}
+	sha, err := l.Repo.CommitTree(ctx, tree, parents, msg, tx.Time)
+	if err != nil {
+		return "", err
+	}
+	if err := l.Repo.UpdateRef(ctx, tx.Ref, sha, tx.Head); err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+// Claim takes a claim ref. It succeeds only when the ref does not exist yet. The claim points to
+// a commit that names the job.
+func (l *Ledger) Claim(ctx context.Context, ref, jobID string) (bool, error) {
+	tree, err := l.Repo.BuildTree(ctx, "", nil)
+	if err != nil {
+		return false, err
+	}
+	sha, err := l.Repo.CommitTree(ctx, tree, nil, "claim "+jobID+"\n\njob: "+jobID+"\n", l.Now())
+	if err != nil {
+		return false, err
+	}
+	err = l.Repo.UpdateRef(ctx, ref, sha, "")
+	if errors.Is(err, gitx.ErrRefConflict) {
+		return false, nil
+	}
+	if err != nil {
+		// update-ref with a zero old value fails when the ref exists.
+		if cur, _ := l.Repo.Resolve(ctx, ref); cur != "" {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// ClaimOwner returns the job id a claim ref names, or "" when the ref does not exist.
+func (l *Ledger) ClaimOwner(ctx context.Context, ref string) (string, string, error) {
+	sha, err := l.Repo.Resolve(ctx, ref)
+	if err != nil || sha == "" {
+		return "", "", err
+	}
+	c, err := l.Repo.CommitInfo(ctx, sha)
+	if err != nil {
+		return "", "", err
+	}
+	for _, line := range strings.Split(c.Message, "\n") {
+		if v, ok := strings.CutPrefix(line, "job: "); ok {
+			return strings.TrimSpace(v), sha, nil
+		}
+	}
+	return "", sha, nil
+}
+
+func (l *Ledger) Release(ctx context.Context, ref string) error {
+	sha, err := l.Repo.Resolve(ctx, ref)
+	if err != nil || sha == "" {
+		return err
+	}
+	return l.Repo.DeleteRef(ctx, ref, sha)
+}
+
+// issueAt finds issue id at commit, looking at the active path first and then the done archive.
+func (l *Ledger) issueAt(ctx context.Context, commit, id string, tx *Tx) (*Issue, error) {
+	read := func(p string) ([]byte, bool, error) {
+		if tx != nil {
+			return tx.ReadFile(p)
+		}
+		return l.Repo.ReadFile(ctx, commit, p)
+	}
+	p := IssuePath(id)
+	b, ok, err := read(p)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		entries, err := l.Repo.ListTree(ctx, commit, "issues/done", true)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if filepath.Base(e.Path) == id+".md" {
+				p = e.Path
+				b, ok, err = read(p)
+				if err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("issue %s not found", id)
+	}
+	is, err := ParseIssue(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	is.Path = p
+	return is, nil
+}
+
+// IssueAt reads issue id at commit.
+func (l *Ledger) IssueAt(ctx context.Context, commit, id string) (*Issue, error) {
+	return l.issueAt(ctx, commit, id, nil)
+}
+
+// Head returns the ref that holds the current state of a job, jobs/<id> while it runs, main
+// otherwise.
+func (l *Ledger) Head(ctx context.Context, id string) (ref, sha string, err error) {
+	sha, err = l.Repo.Resolve(ctx, JobRef(id))
+	if err != nil {
+		return "", "", err
+	}
+	if sha != "" {
+		return JobRef(id), sha, nil
+	}
+	sha, err = l.Repo.Resolve(ctx, MainRef)
+	return MainRef, sha, err
+}
+
+// Current reads the current state of issue id (from its job branch when one exists).
+func (l *Ledger) Current(ctx context.Context, id string) (*Issue, string, error) {
+	ref, sha, err := l.Head(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	is, err := l.IssueAt(ctx, sha, id)
+	return is, ref, err
+}
+
+// ListIssues returns every issue, main's tree overlaid with the issue file at each jobs/* head.
+func (l *Ledger) ListIssues(ctx context.Context) ([]*Issue, error) {
+	head, err := l.Repo.Resolve(ctx, MainRef)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := l.Repo.ListTree(ctx, head, "issues", true)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]*Issue{}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Path, ".md") {
+			continue
+		}
+		b, ok, err := l.Repo.ReadFile(ctx, head, e.Path)
+		if err != nil || !ok {
+			continue
+		}
+		is, err := ParseIssue(b)
+		if err != nil {
+			l.Log.Warn("skip invalid issue", "path", e.Path, "err", err)
+			continue
+		}
+		is.Path = e.Path
+		byID[is.ID] = is
+	}
+	jobs, err := l.Repo.ForEachRef(ctx, strings.TrimSuffix(JobsPrefix, "/"))
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range jobs {
+		id := strings.TrimPrefix(r.Name, JobsPrefix)
+		is, err := l.IssueAt(ctx, r.SHA, id)
+		if err != nil {
+			l.Log.Warn("skip job branch", "ref", r.Name, "err", err)
+			continue
+		}
+		byID[id] = is
+	}
+	out := make([]*Issue, 0, len(byID))
+	for _, is := range byID {
+		out = append(out, is)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+// ResolveID accepts a full UUID or the 8-digit short id. A short id that matches more than one
+// unfinished issue is an error listing the candidates.
+func (l *Ledger) ResolveID(ctx context.Context, idOrShort string) (string, error) {
+	issues, err := l.ListIssues(ctx)
+	if err != nil {
+		return "", err
+	}
+	for _, is := range issues {
+		if is.ID == idOrShort {
+			return is.ID, nil
+		}
+	}
+	var active, all []string
+	for _, is := range issues {
+		if ShortID(is.ID) == strings.ToLower(idOrShort) {
+			all = append(all, is.ID)
+			if Active(is.State) {
+				active = append(active, is.ID)
+			}
+		}
+	}
+	switch {
+	case len(active) == 1:
+		return active[0], nil
+	case len(active) > 1:
+		return "", fmt.Errorf("short id %s matches several unfinished issues: %s", idOrShort, strings.Join(active, ", "))
+	case len(all) == 1:
+		return all[0], nil
+	case len(all) > 1:
+		return "", fmt.Errorf("short id %s matches several issues: %s", idOrShort, strings.Join(all, ", "))
+	}
+	return "", fmt.Errorf("issue %s not found", idOrShort)
+}
+
+// JobEvents returns the valid events of job id reachable from its current head, oldest first.
+// Invalid event-shaped commits are logged and skipped (quarantined).
+func (l *Ledger) JobEvents(ctx context.Context, id string) ([]EventCommit, error) {
+	_, sha, err := l.Head(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return l.EventsAt(ctx, sha, id)
+}
+
+func (l *Ledger) EventsAt(ctx context.Context, rev, id string) ([]EventCommit, error) {
+	commits, err := l.Repo.Log(ctx, rev, `"job":"`+id+`"`, false)
+	if err != nil {
+		return nil, err
+	}
+	var out []EventCommit
+	for _, c := range commits {
+		ev, ok, err := ParseEventMessage(c.Message)
+		if !ok {
+			continue
+		}
+		if err != nil {
+			l.Log.Warn("quarantined invalid event", "commit", c.SHA, "err", err)
+			continue
+		}
+		if ev.Job != id {
+			continue
+		}
+		out = append(out, EventCommit{Event: ev, SHA: c.SHA, Time: c.Time})
+	}
+	return out, nil
+}
+
+func (tx *Tx) Ledger() *Ledger { return tx.l }
+
+var ErrMergeConflict = errors.New("job branch does not merge cleanly into main")
+
+// MergeJob merges jobs/<id> into main (a merge commit whose parents are main and the job
+// branch, built with merge-tree) and then deletes the job branch.
+func (l *Ledger) MergeJob(ctx context.Context, id string) error {
+	ref := JobRef(id)
+	for range maxRetries {
+		jobHead, err := l.Repo.Resolve(ctx, ref)
+		if err != nil {
+			return err
+		}
+		if jobHead == "" {
+			return nil
+		}
+		mainHead, err := l.Repo.Resolve(ctx, MainRef)
+		if err != nil {
+			return err
+		}
+		if l.Repo.IsAncestor(ctx, jobHead, mainHead) {
+			return l.Repo.DeleteRef(ctx, ref, jobHead)
+		}
+		tree, conflict, err := l.Repo.MergeTree(ctx, mainHead, jobHead)
+		if err != nil {
+			return err
+		}
+		if conflict {
+			return fmt.Errorf("%w: jobs/%s", ErrMergeConflict, id)
+		}
+		sha, err := l.Repo.CommitTree(ctx, tree, []string{mainHead, jobHead}, "merge jobs/"+id+"\n", l.Now().Truncate(time.Second))
+		if err != nil {
+			return err
+		}
+		if err := l.Repo.UpdateRef(ctx, MainRef, sha, mainHead); err != nil {
+			if errors.Is(err, gitx.ErrRefConflict) {
+				continue
+			}
+			return err
+		}
+		if err := l.Repo.DeleteRef(ctx, ref, jobHead); err != nil && !errors.Is(err, gitx.ErrRefConflict) {
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("gave up merging jobs/%s", id)
+}

@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "issue.done v1 data",
+  "type": "object",
+  "properties": {"reason": {"type": "string"}}
+}

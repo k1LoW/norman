@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "issue.created v1 data",
+  "type": "object",
+  "required": ["request", "workflow"],
+  "properties": {
+    "request": {"type": "string"},
+    "workflow": {"type": "string"},
+    "subject": {"type": "string"},
+    "created_by": {"type": "string"}
+  }
+}

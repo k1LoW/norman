@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "step.started v1 data",
+  "type": "object",
+  "required": ["seq", "kind", "args_hash", "site", "attempt"],
+  "properties": {
+    "seq": {"type": "integer", "minimum": 0},
+    "kind": {"enum": ["agent", "command", "poll", "ask", "session", "worktree"]},
+    "args_hash": {"type": "string"},
+    "site": {"type": "string"},
+    "attempt": {"type": "string"},
+    "session": {"type": "string"},
+    "label": {"type": "string"},
+    "args": {}
+  }
+}

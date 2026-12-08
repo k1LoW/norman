@@ -1,0 +1,145 @@
+(function (host) {
+  "use strict";
+  var SDK_FILE = "norman-sdk.js";
+
+  // The call site is the first stack frame outside this file, the line and column in the
+  // bundled workflow, used to detect replay mismatches.
+  function site() {
+    var lines = String(new Error().stack || "").split("\n").slice(1);
+    for (var i = 0; i < lines.length; i++) {
+      var l = lines[i];
+      if (l.indexOf(SDK_FILE) >= 0) continue;
+      var m = l.match(/\(([^()]*:\d+:\d+)\)\s*$/) || l.match(/at (\S+:\d+:\d+)\s*$/);
+      if (m) return m[1];
+    }
+    return "";
+  }
+
+  function call(kind, args, until) {
+    var r = host.call(kind, JSON.stringify(args === undefined ? null : args), site(), until);
+    return r === undefined ? undefined : JSON.parse(r);
+  }
+
+  function Schema(json) {
+    this.json = json;
+  }
+  function withDesc(o, d) {
+    if (d !== undefined) o.description = String(d);
+    return new Schema(o);
+  }
+  var s = Object.freeze({
+    string: function (d) { return withDesc({ type: "string" }, d); },
+    int: function (d) { return withDesc({ type: "integer" }, d); },
+    bool: function (d) { return withDesc({ type: "boolean" }, d); },
+    array: function (item, d) {
+      if (!(item instanceof Schema)) throw new TypeError("s.array: item must be a schema");
+      return withDesc({ type: "array", items: item.json }, d);
+    },
+    object: function (props) {
+      var p = {};
+      var keys = Object.keys(props);
+      for (var i = 0; i < keys.length; i++) {
+        if (!(props[keys[i]] instanceof Schema)) throw new TypeError("s.object: " + keys[i] + " must be a schema");
+        p[keys[i]] = props[keys[i]].json;
+      }
+      return new Schema({ type: "object", properties: p, required: keys, additionalProperties: false });
+    },
+  });
+
+  function fail(reason) {
+    host.fail(String(reason));
+    throw new Error("unreachable");
+  }
+
+  function stepError(kind, label, r) {
+    var detail = r.summary || r.stderr_tail || r.status;
+    var e = new Error(kind + (label ? " " + label : "") + " failed: " + detail);
+    e.result = r;
+    return e;
+  }
+
+  function str(v, name) {
+    if (v === undefined) return undefined;
+    if (typeof v !== "string") throw new TypeError(name + " must be a string");
+    return v;
+  }
+
+  function argv(a, name) {
+    if (!Array.isArray(a) || a.length === 0) throw new TypeError(name + ": argv must be a non-empty array");
+    return a.map(String);
+  }
+
+  function makeW(ctx) {
+    var w = {
+      agent: function (opts) {
+        if (!opts || typeof opts.prompt !== "string") throw new TypeError("agent: prompt is required");
+        var args = {
+          prompt: opts.prompt,
+          session: opts.session ? opts.session.__session : undefined,
+          outputs: opts.outputs ? opts.outputs.json : undefined,
+          label: str(opts.label, "label"),
+          timeout: str(opts.timeout, "timeout"),
+          cwd: str(opts.cwd, "cwd"),
+          addDirs: opts.addDirs ? opts.addDirs.map(String) : undefined,
+          allowFailure: !!opts.allowFailure,
+        };
+        var r = call("agent", args);
+        if (!r.ok && !args.allowFailure) throw stepError("agent", args.label, r);
+        return r;
+      },
+      command: function (a, opts) {
+        opts = opts || {};
+        var args = {
+          argv: argv(a, "command"),
+          label: str(opts.label, "label"),
+          timeout: str(opts.timeout, "timeout"),
+          cwd: str(opts.cwd, "cwd"),
+          allowFailure: !!opts.allowFailure,
+        };
+        var r = call("command", args);
+        if (!r.ok && !args.allowFailure) throw stepError("command", args.label, r);
+        return r;
+      },
+      poll: function (a, opts) {
+        if (!opts || typeof opts.until !== "function") throw new TypeError("poll: until is required");
+        if (typeof opts.every !== "string" || typeof opts.timeout !== "string") {
+          throw new TypeError("poll: every and timeout are required");
+        }
+        var args = {
+          argv: argv(a, "poll"),
+          every: opts.every,
+          timeout: opts.timeout,
+          label: str(opts.label, "label"),
+          state: str(opts.state, "state"),
+          cwd: str(opts.cwd, "cwd"),
+        };
+        var until = opts.until;
+        var r = call("poll", args, function (outputsJSON) {
+          return !!until(JSON.parse(outputsJSON));
+        });
+        if (!r.ok) throw stepError("poll", args.label, r);
+        return r;
+      },
+      ask: function (question, options) {
+        if (typeof question !== "string") throw new TypeError("ask: question must be a string");
+        return call("ask", { question: question, options: (options || []).map(String) });
+      },
+      worktree: function (opts) {
+        if (!opts || typeof opts.branch !== "string") throw new TypeError("worktree: branch is required");
+        return call("worktree", { branch: opts.branch, repo: str(opts.repo, "repo"), existing: !!opts.existing });
+      },
+      session: function () {
+        var r = call("session", {});
+        return Object.freeze({ __session: r.id });
+      },
+      subject: ctx.subject,
+      repo: ctx.repo,
+      params: ctx.params || {},
+      request: ctx.request,
+      ledger: ctx.ledger,
+    };
+    return Object.freeze(w);
+  }
+
+  return { s: s, fail: fail, makeW: makeW };
+})
