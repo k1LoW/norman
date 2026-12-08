@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -695,5 +696,123 @@ export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
 	b, _ := os.ReadFile(settings)
 	if !strings.Contains(string(b), "Bash(python3:*)") {
 		t.Fatalf("resume dropped the permission from main: %s", b)
+	}
+}
+
+// writeDenial records a refused tool call in the session's transcript, as claude does under
+// dontAsk.
+func writeDenial(t *testing.T, sid string) string {
+	t.Helper()
+	dir := filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "projects", "x")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, sid+".jsonl")
+	line := `{"type":"user","timestamp":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","message":{"role":"user","content":[{"type":"tool_result","content":"Permission to use Bash has been denied because Claude Code is running in don't ask mode.","is_error":true}]}}` + "\n"
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString(line); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func sessionArg(args []string) string {
+	for i, a := range args {
+		if (a == "--session-id" || a == "--resume") && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func TestDenialOffersPermissionAnswerAndKeepsItOverAskBack(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	turn := 0
+	var pane *herdr.FakePane
+	e.fake.OnStart = func(p *herdr.FakePane, _ []string) { pane = p }
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			writeDenial(t, sessionArg(pane.Args))
+		}
+		return map[string]any{"status": "needs_human", "summary": "denied", "questions": []any{
+			map[string]any{"question": "allow Bash(perl:*)?", "options": []any{map[string]any{"label": "allow"}}},
+		}}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	v, _ := job.Load(e.ctx, e.l, id)
+	open := v.OpenQuestions()
+	if len(open) != 1 || !slices.Contains(open[0].Options, ops.AnswerPermission) || !slices.Contains(open[0].Options, "allow") {
+		e.dump(id)
+		t.Fatalf("a question after a denial must offer %s: %+v", ops.AnswerPermission, open)
+	}
+	if err := ops.AskBack(e.ctx, e.l, id, open[0].QID, "which rule exactly?"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	v, _ = job.Load(e.ctx, e.l, id)
+	open = v.OpenQuestions()
+	if len(open) != 1 || open[0].QID != "q2" || !slices.Contains(open[0].Options, ops.AnswerPermission) {
+		e.dump(id)
+		t.Fatalf("the question replacing it after an ask-back must still offer it: %+v", open)
+	}
+}
+
+func TestQuestionWithoutDenialHasNoPermissionAnswer(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any {
+		return map[string]any{"status": "needs_human", "summary": "?", "questions": []any{map[string]any{"question": "A or B?"}}}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	v, _ := job.Load(e.ctx, e.l, id)
+	open := v.OpenQuestions()
+	if len(open) != 1 || slices.Contains(open[0].Options, ops.AnswerPermission) {
+		t.Fatalf("no denial, no permission answer: %+v", open)
+	}
+}
+
+func TestAskHookAfterDenialOffersPermissionAnswer(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	sid := v.Issue.Sessions[0]
+	tp := writeDenial(t, sid)
+	var out bytes.Buffer
+	ask := `{"session_id":"` + sid + `","transcript_path":"` + tp + `","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"allow?","header":"perm","options":[{"label":"yes"}],"multiSelect":false}]}}`
+	if _, err := hooks.Ask(e.ctx, e.l, e.state, strings.NewReader(ask), &out); err != nil {
+		t.Fatal(err)
+	}
+	v, _ = job.Load(e.ctx, e.l, id)
+	open := v.OpenQuestions()
+	if len(open) != 1 || !slices.Contains(open[0].Options, ops.AnswerPermission) {
+		t.Fatalf("the hook must offer %s after a denial: %+v", ops.AnswerPermission, open)
+	}
+}
+
+func TestTrustDialogQuestionSaysWhatToDo(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.fake.OnStart = func(p *herdr.FakePane, _ []string) {
+		p.Status = herdr.StatusBlocked
+		p.Screen = strings.Repeat("─", 40) + "\n Accessing workspace:\n /x/jobs/1\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm"
+	}
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	qs := v.OpenQuestions()
+	if len(qs) != 1 || !strings.Contains(qs[0].Question.Question, "Yes, I trust this folder") || !strings.Contains(qs[0].Question.Question, e.state) {
+		e.dump(id)
+		t.Fatalf("the trust dialog must say what to do: %+v", qs)
 	}
 }

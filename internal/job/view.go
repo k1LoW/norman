@@ -393,6 +393,19 @@ func (s *Step) LastPromptIdx() int {
 	return idx
 }
 
+// DenialWindowStart is where a denial counts toward the current questions, the last prompt that
+// was not an ask-back (an ask-back replaces questions, the denial behind them still stands), or
+// the step's start. Commit times are truncated to the second, hence the second of slack.
+func (s *Step) DenialWindowStart() time.Time {
+	t := s.Started
+	for _, d := range s.Deliveries {
+		if !d.Launched && d.Attempt == s.Attempt && d.Kind != DeliverAskback && d.Time.After(t) {
+			t = d.Time
+		}
+	}
+	return t.Add(-time.Second)
+}
+
 // LaunchedSince reports whether claude was started for the current attempt after position idx.
 func (s *Step) LaunchedSince(idx int) bool {
 	for _, d := range s.Deliveries {

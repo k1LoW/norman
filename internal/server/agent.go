@@ -69,10 +69,16 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		// would retry forever without a question or a timeout.
 		screen, _ := s.H.ReadAgent(ctx, pane, 40)
 		screen = lastLines(screen, 15)
+		question := "claude が想定外の画面で止まった。画面は次のとおり。" + strings.TrimSpace(screen)
+		if isTrustDialog(screen) {
+			// Only the flow verified live is suggested. norman never answers the dialog itself.
+			question = fmt.Sprintf("claude が作業フォルダ %s を信頼するかの確認で止まった。このジョブはペイン %s で「Yes, I trust this folder」を選んでから「%s」と答えよ。"+
+				"次から出さないためには、上のフォルダ (job のフォルダなら %s、worktree なら repo) を一度信頼しておく。", a.cwd, pane, ops.AnswerRetry, s.Paths.State)
+		}
 		seq := st.Seq
 		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "blocked", []job.Question{{
 			Label:    "blocked",
-			Question: "claude が想定外の画面で止まった。画面は次のとおり。" + strings.TrimSpace(screen),
+			Question: question,
 			Options:  []string{ops.AnswerRetry, ops.AnswerStop},
 		}}, false)
 		return false, err
@@ -180,6 +186,12 @@ func lastLines(screen string, n int) string {
 		}
 	}
 	return strings.Join(keep, "\n")
+}
+
+// isTrustDialog matches Claude Code's folder trust prompt by its wording; anything else gets the
+// generic blocked question with the screen.
+func isTrustDialog(screen string) bool {
+	return strings.Contains(screen, "Yes, I trust this folder") && strings.Contains(screen, "Accessing workspace")
 }
 
 func isRule(l string) bool {
@@ -397,7 +409,11 @@ func (s *Server) handleResult(ctx context.Context, a *agentCtx, r *job.AgentResu
 	v, st := a.v, a.st
 	if r.Status == "needs_human" {
 		seq := st.Seq
-		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "needs_human", r.QuestionsFrom(), v.AwaitingAskedBackAnswer())
+		qs := r.QuestionsFrom()
+		if job.DeniedSince(job.TranscriptPath(st.Session), st.DenialWindowStart()) {
+			qs = ops.OfferPermission(qs)
+		}
+		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "needs_human", qs, v.AwaitingAskedBackAnswer())
 		return false, err
 	}
 	if v.AwaitingAskedBackAnswer() {
@@ -595,6 +611,9 @@ func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string
 	s.mu.Unlock()
 	if !sent {
 		_ = s.H.SendKeys(ctx, pane, []string{"esc"})
+		// Nothing else wakes the loop before the next tick (10s); a little over the 3s grace so
+		// the wake does not land just short of it.
+		time.AfterFunc(3*time.Second+500*time.Millisecond, s.Wake)
 		return false, nil
 	}
 	if now.Sub(at) < 3*time.Second {

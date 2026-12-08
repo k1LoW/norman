@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -17,6 +18,19 @@ const (
 	AnswerStop       = "止める"
 	AnswerPermission = "許可を足したので続ける"
 )
+
+// OfferPermission adds AnswerPermission to the options of questions asked after a denial, so the
+// human does not have to type it.
+func OfferPermission(qs []job.Question) []job.Question {
+	out := make([]job.Question, len(qs))
+	for i, q := range qs {
+		if !slices.Contains(q.Options, AnswerPermission) {
+			q.Options = append(slices.Clone(q.Options), AnswerPermission)
+		}
+		out[i] = q
+	}
+	return out
+}
 
 func loadTx(tx *ledger.Tx, id string) (*job.View, error) {
 	l := tx.Ledger()

@@ -18,6 +18,7 @@ import (
 
 type ClaudeInput struct {
 	SessionID      string `json:"session_id"`
+	TranscriptPath string `json:"transcript_path"`
 	StopHookActive bool   `json:"stop_hook_active"`
 	ToolName       string `json:"tool_name"`
 	ToolInput      struct {
@@ -138,6 +139,13 @@ func Ask(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, o
 	}
 	if len(qs) == 0 {
 		return false, nil
+	}
+	tp := ci.TranscriptPath
+	if tp == "" {
+		tp = job.TranscriptPath(ci.SessionID)
+	}
+	if job.DeniedSince(tp, st.DenialWindowStart()) {
+		qs = ops.OfferPermission(qs)
 	}
 	seq := st.Seq
 	qids, err := ops.Wait(ctx, l, v.Issue.ID, &seq, "ask_user_question", qs, false)

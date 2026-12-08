@@ -173,6 +173,71 @@ func TranscriptContains(sessionID, s string) bool {
 	return bytes.Contains(b, []byte(s))
 }
 
+// DeniedSince reports whether the transcript at path records a tool call refused by the
+// permission settings at or after since. Only tool_result blocks are matched, so claude quoting
+// the sentence does not count. The wording is Claude Code's, not a contract; an unreadable
+// transcript or a changed wording reports false, and the human can still type the answer.
+func DeniedSince(path string, since time.Time) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if !bytes.Contains(line, []byte("has been denied")) {
+			continue
+		}
+		var rec struct {
+			Type      string    `json:"type"`
+			Timestamp time.Time `json:"timestamp"`
+			Message   struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &rec) != nil || rec.Type != "user" || rec.Timestamp.Before(since) {
+			continue
+		}
+		var blocks []struct {
+			Type    string          `json:"type"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+			continue
+		}
+		for _, b := range blocks {
+			if b.Type == "tool_result" && deniedText(b.Content) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func deniedText(raw json.RawMessage) bool {
+	var texts []string
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		texts = append(texts, one)
+	} else {
+		var parts []struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &parts)
+		for _, p := range parts {
+			texts = append(texts, p.Text)
+		}
+	}
+	for _, t := range texts {
+		if strings.HasPrefix(t, "Permission to use ") && strings.Contains(t, " has been denied") {
+			return true
+		}
+	}
+	return false
+}
+
 // LastAssistantText returns the last text the assistant wrote in the transcript.
 func LastAssistantText(sessionID string) string {
 	p := TranscriptPath(sessionID)
