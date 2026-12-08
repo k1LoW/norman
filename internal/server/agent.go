@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/k1LoW/norman/internal/herdr"
 	"github.com/k1LoW/norman/internal/job"
@@ -169,7 +171,20 @@ func lastLines(screen string, n int) string {
 	if len(keep) > n {
 		keep = keep[len(keep)-n:]
 	}
+	// claude frames its dialogs with a horizontal rule; what sits above the first one is usually
+	// the tail of the wrapped command line, which counting lines alone cannot cut off.
+	for i, l := range keep {
+		if isRule(l) && i+1 < len(keep) {
+			keep = keep[i+1:]
+			break
+		}
+	}
 	return strings.Join(keep, "\n")
+}
+
+func isRule(l string) bool {
+	t := strings.TrimSpace(l)
+	return utf8.RuneCountInString(t) >= 10 && strings.Trim(t, "─") == ""
 }
 
 func lastLaunch(st *job.Step) *job.Delivery {
@@ -243,7 +258,11 @@ func (s *Server) paneName(a *agentCtx) string {
 // step.delivered that follows.
 func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 	v, st := a.v, a.st
-	settings, err := s.writeSettings(ctx, a, v.Issue.WorkflowRev)
+	rev, err := s.settingsRev(ctx, a)
+	if err != nil {
+		return err
+	}
+	settings, err := s.writeSettings(ctx, a, rev)
 	if err != nil {
 		return err
 	}
@@ -285,11 +304,11 @@ func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 
 // startAgent retries while a fresh pane's shell is still starting. Herdr refuses agent.start with
 // agent_pane_busy until the shell is ready, and failing the step then would fail the whole job.
-func (s *Server) startAgent(ctx context.Context, pane, name string, args []string) error {
+func (s *Server) startAgent(ctx context.Context, pane, name string, args []string, alsoRetry ...string) error {
 	for attempt := 1; ; attempt++ {
 		err := s.H.StartAgent(ctx, pane, name, args)
 		var ae *herdr.APIError
-		if !errors.As(err, &ae) || ae.Code != "agent_pane_busy" || attempt >= 30 {
+		if !errors.As(err, &ae) || !(ae.Code == "agent_pane_busy" || slices.Contains(alsoRetry, ae.Code)) || attempt >= 30 {
 			return err
 		}
 		select {
@@ -459,8 +478,13 @@ func (s *Server) sendAnswers(ctx context.Context, a *agentCtx, pane string) (boo
 			}
 			return false, s.sendPrompt(ctx, a, pane, s.buildPrompt(a), job.DeliverRetry)
 		case ops.AnswerPermission:
-			if err := s.restartWithMainSettings(ctx, a, pane); err != nil {
-				return false, err
+			// A launch after the answer already read main's settings (settingsRev). Restarting
+			// again on every pass until the answer prompt lands would loop, since a launch is not
+			// a prompt delivery.
+			if !st.LaunchedSince(q.AnsweredIdx) {
+				if err := s.restartWithMainSettings(ctx, a, pane); err != nil {
+					return false, err
+				}
 			}
 		}
 	}
@@ -500,6 +524,18 @@ func (s *Server) sendAskBack(ctx context.Context, a *agentCtx, pane string) erro
 	return s.sendPrompt(ctx, a, pane, b.String(), job.DeliverAskback)
 }
 
+// settingsRev is the commit the session's settings come from. Once a question of this step was
+// answered with AnswerPermission, every later launch reads main too; otherwise a plain resume
+// after a crash would drop the permission the human just added.
+func (s *Server) settingsRev(ctx context.Context, a *agentCtx) (string, error) {
+	for _, q := range a.v.Questions {
+		if q.Answered && q.Answer == ops.AnswerPermission && q.AskedIdx > a.st.StartedIdx {
+			return s.L.Repo.Resolve(ctx, ledger.MainRef)
+		}
+	}
+	return a.v.Issue.WorkflowRev, nil
+}
+
 // restartWithMainSettings rebuilds the session's settings from main's settings/factory.json and
 // restarts claude in the same pane (settings are fixed at startup). Provisional. this is the one
 // place that reads settings from main instead of workflow_rev.
@@ -531,7 +567,9 @@ func (s *Server) restartWithMainSettings(ctx context.Context, a *agentCtx, pane 
 		}
 		sleep(ctx, 200*time.Millisecond)
 	}
-	if err := s.H.StartAgent(ctx, pane, s.paneName(a), s.claudeArgs(a, settings, true)); err != nil {
+	// Herdr keeps the name of the claude that just exited registered for a moment, so the restart
+	// in the same pane waits it out instead of failing over to a new pane.
+	if err := s.startAgent(ctx, pane, s.paneName(a), s.claudeArgs(a, settings, true), "agent_name_taken"); err != nil {
 		var ae *herdr.APIError
 		if !(errors.As(err, &ae) && ae.Code == "agent_not_ready") {
 			return err

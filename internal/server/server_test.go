@@ -583,3 +583,117 @@ export default function (w: Workflow) {
 		t.Fatalf("want done, got %s", e.state_(is.ID))
 	}
 }
+
+func TestBlockedScreenDropsTextAboveTheDialogRule(t *testing.T) {
+	screen := "--settings /x/settings.json --add-dir /x/jobs\n" +
+		"-mode dontAsk\n" +
+		strings.Repeat("─", 40) + "\n" +
+		" Accessing workspace:\n" +
+		" ❯ No, exit\n" +
+		"   Yes, I trust this folder\n"
+	got := lastLines(screen, 15)
+	want := " Accessing workspace:\n ❯ No, exit\n   Yes, I trust this folder"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if got := lastLines("a\nb\n"+strings.Repeat("─", 40)+"\n", 15); got != "a\nb\n"+strings.Repeat("─", 40) {
+		t.Fatalf("a trailing rule must not empty the screen, got %q", got)
+	}
+}
+
+func TestPermissionAnswerRestartsOnceAndKeepsMainSettings(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		if len(keys) == 1 && keys[0] == "ctrl+c" {
+			p.Kind, p.Status = "", herdr.StatusUnknown // claude exits back to the shell
+		}
+	}
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "needs_human", "summary": "denied", "questions": []any{map[string]any{"question": "allow Bash(python3:*)?"}}}
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateWaiting {
+		t.Fatalf("want waiting, got %s", e.state_(id))
+	}
+	e.push(map[string]string{"settings/factory.json": `{"permissions":{"allow":["Bash(python3:*)"]}}`})
+	// The exited claude's name is still registered, and the restarted claude is not ready for
+	// the answer on the first try.
+	e.fake.NameTaken = 1
+	e.fake.PromptNotReady = 1
+	if _, err := ops.Answer(e.ctx, e.l, id, "q1", ops.AnswerPermission); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(6)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	starts, opened := 0, 0
+	for _, c := range e.fake.Calls {
+		if strings.HasPrefix(c, "agent.start ") {
+			starts++
+		}
+		if strings.HasPrefix(c, "pane.split ") || strings.HasPrefix(c, "tab.create ") || strings.HasPrefix(c, "workspace.create ") {
+			opened++
+		}
+	}
+	if opened != 1 {
+		t.Fatalf("the restart must stay in the same pane: %v", e.fake.Calls)
+	}
+	if starts != 3 {
+		t.Fatalf("want the launch and one restart (retried once), got %d agent.start calls: %v", starts, e.fake.Calls)
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	b, err := os.ReadFile(filepath.Join(e.state, "sessions", v.Steps[0].Session, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "Bash(python3:*)") {
+		t.Fatalf("settings lack the permission from main: %s", b)
+	}
+}
+
+func TestResumeAfterPermissionAnswerKeepsMainSettings(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "needs_human", "summary": "denied", "questions": []any{map[string]any{"question": "allow?"}}}
+		}
+		return nil // keeps working
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	e.push(map[string]string{"settings/factory.json": `{"permissions":{"allow":["Bash(python3:*)"]}}`})
+	if _, err := ops.Answer(e.ctx, e.l, id, "q1", ops.AnswerPermission); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	v, _ := job.Load(e.ctx, e.l, id)
+	settings := filepath.Join(e.state, "sessions", v.Steps[0].Session, "settings.json")
+	// claude dies; the plain resume must not fall back to workflow_rev's settings.
+	if err := os.WriteFile(settings, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range e.fake.Panes {
+		p.Kind = ""
+	}
+	e.passes(3)
+	b, _ := os.ReadFile(settings)
+	if !strings.Contains(string(b), "Bash(python3:*)") {
+		t.Fatalf("resume dropped the permission from main: %s", b)
+	}
+}

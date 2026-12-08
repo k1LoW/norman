@@ -130,14 +130,16 @@ func (s *Step) Pane() string {
 // QState tracks one question.
 type QState struct {
 	Question
-	Source    string
-	Seq       *int
-	AskedAt   time.Time
-	AskedIdx  int
-	Answer    string
-	Answered  bool
-	Replaced  bool
-	AskedBack []string
+	Source   string
+	Seq      *int
+	AskedAt  time.Time
+	AskedIdx int
+	Answer   string
+	Answered bool
+	// AnsweredIdx is the position of the issue.answered event, -1 while unanswered.
+	AnsweredIdx int
+	Replaced    bool
+	AskedBack   []string
 }
 
 func (q *QState) Open() bool { return !q.Answered && !q.Replaced }
@@ -229,7 +231,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 					}
 				}
 				for _, q := range d.Questions {
-					st := &QState{Question: q, Source: d.Source, Seq: d.Seq, AskedAt: e.Time, AskedIdx: i}
+					st := &QState{Question: q, Source: d.Source, Seq: d.Seq, AskedAt: e.Time, AskedIdx: i, AnsweredIdx: -1}
 					qs[q.QID] = st
 					v.Questions = append(v.Questions, st)
 				}
@@ -238,7 +240,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			var d AnsweredData
 			if e.Decode(&d) == nil {
 				if q := qs[d.QID]; q != nil {
-					q.Answer, q.Answered = d.Answer, true
+					q.Answer, q.Answered, q.AnsweredIdx = d.Answer, true, i
 				}
 				v.lastAnswered, v.lastAnsweredIdx = e.Time, i
 			}
@@ -389,6 +391,16 @@ func (s *Step) LastPromptIdx() int {
 		}
 	}
 	return idx
+}
+
+// LaunchedSince reports whether claude was started for the current attempt after position idx.
+func (s *Step) LaunchedSince(idx int) bool {
+	for _, d := range s.Deliveries {
+		if d.Launched && d.Attempt == s.Attempt && d.Idx > idx {
+			return true
+		}
+	}
+	return false
 }
 
 // PendingAnswerDelivery reports whether questions were answered (or asked back) after the last

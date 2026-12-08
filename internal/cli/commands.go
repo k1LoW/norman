@@ -32,7 +32,11 @@ func runServer(ctx context.Context, app *App) error {
 		return err
 	}
 	defer f.Close()
-	log := slog.New(slog.NewJSONHandler(io.MultiWriter(f, os.Stderr), &slog.HandlerOptions{Level: slog.LevelInfo}))
+	level := slog.LevelInfo
+	if os.Getenv("NORMAN_DEBUG") != "" {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewJSONHandler(io.MultiWriter(f, os.Stderr), &slog.HandlerOptions{Level: level}))
 	app.Ledger.Log = log
 	h := herdr.NewClient(herdr.SocketPath(app.Config.Herdr.Session), log)
 	s := server.New(app.Ledger, app.Config, app.StateDir, app.Exe, h, log)

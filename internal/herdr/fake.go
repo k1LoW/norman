@@ -26,10 +26,15 @@ type Fake struct {
 	// Undetected makes StartAgent leave the agent undetected (empty Kind), as Herdr reports a pane
 	// right after agent.start.
 	Undetected bool
-	OnStart    func(p *FakePane, args []string)
-	OnPrompt   func(p *FakePane, text string)
-	OnRun      func(p *FakePane, text string)
-	OnKeys     func(p *FakePane, keys []string)
+	// NameTaken makes the next NameTaken calls of StartAgent fail as the name of an agent that just
+	// exited, still registered.
+	NameTaken int
+	// PromptNotReady makes the next PromptNotReady calls of Prompt fail as claude still starting.
+	PromptNotReady int
+	OnStart        func(p *FakePane, args []string)
+	OnPrompt       func(p *FakePane, text string)
+	OnRun          func(p *FakePane, text string)
+	OnKeys         func(p *FakePane, keys []string)
 
 	subs []func(Event)
 }
@@ -183,6 +188,11 @@ func (f *Fake) StartAgent(_ context.Context, paneID, name string, args []string)
 		f.mu.Unlock()
 		return f.StartErr
 	}
+	if f.NameTaken > 0 {
+		f.NameTaken--
+		f.mu.Unlock()
+		return &APIError{Method: "agent.start", Code: "agent_name_taken", Message: name + " is already used"}
+	}
 	if f.StartBusy > 0 {
 		f.StartBusy--
 		f.mu.Unlock()
@@ -206,6 +216,11 @@ func (f *Fake) Prompt(_ context.Context, target, text string) error {
 	if p == nil || p.Kind == "" {
 		f.mu.Unlock()
 		return &APIError{Method: "agent.prompt", Code: "agent_not_found", Message: target}
+	}
+	if f.PromptNotReady > 0 {
+		f.PromptNotReady--
+		f.mu.Unlock()
+		return &APIError{Method: "agent.prompt", Code: "agent_not_ready", Message: target}
 	}
 	p.Prompts = append(p.Prompts, text)
 	p.Status = StatusWorking

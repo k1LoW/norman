@@ -267,13 +267,19 @@ func (s *Server) watchRefs(ctx context.Context) {
 func (s *Server) subscribeGlobal(ctx context.Context) {
 	subs := []herdr.Subscription{{Type: "pane.closed"}, {Type: "pane.exited"}, {Type: "pane.agent_detected"}}
 	for ctx.Err() == nil {
-		err := s.H.Subscribe(ctx, subs, func(herdr.Event) { s.Wake() })
+		err := s.H.Subscribe(ctx, subs, s.onEvent)
 		if ctx.Err() != nil {
 			return
 		}
 		s.logf(slog.LevelDebug, "herdr subscription ended", "err", err)
 		sleep(ctx, 5*time.Second)
 	}
+}
+
+// onEvent logs through s.Log rather than logf, so events stay out of the status board's recent lines.
+func (s *Server) onEvent(e herdr.Event) {
+	s.Log.Debug("herdr event", "kind", e.Kind, "pane", e.PaneID, "status", e.Status)
+	s.Wake()
 }
 
 // subscribePane adds a status subscription for a pane norman created.
@@ -292,7 +298,7 @@ func (s *Server) subscribePane(ctx context.Context, pane string) {
 			s.mu.Unlock()
 		}()
 		for i := 0; ctx.Err() == nil && i < 100; i++ {
-			err := s.H.Subscribe(ctx, []herdr.Subscription{{Type: "pane.agent_status_changed", PaneID: pane}}, func(herdr.Event) { s.Wake() })
+			err := s.H.Subscribe(ctx, []herdr.Subscription{{Type: "pane.agent_status_changed", PaneID: pane}}, s.onEvent)
 			var ae *herdr.APIError
 			if errors.As(err, &ae) {
 				return // the pane is gone
