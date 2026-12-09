@@ -145,15 +145,9 @@ func newWaitCmd() *cobra.Command {
 			defer t.Stop()
 			cache := ops.NewItemCache()
 			for {
-				items, err := ops.HumanItems(ctx, app.Ledger, since, cache)
+				fresh, err := ops.HumanItems(ctx, app.Ledger, since, known, cache)
 				if err != nil && ctx.Err() == nil {
 					return err
-				}
-				var fresh []ops.WaitItem
-				for _, it := range items {
-					if !ops.Known(known, it) {
-						fresh = append(fresh, it)
-					}
 				}
 				if len(fresh) > 0 {
 					return print(fresh)

@@ -286,6 +286,34 @@ func (l *Ledger) Current(ctx context.Context, id string) (*Issue, string, error)
 	return is, ref, err
 }
 
+// DoneIssueAt reads issue id as archived by its issue.done commit sha. It finds the archive path
+// among the files that commit changed, since walking issues/done grows with every finished job.
+func (l *Ledger) DoneIssueAt(ctx context.Context, sha, id string) (*Issue, error) {
+	out, err := l.Repo.Git(ctx, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
+	if err != nil {
+		return nil, err
+	}
+	for p := range strings.SplitSeq(out, "\n") {
+		if !strings.HasPrefix(p, "issues/done/") || filepath.Base(p) != id+".md" {
+			continue
+		}
+		b, ok, err := l.Repo.ReadFile(ctx, sha, p)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		is, err := ParseIssue(b)
+		if err != nil {
+			return nil, err
+		}
+		is.Path = p
+		return is, nil
+	}
+	return nil, fmt.Errorf("issue %s is not archived in %s", id, sha)
+}
+
 // ListIssues returns every issue, main's tree overlaid with the issue file at each jobs/* head.
 func (l *Ledger) ListIssues(ctx context.Context) ([]*Issue, error) {
 	return listIssues(ctx, l, true)

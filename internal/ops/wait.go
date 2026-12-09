@@ -39,10 +39,11 @@ type cachedItems struct {
 	items []WaitItem
 }
 
-// HumanItems lists what needs a human, which is open questions, failed and external jobs, and jobs
-// done at or after since. Each id names one occurrence, so an id the desk already knows never
-// hides what the same job does next, such as failing again after a retry. cache may be nil.
-func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache *ItemCache) ([]WaitItem, error) {
+// HumanItems lists what needs a human and is not in known, which is open questions, failed and
+// external jobs, and jobs done at or after since. Each id names one occurrence, so an id the
+// desk already knows never hides what the same job does next, such as failing again after a
+// retry. cache may be nil.
+func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, known []string, cache *ItemCache) ([]WaitItem, error) {
 	if cache == nil {
 		cache = NewItemCache()
 	}
@@ -79,18 +80,23 @@ func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache *I
 		return nil, err
 	}
 	for _, e := range dones {
-		if it, ok := cache.done[e.ID]; ok {
-			items = append(items, it)
+		it := WaitItem{ID: e.Job + "@" + e.ID, Kind: "done", Issue: e.Job, Short: ledger.ShortID(e.Job), Subject: e.Subject}
+		// Known done jobs are left before their issue is read, since --since keeps every job done
+		// since the desk opened in this list.
+		if Known(known, it) {
 			continue
 		}
-		it := WaitItem{ID: e.Job + "@" + e.ID, Kind: "done", Issue: e.Job, Short: ledger.ShortID(e.Job), Subject: e.Subject}
-		if is, err := l.IssueAt(ctx, e.SHA, e.Job); err == nil {
+		if c, ok := cache.done[e.ID]; ok {
+			items = append(items, c)
+			continue
+		}
+		if is, err := l.DoneIssueAt(ctx, e.SHA, e.Job); err == nil {
 			it.Workflow, it.Subject = is.Workflow, is.Subject
 			cache.done[e.ID] = it
 		}
 		items = append(items, it)
 	}
-	return items, nil
+	return slices.DeleteFunc(items, func(it WaitItem) bool { return Known(known, it) }), nil
 }
 
 // viewItems reads the state, the questions and the events from one view of the job, since the
