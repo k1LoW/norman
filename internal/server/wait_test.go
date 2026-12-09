@@ -1,6 +1,7 @@
 package server
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -60,15 +61,39 @@ func TestWaitKeepsAnExternalJobsIDWhileItPolls(t *testing.T) {
 	e.push(map[string]string{"workflows/p/main.ts": `
 import type { Workflow } from "norman";
 export default function (w: Workflow) {
-  w.poll(["echo", "{\"state\":\"OPEN\"}"], { every: "1m", timeout: "1h", state: "external", until: (o: { state: string }) => o.state === "MERGED" });
+  w.poll(["cat", String(w.params.f)], { every: "1m", timeout: "1h", state: "external", until: (o: { state: string }) => o.state === "MERGED" });
 }`})
-	id := e.file("p", "")
+	marker := filepath.Join(t.TempDir(), "state")
+	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o600)
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "p", Params: map[string]any{"f": marker}, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := is.ID
 	e.passes(3)
 	if e.state_(id) != ledger.StateExternal {
 		t.Fatalf("want external, got %s", e.state_(id))
 	}
 	first := e.waitItems(time.Now(), "external", id)
+	polled := func() int {
+		evs, _ := e.l.JobEvents(e.ctx, id)
+		n := 0
+		for _, ev := range evs {
+			if ev.Type == ledger.EvStepPolled {
+				n++
+			}
+		}
+		return n
+	}
+	before := polled()
+	// The pull request moves without being merged, so the poll records a new output.
+	_ = os.WriteFile(marker, []byte(`{"state":"REVIEWED"}`), 0o600)
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Minute) }
 	e.passes(3)
+	if polled() <= before || e.state_(id) != ledger.StateExternal {
+		t.Fatalf("the poll must run again and stay external: %d -> %d polls, %s", before, polled(), e.state_(id))
+	}
 	later := e.waitItems(time.Now(), "external", id)
 	if len(first) != 1 || len(later) != 1 || first[0].ID != later[0].ID {
 		t.Fatalf("an external wait must keep its id while it polls: %v then %v", first, later)
