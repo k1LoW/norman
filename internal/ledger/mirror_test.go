@@ -85,3 +85,29 @@ func TestPushMirrorReturnsWhenCanceledWithAStalledTransport(t *testing.T) {
 		t.Fatalf("push returned %s after cancel", d)
 	}
 }
+
+func TestHooksPassPathsLiterally(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "$(touch INJECTED) `touch INJECTED` it's.git")
+	if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "args")
+	exe := filepath.Join(t.TempDir(), "norman $(x)")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \""+out+"\"\n"), 0o700); err != nil { //nolint:gosec // an executable test script
+		t.Fatal(err)
+	}
+	if err := WriteHooks(dir, exe); err != nil {
+		t.Fatal(err)
+	}
+	run := exec.Command("sh", filepath.Join(dir, "hooks", "post-receive")) //nolint:gosec // a hook written by the test
+	run.Dir = t.TempDir()
+	if b, err := run.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+	if got, _ := os.ReadFile(out); string(got) != "hook\npost-receive\n--ledger\n"+dir+"\n" {
+		t.Fatalf("args %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(run.Dir, "INJECTED")); err == nil {
+		t.Fatal("the path was run as a command")
+	}
+}

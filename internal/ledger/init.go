@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/k1LoW/norman/internal/gitx"
@@ -77,10 +78,16 @@ func InitBare(ctx context.Context, abs, normanExe string) (*gitx.Repo, error) {
 // WriteHooks places pre-receive and post-receive scripts that call back into norman.
 func WriteHooks(ledgerPath, normanExe string) error {
 	for _, h := range []string{"pre-receive", "post-receive"} {
-		script := fmt.Sprintf("#!/bin/sh\nexec %q hook %s --ledger %q\n", normanExe, h, ledgerPath)
+		script := fmt.Sprintf("#!/bin/sh\nexec %s hook %s --ledger %s\n", shellQuote(normanExe), h, shellQuote(ledgerPath))
 		if err := os.WriteFile(filepath.Join(ledgerPath, "hooks", h), []byte(script), 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
 			return err
 		}
 	}
 	return nil
+}
+
+// shellQuote quotes s for sh. Go's %q is not enough: sh still expands $(...) and backquotes inside
+// double quotes, and the ledger's path can come from origin's URL.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

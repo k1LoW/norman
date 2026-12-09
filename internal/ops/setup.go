@@ -2,9 +2,9 @@ package ops
 
 import (
 	"context"
-	neturl "net/url"
 	"errors"
 	"fmt"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
