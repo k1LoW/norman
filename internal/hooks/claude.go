@@ -106,9 +106,6 @@ func Stop(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, 
 	if err := job.WriteBackground(paths, ci.SessionID, st.Attempt, bg); err != nil {
 		return err
 	}
-	if ci.StopHookActive {
-		return nil
-	}
 	if v.Issue.State == ledger.StateWaiting && !st.PromptDeliveredSince(v.LastWaitingIdx) {
 		return nil
 	}
@@ -117,6 +114,11 @@ func Stop(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, 
 	dir := paths.StepDir(v.Issue.ID, st.Seq)
 	_, rerr := job.ReadResult(dir, v.LastPromptTrigger(st), a.Outputs)
 	switch {
+	case ci.StopHookActive && (rerr != nil || len(bg) == 0):
+		// The loop guard holds for a missing result, which claude may be unable to produce. Work
+		// left running is always in claude's power to stop, so that check repeats, and the step's
+		// timeout bounds it if claude never does.
+		return nil
 	case rerr == nil && len(bg) > 0:
 		// Work left running would report back into this session after the step ended, in the
 		// middle of whatever comes next.
