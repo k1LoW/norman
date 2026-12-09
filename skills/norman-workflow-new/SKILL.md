@@ -18,10 +18,11 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
    - What a human must decide, and when.
    - What the job waits for outside norman, such as a merge or an approval, and how a command can see it.
    - When the job is done.
-4. **Write `workflows/<name>/main.ts`.** Follow the rules below. Shared helpers go in `workflows/lib/` and are imported with a relative path.
-5. **Type check,** if `tsc` is on `PATH`, with `tsc --noEmit -p workflows/tsconfig.json`.
-6. **Show the workflow to the user** and let them commit and `git push origin`. norman validates the push, and relays it to the GitHub copy when one is set. A pushed workflow takes effect from the next job that starts. Jobs that are already running keep the revision they started with.
-7. **Tell the user how to file a job,** for example `norman new <name> owner/repo#123` or `norman new <name> "request text"`.
+4. **Check the permissions.** For each `w.agent()` step, list the commands and tools the worker will need, including those of any skill the prompt tells it to use (read its SKILL.md). Compare them with `settings/factory.json`. Propose missing entries to the user rather than adding them, and point out that the file applies to every workflow in the ledger. Flag broad entries such as `gh api`, which can also write. The change ships in the same push as the workflow.
+5. **Write `workflows/<name>/main.ts`.** Follow the rules below. Shared helpers go in `workflows/lib/` and are imported with a relative path.
+6. **Type check,** if `tsc` is on `PATH`, with `tsc --noEmit -p workflows/tsconfig.json`.
+7. **Show the workflow to the user** and let them commit and `git push origin`. norman validates the push, and relays it to the GitHub copy when one is set. A pushed workflow takes effect from the next job that starts. Jobs that are already running keep the revision they started with.
+8. **Tell the user how to file a job,** for example `norman new <name> owner/repo#123` or `norman new <name> "request text"`.
 
 ## The SDK in short
 
