@@ -404,7 +404,7 @@ func (s *Server) claudeArgs(a *agentCtx, settings string, resume bool) []string 
 		args = append(args, "--add-dir", d)
 	}
 	args = append(args,
-		"--permission-mode", "dontAsk",
+		"--permission-mode", s.Cfg.Claude.PermissionMode,
 		"--append-system-prompt-file", filepath.Join(s.Paths.RevDir(a.v.Issue.WorkflowRev), "settings", "system-prompt.md"),
 	)
 	return args
@@ -827,6 +827,10 @@ func (s *Server) writeSettings(ctx context.Context, a *agentCtx, rev string) (st
 	allow = append(allow, "Read(/"+filepath.Clean(s.Paths.RevDir(a.v.Issue.WorkflowRev))+"/**)")
 	deny = append(deny, edit(filepath.Join(s.Paths.State, "rev")))
 	perms["allow"], perms["deny"] = allow, deny
+	// auto turns into manual mode when it is unavailable, and falls back to prompting after
+	// repeated classifier denials. A prompt in the pane stalls the job, so refuse instead and
+	// let the worker turn the refusal into a question.
+	perms["denyInsteadOfPrompting"] = true
 	base["permissions"] = perms
 
 	hookCmd := func(name string) string {

@@ -224,7 +224,11 @@ timeouts:
   no_result: 10m       # how long a worker may sit idle without a valid result before you are asked
 wait:
   idle_return: 10m     # how long norman wait blocks before returning with nothing
+claude:
+  permission_mode: auto  # auto or dontAsk, passed to the workers as --permission-mode
 ```
+
+With `auto`, Claude Code's classifier decides calls that `settings/factory.json` does not allow, so a worker can run more than the allow list names. Put what must never run in `deny`. With `dontAsk`, every call outside the allow list is refused. In both modes norman sets `permissions.denyInsteadOfPrompting`, so a call that would show a permission prompt is refused instead, and the worker asks you about it.
 
 Durations take Go units plus `d` for days. The ledger is chosen from `--ledger`, then `NORMAN_LEDGER`, then the config file. Set `NORMAN_DEBUG` to log Herdr events. If you want notifications to show, enable toast delivery under `[ui.toast]` in your Herdr config. norman warns once in its log when Herdr does not show them.
 

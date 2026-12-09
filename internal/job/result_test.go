@@ -26,6 +26,8 @@ func TestDeniedSince(t *testing.T) {
 		{"tool_result as text parts", []string{line(at.Add(time.Second), `[{"type":"tool_result","content":[{"type":"text","text":"`+denial+`"}]}]`)}, true},
 		{"quoted by claude", []string{`{"type":"assistant","timestamp":"` + at.Add(time.Second).Format(time.RFC3339Nano) + `","message":{"content":[{"type":"text","text":"` + denial + `"}]}}`}, false},
 		{"quoted in a prompt", []string{line(at.Add(time.Second), `"`+denial+`"`)}, false},
+		{"auto mode classifier", []string{line(at.Add(time.Second), `[{"type":"tool_result","content":"Permission for this action was denied by the Claude Code auto mode classifier. Reason: x","is_error":true}]`)}, true},
+		{"denied instead of prompting", []string{line(at.Add(time.Second), `[{"type":"tool_result","content":"Permission for this tool use was denied. It requires approval, and this session has no approval surface","is_error":true}]`)}, true},
 		{"other tool error", []string{line(at.Add(time.Second), `[{"type":"tool_result","content":"command not found","is_error":true}]`)}, false},
 	}
 	for _, tt := range tests {

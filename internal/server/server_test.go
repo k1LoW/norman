@@ -1448,3 +1448,41 @@ func TestPanesGetNoEnvAndHooksGetTheStateDir(t *testing.T) {
 		t.Fatalf("hook commands must carry the state dir: %s", b)
 	}
 }
+
+func TestWorkerLaunchesInTheConfiguredModeAndNeverPrompts(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	var args []string
+	e.reply = func(dir, prompt string) any {
+		for _, p := range e.fake.Panes {
+			if p.Kind == "claude" {
+				args = p.Args
+			}
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if !strings.Contains(strings.Join(args, " "), "--permission-mode auto") {
+		t.Fatalf("want --permission-mode auto: %v", args)
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	b, err := os.ReadFile(filepath.Join(e.state, "sessions", v.Steps[0].Session, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Permissions struct {
+			DenyInsteadOfPrompting bool `json:"denyInsteadOfPrompting"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(b, &got); err != nil || !got.Permissions.DenyInsteadOfPrompting {
+		t.Fatalf("settings must refuse instead of prompting: %s", b)
+	}
+}
