@@ -23,6 +23,8 @@ type Fake struct {
 	StartErr error
 	// LookupErr makes GetAgent and ListPanes fail, as when the Herdr socket does not answer.
 	LookupErr error
+	// AgentErr makes only GetAgent fail.
+	AgentErr error
 	// CloseErr makes ClosePane fail and leave the pane.
 	CloseErr error
 	// StartBusy makes the next StartBusy calls of StartAgent fail as a pane whose shell is not
@@ -231,6 +233,9 @@ func (f *Fake) GetAgent(_ context.Context, target string) (Agent, bool, error) {
 	defer f.mu.Unlock()
 	if f.LookupErr != nil {
 		return Agent{}, false, f.LookupErr
+	}
+	if f.AgentErr != nil {
+		return Agent{}, false, f.AgentErr
 	}
 	p := f.pane(target)
 	if p == nil {

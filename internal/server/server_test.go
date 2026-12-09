@@ -652,9 +652,13 @@ func TestAgentTimeoutClosesThePaneWhenClaudeDoesNotExit(t *testing.T) {
 		t.Fatalf("claude gets time to exit, got %s", e.state_(id))
 	}
 	e.srv.Now = func() time.Time { return now.Add(2*time.Hour + 20*time.Second) }
-	// Neither an unanswered lookup nor a failed close counts as claude being gone.
+	// Neither an unanswered lookup, a failed agent lookup with the pane still listed, nor a
+	// failed close counts as claude being gone.
 	e.fake.LookupErr = errors.New("socket down")
 	e.passes(1)
+	e.fake.LookupErr, e.fake.AgentErr = nil, errors.New("agent lookup failed")
+	e.passes(1)
+	e.fake.AgentErr = nil
 	e.fake.LookupErr, e.fake.CloseErr = nil, errors.New("close failed")
 	e.passes(1)
 	if e.state_(id) != ledger.StateRunning {
@@ -861,6 +865,32 @@ func TestStopClosesThePaneWhenClaudeDoesNotExit(t *testing.T) {
 	calls, _ := e.fake.Snapshot()
 	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha != "" || !strings.Contains(strings.Join(calls, "\n"), "pane.close") {
 		t.Fatalf("a claude that does not exit has its pane closed, then the job is merged: %v", calls)
+	}
+}
+
+func TestStopWaitsWhenOnlyThePaneListingAnswers(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		if strings.Join(keys, " ") == "ctrl+c ctrl+c" {
+			p.Kind = "" // as a listing shows a pane whose claude may still be launching
+		}
+	}
+	id := e.file("one", "")
+	e.passes(2)
+	if err := ops.Stop(e.ctx, e.l, id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.fake.AgentErr = errors.New("agent lookup failed")
+	e.passes(2)
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha == "" {
+		t.Fatal("a pane listing alone cannot say claude is gone")
+	}
+	e.fake.AgentErr = nil
+	e.passes(1)
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha != "" {
+		t.Fatal("canceled job branch must be merged once the agent lookup answers")
 	}
 }
 

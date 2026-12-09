@@ -486,8 +486,8 @@ func (s *Server) paneAlive(ctx context.Context, pane string) (herdr.Agent, bool)
 // lookupPane is paneAlive that also says when Herdr could not be asked, so that a caller for
 // whom "gone" has consequences does not mistake a failed lookup for it.
 func (s *Server) lookupPane(ctx context.Context, pane string) (herdr.Agent, bool, error) {
-	a, ok, err := s.H.GetAgent(ctx, pane)
-	if err == nil && ok {
+	a, ok, gerr := s.H.GetAgent(ctx, pane)
+	if gerr == nil && ok {
 		return a, true, nil
 	}
 	panes, err := s.H.ListPanes(ctx, "")
@@ -496,7 +496,9 @@ func (s *Server) lookupPane(ctx context.Context, pane string) (herdr.Agent, bool
 	}
 	for _, p := range panes {
 		if p.PaneID == pane {
-			return herdr.Agent{PaneID: p.PaneID, TabID: p.TabID, WorkspaceID: p.WorkspaceID, Kind: p.Agent, Status: p.Status}, true, nil
+			// A pane listing cannot tell a pending launch, so the failed agent lookup is kept:
+			// the pane is there, but whether claude is coming up in it is unknown.
+			return herdr.Agent{PaneID: p.PaneID, TabID: p.TabID, WorkspaceID: p.WorkspaceID, Kind: p.Agent, Status: p.Status}, true, gerr
 		}
 	}
 	return herdr.Agent{}, false, nil
