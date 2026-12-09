@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.1.0](https://github.com/k1LoW/norman/compare/v0.0.1...v0.1.0) - 2026-12-09
+
+### Other Changes
+- feat: add the norman-new and norman skills by @k1LoW in https://github.com/k1LoW/norman/pull/5
+- docs: bring the README in line with norman init and the current commands by @k1LoW in https://github.com/k1LoW/norman/pull/7
+
 ## [v0.0.1](https://github.com/k1LoW/norman/commits/v0.0.1) - 2026-12-09
 
 ### New Features 🎉
