@@ -849,3 +849,24 @@ func TestNotificationNotShownIsLoggedOnce(t *testing.T) {
 		t.Fatalf("want one warning for two notices not shown, got %d warnings, notices %v", n, e.fake.Notices)
 	}
 }
+
+func TestPanesGetNoEnvAndHooksGetTheStateDir(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	id := e.file("one", "")
+	e.passes(2)
+	for _, p := range e.fake.Panes {
+		if len(p.Env) != 0 {
+			t.Fatalf("pane %s got env %v; XDG variables there would redirect gh and other tools", p.ID, p.Env)
+		}
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	b, err := os.ReadFile(filepath.Join(e.state, "sessions", v.Steps[0].Session, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), "--state-dir "+shellQuote(e.state)) {
+		t.Fatalf("hook commands must carry the state dir: %s", b)
+	}
+}

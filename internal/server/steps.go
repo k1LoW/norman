@@ -493,7 +493,7 @@ func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pa
 		if _, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
 			for _, p := range is.Panes {
 				if a, ok := s.paneAlive(ctx, p); ok && a.TabID == is.Tab {
-					pane, err = s.H.SplitPane(ctx, p, cwd, paneEnv())
+					pane, err = s.H.SplitPane(ctx, p, cwd, nil)
 					if err == nil {
 						_ = s.H.RenamePane(ctx, pane, name)
 						s.subscribePane(ctx, pane)
@@ -512,9 +512,9 @@ func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pa
 	ws := s.factoryWorkspace(ctx, is.ID)
 	var tab string
 	if ws == "" {
-		_, tab, pane, err = s.H.CreateWorkspace(ctx, "norman", cwd, paneEnv())
+		_, tab, pane, err = s.H.CreateWorkspace(ctx, "norman", cwd, nil)
 	} else {
-		tab, pane, err = s.H.CreateTab(ctx, ws, label, cwd, paneEnv())
+		tab, pane, err = s.H.CreateTab(ctx, ws, label, cwd, nil)
 	}
 	if err != nil {
 		return "", "", err
@@ -522,18 +522,6 @@ func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pa
 	_ = s.H.RenamePane(ctx, pane, name)
 	s.subscribePane(ctx, pane)
 	return pane, tab, nil
-}
-
-// paneEnv carries the state and config locations into the panes, so the claude hooks running
-// there find the same state directory as the server.
-func paneEnv() map[string]string {
-	env := map[string]string{}
-	for _, k := range []string{"XDG_STATE_HOME", "XDG_CONFIG_HOME"} {
-		if v := os.Getenv(k); v != "" {
-			env[k] = v
-		}
-	}
-	return env
 }
 
 func (s *Server) factoryWorkspace(ctx context.Context, except string) string {

@@ -671,7 +671,7 @@ func (s *Server) writeSettings(ctx context.Context, a *agentCtx, rev string) (st
 	base["permissions"] = perms
 
 	hookCmd := func(name string) string {
-		return fmt.Sprintf("%s hook %s --ledger %s", shellQuote(s.Exe), name, shellQuote(s.L.Path))
+		return fmt.Sprintf("%s hook %s --ledger %s --state-dir %s", shellQuote(s.Exe), name, shellQuote(s.L.Path), shellQuote(s.Paths.State))
 	}
 	hooks, _ := base["hooks"].(map[string]any)
 	if hooks == nil {

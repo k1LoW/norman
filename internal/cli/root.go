@@ -16,6 +16,7 @@ import (
 
 type globals struct {
 	ledgerFlag string
+	stateFlag  string
 	foreground bool
 }
 
@@ -72,9 +73,11 @@ func loadApp(ctx context.Context) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w\n%s", err, resolveHelp)
 	}
-	sd, err := config.StateDir(l.Path)
-	if err != nil {
-		return nil, err
+	sd := g.stateFlag
+	if sd == "" {
+		if sd, err = config.StateDir(l.Path); err != nil {
+			return nil, err
+		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -101,6 +104,10 @@ func NewRoot() *cobra.Command {
 		},
 	}
 	root.PersistentFlags().StringVar(&g.ledgerFlag, "ledger", "", "path of the ledger (bare git repo)")
+	// The claude hooks get the server's state dir on their command line, because the panes do not
+	// inherit the server's XDG variables: passing those would also redirect gh and other tools.
+	root.PersistentFlags().StringVar(&g.stateFlag, "state-dir", "", "state directory of the server (set by norman for its hooks)")
+	_ = root.PersistentFlags().MarkHidden("state-dir")
 	root.Flags().BoolVar(&g.foreground, "foreground", false, "run the server in the foreground")
 	root.AddCommand(
 		newInitCmd(), newNewCmd(), newEmitCmd(), newLsCmd(), newShowCmd(),
