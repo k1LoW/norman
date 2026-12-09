@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -285,13 +286,51 @@ func (l *Ledger) Current(ctx context.Context, id string) (*Issue, string, error)
 	return is, ref, err
 }
 
+// DoneIssueAt reads issue id as archived by its issue.done commit sha. It finds the archive path
+// among the files that commit changed, since walking issues/done grows with every finished job.
+func (l *Ledger) DoneIssueAt(ctx context.Context, sha, id string) (*Issue, error) {
+	out, err := l.Repo.Git(ctx, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha)
+	if err != nil {
+		return nil, err
+	}
+	for p := range strings.SplitSeq(out, "\n") {
+		if !strings.HasPrefix(p, "issues/done/") || filepath.Base(p) != id+".md" {
+			continue
+		}
+		b, ok, err := l.Repo.ReadFile(ctx, sha, p)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
+		is, err := ParseIssue(b)
+		if err != nil {
+			return nil, err
+		}
+		is.Path = p
+		return is, nil
+	}
+	return nil, fmt.Errorf("issue %s is not archived in %s", id, sha)
+}
+
 // ListIssues returns every issue, main's tree overlaid with the issue file at each jobs/* head.
 func (l *Ledger) ListIssues(ctx context.Context) ([]*Issue, error) {
+	return listIssues(ctx, l, true)
+}
+
+// ListUnarchivedIssues is ListIssues without the done archive under issues/done, which only
+// grows, for callers that poll and never need a done issue.
+func (l *Ledger) ListUnarchivedIssues(ctx context.Context) ([]*Issue, error) {
+	return listIssues(ctx, l, false)
+}
+
+func listIssues(ctx context.Context, l *Ledger, archive bool) ([]*Issue, error) {
 	head, err := l.Repo.Resolve(ctx, MainRef)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := l.Repo.ListTree(ctx, head, "issues", true)
+	entries, err := l.Repo.ListTree(ctx, head, "issues", archive)
 	if err != nil {
 		return nil, err
 	}
@@ -375,6 +414,44 @@ func (l *Ledger) JobEvents(ctx context.Context, id string) ([]EventCommit, error
 		return nil, err
 	}
 	return l.EventsAt(ctx, sha, id)
+}
+
+// EventsSince returns the valid events of type typ committed at or after since, on main or on
+// any job branch, in no particular order.
+func (l *Ledger) EventsSince(ctx context.Context, typ string, since time.Time) ([]EventCommit, error) {
+	// One walk over main and the job branches, stopped by commit date, keeps this cheap however
+	// large the done archive grows. A job's issue.done is committed on its branch and merged
+	// later, so main alone would miss it until then.
+	out, err := l.Repo.Git(ctx, "log", "-z", "--format=%H%x01%ct%x01%B",
+		fmt.Sprintf("--since=@%d", since.Unix()),
+		"--fixed-strings", `--grep="type":"`+typ+`"`,
+		MainRef, "--glob="+JobsPrefix+"*", "--")
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var evs []EventCommit
+	for rec := range strings.SplitSeq(out, "\x00") {
+		f := strings.SplitN(strings.TrimLeft(rec, "\n"), "\x01", 3)
+		if len(f) != 3 || seen[f[0]] {
+			continue
+		}
+		seen[f[0]] = true
+		sec, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		t := time.Unix(sec, 0)
+		if t.Before(since.Truncate(time.Second)) {
+			continue
+		}
+		ev, ok, err := ParseEventMessage(f[2])
+		if !ok || err != nil || ev.Type != typ {
+			continue
+		}
+		evs = append(evs, EventCommit{Event: ev, SHA: f[0], Time: t})
+	}
+	return evs, nil
 }
 
 func (l *Ledger) EventsAt(ctx context.Context, rev, id string) ([]EventCommit, error) {

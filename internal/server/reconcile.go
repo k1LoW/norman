@@ -465,7 +465,6 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 		return err
 	}
 	s.finalize(ctx, cur)
-	s.broadcastDone(is.ID)
 	return nil
 }
 

@@ -83,7 +83,7 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 | `norman mirror` / `norman mirror set <url>` / `norman mirror unset` | Show, set or remove where `main` is relayed to, such as a GitHub repo |
 | `norman new <workflow> [subject] [body]` | File an issue (`--param k=v` to pass parameters) |
 | `norman ls` / `norman show <id>` | List issues (`--all` to include done and canceled ones), or show an issue and its history (`--json`) |
-| `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes, and print it. Returns with nothing after `wait.idle_return`. Does not start the server (`--json`, `--known <id>` to skip items already shown) |
+| `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes, and print it. Returns with nothing after `wait.idle_return`. Does not start the server (`--json`, `--known <id>` to skip items already shown, `--since <time>` to report jobs done from that time, now by default) |
 | `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question |
 | `norman stop <id>` | Cancel a job. Its panes and worktrees are kept |
