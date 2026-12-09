@@ -17,6 +17,7 @@ type Fake struct {
 	Panes      map[string]*FakePane
 	Calls      []string
 	Notices    []string
+	NotifyOff  bool // Notify reports the notice as not shown
 
 	// StartErr makes StartAgent fail (claude does not come up).
 	StartErr error
@@ -309,6 +310,9 @@ func (f *Fake) Notify(_ context.Context, title, body, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.Notices = append(f.Notices, title+": "+body)
+	if f.NotifyOff {
+		return &NotShownError{Reason: "disabled"}
+	}
 	return nil
 }
 

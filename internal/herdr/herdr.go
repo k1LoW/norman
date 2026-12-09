@@ -125,3 +125,9 @@ func AgentName(shortID, label string) string {
 	}
 	return n
 }
+
+// NotShownError means Herdr accepted a notification but did not show it, for example because
+// pop-up delivery is off in its config.
+type NotShownError struct{ Reason string }
+
+func (e *NotShownError) Error() string { return "notification not shown: " + e.Reason }

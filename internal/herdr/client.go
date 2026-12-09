@@ -335,7 +335,17 @@ func (c *Client) Notify(ctx context.Context, title, body, sound string) error {
 	if sound == "" {
 		sound = "none"
 	}
-	return c.call(ctx, "notification.show", map[string]any{"title": title, "body": body, "sound": sound}, nil)
+	var r struct {
+		Shown  *bool  `json:"shown"`
+		Reason string `json:"reason"`
+	}
+	if err := c.call(ctx, "notification.show", map[string]any{"title": title, "body": body, "sound": sound}, &r); err != nil {
+		return err
+	}
+	if r.Shown != nil && !*r.Shown {
+		return &NotShownError{Reason: r.Reason}
+	}
+	return nil
 }
 
 func (c *Client) Subscribe(ctx context.Context, subs []Subscription, fn func(Event)) error {

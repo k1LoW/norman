@@ -44,20 +44,21 @@ type Server struct {
 
 	wake chan struct{}
 
-	mu          sync.Mutex
-	started     time.Time
-	herdrOK     bool
-	pollLast    map[string]time.Time // job/seq -> last poll check (memory only)
-	seenWorking map[string]bool      // attempt -> observed working after delivery
-	interrupted map[string]time.Time // attempt -> when esc was sent on timeout
-	restarting  map[string]bool      // pane -> norman is restarting claude in it
-	subscribed  map[string]bool      // pane -> status subscription running
-	notified    map[string]bool
-	wtBefore    map[string]map[string]string // attempt -> worktree list when the prompt was sent
-	doneWaiters []chan string
-	recent      []string // log lines for board
-	passMu      sync.Mutex
-	idleSince   map[string]time.Time // attempt -> first pass that saw the agent idle without a result
+	mu             sync.Mutex
+	started        time.Time
+	herdrOK        bool
+	pollLast       map[string]time.Time // job/seq -> last poll check (memory only)
+	seenWorking    map[string]bool      // attempt -> observed working after delivery
+	interrupted    map[string]time.Time // attempt -> when esc was sent on timeout
+	restarting     map[string]bool      // pane -> norman is restarting claude in it
+	subscribed     map[string]bool      // pane -> status subscription running
+	notified       map[string]bool
+	notShownLogged bool
+	wtBefore       map[string]map[string]string // attempt -> worktree list when the prompt was sent
+	doneWaiters    []chan string
+	recent         []string // log lines for board
+	passMu         sync.Mutex
+	idleSince      map[string]time.Time // attempt -> first pass that saw the agent idle without a result
 }
 
 func New(l *ledger.Ledger, cfg *config.Config, stateDir, exe string, h herdr.Herdr, log *slog.Logger) *Server {
@@ -326,7 +327,20 @@ func (s *Server) notifyOnce(ctx context.Context, key, title, body string) {
 	}
 	s.notified[key] = true
 	s.mu.Unlock()
-	if err := s.H.Notify(ctx, title, body, "request"); err != nil {
+	err := s.H.Notify(ctx, title, body, "request")
+	var ns *herdr.NotShownError
+	if errors.As(err, &ns) {
+		// Delivery is the human's Herdr setting, so it is reported once, not on every notice.
+		s.mu.Lock()
+		first := !s.notShownLogged
+		s.notShownLogged = true
+		s.mu.Unlock()
+		if first {
+			s.logf(slog.LevelWarn, "herdr did not show the notification; check [ui.toast] delivery in the Herdr config", "reason", ns.Reason)
+		}
+		return
+	}
+	if err != nil {
 		s.logf(slog.LevelWarn, "notify", "err", err)
 	}
 }

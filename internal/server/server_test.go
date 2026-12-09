@@ -833,3 +833,19 @@ func TestAddDirDialogQuestionSaysWhatToDo(t *testing.T) {
 		t.Fatalf("the add-dir dialog must say what to do: %+v", qs)
 	}
 }
+
+func TestNotificationNotShownIsLoggedOnce(t *testing.T) {
+	e := newEnv(t)
+	e.fake.NotifyOff = true
+	e.srv.notifyOnce(e.ctx, "a", "norman x waiting", "q1")
+	e.srv.notifyOnce(e.ctx, "b", "norman y failed", "w")
+	n := 0
+	for _, l := range e.srv.Board(e.ctx).Log {
+		if strings.Contains(l, "did not show the notification") {
+			n++
+		}
+	}
+	if n != 1 || len(e.fake.Notices) != 2 {
+		t.Fatalf("want one warning for two notices not shown, got %d warnings, notices %v", n, e.fake.Notices)
+	}
+}
