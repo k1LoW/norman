@@ -675,7 +675,11 @@ func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string
 		time.AfterFunc(time.Second, s.Wake)
 		return false, nil
 	}
-	if ag, alive := s.paneAlive(ctx, pane); alive && ag.Kind != "" {
+	ag, alive, err := s.lookupPane(ctx, pane)
+	if err != nil {
+		return false, err // claude may still be running; ask again on the next pass
+	}
+	if alive && ag.Kind != "" {
 		if now.Sub(exitAt) < claudeExitWait {
 			// With background work running, claude asks before it exits. Its first choice,
 			// already selected, stops the work too; the second would leave it running.
@@ -688,7 +692,9 @@ func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string
 			return false, nil
 		}
 		// Closing the pane ends claude and everything it started, at the cost of its screen.
-		_ = s.H.ClosePane(ctx, pane)
+		if err := s.H.ClosePane(ctx, pane); err != nil {
+			return false, err // finishing now could hand the live pane to the next step
+		}
 	}
 	return true, s.finishAgent(ctx, a, "failed", nil, "timed out after "+limit.String())
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -615,6 +616,16 @@ func TestAgentTimeoutClosesThePaneWhenClaudeDoesNotExit(t *testing.T) {
 		t.Fatalf("claude gets time to exit, got %s", e.state_(id))
 	}
 	e.srv.Now = func() time.Time { return now.Add(2*time.Hour + 20*time.Second) }
+	// Neither an unanswered lookup nor a failed close counts as claude being gone.
+	e.fake.LookupErr = errors.New("socket down")
+	e.passes(1)
+	e.fake.LookupErr, e.fake.CloseErr = nil, errors.New("close failed")
+	e.passes(1)
+	if e.state_(id) != ledger.StateRunning {
+		e.dump(id)
+		t.Fatalf("the step must not finish while claude may still run, got %s", e.state_(id))
+	}
+	e.fake.CloseErr = nil
 	e.passes(1)
 	calls, _ := e.fake.Snapshot()
 	if e.state_(id) != ledger.StateFailed || !strings.Contains(strings.Join(calls, "\n"), "pane.close") {
