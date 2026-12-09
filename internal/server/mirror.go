@@ -14,6 +14,7 @@ const mirrorRetry = time.Minute
 // mirrorState is what the server knows about the relay. It is memory only: after a restart the
 // first sync pushes again, which costs one round trip when the mirror is already current.
 type mirrorState struct {
+	url     string // the mirror the rest of the state is about
 	running bool
 	pushed  string // main that was last relayed successfully
 	err     string
@@ -28,7 +29,14 @@ func (s *Server) syncMirror(ctx context.Context) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := &s.mirror
-	if url == "" || head == "" || m.running || head == m.pushed {
+	if url == "" || head == "" || m.running {
+		return
+	}
+	if url != m.url {
+		// A new mirror has received nothing and owes nothing to the old one's backoff.
+		*m = mirrorState{url: url}
+	}
+	if head == m.pushed {
 		return
 	}
 	if m.err != "" && s.Now().Sub(m.tried) < mirrorRetry {

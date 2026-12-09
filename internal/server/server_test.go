@@ -386,6 +386,30 @@ func TestServerRelaysMainToTheMirror(t *testing.T) {
 	if d := e.srv.Board(e.ctx); d.Mirror != gh || d.MirrorErr != "" {
 		t.Fatalf("board mirror %q err %q", d.Mirror, d.MirrorErr)
 	}
+
+	// A new mirror gets main even though main has not moved since the last relay, and even
+	// after it was first unreachable.
+	gh2 := filepath.Join(t.TempDir(), "gh2.git")
+	if err := e.l.SetMirror(e.ctx, gh2); err != nil {
+		t.Fatal(err)
+	}
+	for range 100 {
+		e.srv.syncMirror(e.ctx)
+		e.srv.mu.Lock()
+		failed := e.srv.mirror.err != "" && !e.srv.mirror.running
+		e.srv.mu.Unlock()
+		if failed {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if out, err := exec.Command("git", "init", "--quiet", "--bare", gh2).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	e.srv.mu.Lock()
+	e.srv.mirror.tried = time.Time{} // skip the retry wait
+	e.srv.mu.Unlock()
+	waitRelay("switching to a mirror that came up late")
 }
 
 func TestAskHookAndStopHook(t *testing.T) {
