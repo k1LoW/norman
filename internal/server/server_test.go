@@ -816,3 +816,20 @@ func TestTrustDialogQuestionSaysWhatToDo(t *testing.T) {
 		t.Fatalf("the trust dialog must say what to do: %+v", qs)
 	}
 }
+
+func TestAddDirDialogQuestionSaysWhatToDo(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.fake.OnStart = func(p *herdr.FakePane, _ []string) {
+		p.Status = herdr.StatusBlocked
+		p.Screen = strings.Repeat("─", 40) + "\n Adding a new directory:\n /x/jobs/1\n ❯ No, exit\n   Yes, add it\n Enter to confirm"
+	}
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	qs := v.OpenQuestions()
+	if len(qs) != 1 || !strings.Contains(qs[0].Question.Question, "Yes, add it") || !strings.Contains(qs[0].Question.Question, e.state) {
+		e.dump(id)
+		t.Fatalf("the add-dir dialog must say what to do: %+v", qs)
+	}
+}

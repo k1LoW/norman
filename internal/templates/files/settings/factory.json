@@ -12,5 +12,5 @@
       "Bash(gh pr merge:*)", "Bash(git push --force:*)"
     ]
   },
-  "includeCoAuthoredBy": false
+  "attribution": {"commit": "", "pr": "", "sessionUrl": false}
 }

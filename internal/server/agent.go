@@ -70,10 +70,8 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		screen, _ := s.H.ReadAgent(ctx, pane, 40)
 		screen = lastLines(screen, 15)
 		question := "claude が想定外の画面で止まった。画面は次のとおり。" + strings.TrimSpace(screen)
-		if isTrustDialog(screen) {
-			// Only the flow verified live is suggested. norman never answers the dialog itself.
-			question = fmt.Sprintf("claude が作業フォルダ %s を信頼するかの確認で止まった。このジョブはペイン %s で「Yes, I trust this folder」を選んでから「%s」と答えよ。"+
-				"次から出さないためには、上のフォルダ (job のフォルダなら %s、worktree なら repo) を一度信頼しておく。", a.cwd, pane, ops.AnswerRetry, s.Paths.State)
+		if q, ok := s.trustQuestion(screen, a.cwd, pane); ok {
+			question = q
 		}
 		seq := st.Seq
 		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "blocked", []job.Question{{
@@ -188,10 +186,22 @@ func lastLines(screen string, n int) string {
 	return strings.Join(keep, "\n")
 }
 
-// isTrustDialog matches Claude Code's folder trust prompt by its wording; anything else gets the
-// generic blocked question with the screen.
-func isTrustDialog(screen string) bool {
-	return strings.Contains(screen, "Yes, I trust this folder") && strings.Contains(screen, "Accessing workspace")
+// trustQuestion turns Claude Code's trust prompts, matched by their wording, into a question that
+// says what to do; anything else gets the generic blocked question with the screen. Only the flows
+// verified live are suggested, and norman never answers the prompts itself.
+func (s *Server) trustQuestion(screen, cwd, pane string) (string, bool) {
+	switch {
+	case strings.Contains(screen, "Yes, I trust this folder") && strings.Contains(screen, "Accessing workspace"):
+		return fmt.Sprintf("claude が作業フォルダ %s を信頼するかの確認で止まった。このジョブはペイン %s で「Yes, I trust this folder」を選んでから「%s」と答えよ。"+
+			"worktree ならここで信頼すると repo 全体に効く。job のフォルダはジョブごとに新しいので、%s で一度 claude を起動して「Yes, I trust this folder」を選んでおくと次から出ない。",
+			cwd, pane, ops.AnswerRetry, s.Paths.State), true
+	case strings.Contains(screen, "Adding a new directory") && strings.Contains(screen, "Yes, add it"):
+		// The answer holds only for the running claude, so this comes back on every launch.
+		return fmt.Sprintf("claude が --add-dir で渡したフォルダ (job のフォルダ) を使ってよいかの確認で止まった。このジョブはペイン %s で「Yes, add it」を選んでから「%s」と答えよ。"+
+			"この確認は claude を起動するたびに出る。%s で一度 claude を起動して「Yes, I trust this folder」を選んでおくと次から出ない。",
+			pane, ops.AnswerRetry, s.Paths.State), true
+	}
+	return "", false
 }
 
 func isRule(l string) bool {
@@ -323,6 +333,7 @@ func (s *Server) startAgent(ctx context.Context, pane, name string, args []strin
 		if !errors.As(err, &ae) || !(ae.Code == "agent_pane_busy" || slices.Contains(alsoRetry, ae.Code)) || attempt >= 30 {
 			return err
 		}
+		s.Log.Debug("agent start retry", "pane", pane, "code", ae.Code, "attempt", attempt)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

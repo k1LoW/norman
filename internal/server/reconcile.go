@@ -43,7 +43,9 @@ func (s *Server) Pass(ctx context.Context) {
 
 	issues, err := s.L.ListIssues(ctx)
 	if err != nil {
-		s.logf(slog.LevelError, "list issues", "err", err)
+		if ctx.Err() == nil {
+			s.logf(slog.LevelError, "list issues", "err", err)
+		}
 		return
 	}
 	var queued []*ledger.Issue
@@ -132,7 +134,7 @@ func (s *Server) notifyState(ctx context.Context, id string) {
 	case ledger.StateFailed:
 		s.notifyOnce(ctx, "f:"+id+":"+last.String(), "norman "+short+" failed", v.Issue.Workflow+" "+v.Issue.Subject)
 	case ledger.StateReview:
-		s.notifyOnce(ctx, "r:"+id+":"+v.LastWaiting.String()+fmt.Sprint(len(v.Steps)), "norman "+short+" review", v.Issue.Subject)
+		s.notifyOnce(ctx, "r:"+id+":"+v.LastWaiting.String()+fmt.Sprint(len(v.Steps)), "norman "+short+" review", reviewBody(v))
 	}
 }
 
@@ -566,4 +568,15 @@ func (s *Server) recover(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func reviewBody(v *job.View) string {
+	b := v.Issue.Workflow
+	if v.Issue.Subject != "" {
+		b += " " + v.Issue.Subject
+	}
+	if st := v.InFlight(); st != nil && st.Label != "" {
+		b += " " + st.Label
+	}
+	return b
 }
