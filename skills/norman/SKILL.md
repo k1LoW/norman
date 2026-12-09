@@ -28,7 +28,7 @@ This skill builds on the `norman-new` skill, which holds the commands, how to re
 2. When it exits, add the `id` of every item it returned to the known list and start the next wait at once, before handling anything.
 3. Handle each returned item by its `kind` (below). Say nothing about the wait itself, such as that it is still running or that norman is still idle.
 
-**The known list** holds every `id` the waits have returned since the desk opened. Only add to it. An `id` names one occurrence, such as one failure, so a known `id` never hides what the same job does next, and a job that finished while no wait ran is still reported, because `--since` stays at the time the desk opened. When unsure of the list, after a compaction for example, empty it and take a new `since`. Everything open comes back once.
+**The known list** holds every `id` the waits have returned since the desk opened. Only add to it. An `id` names one occurrence, such as one failure, so a known `id` never hides what the same job does next, and a job that finished while no wait ran is still reported, because `--since` stays at the time the desk opened. When unsure of the list, after a compaction for example, empty it and keep `since` as it is. Everything open, and every job done since the desk opened, comes back once. Taking a new `since` would lose the jobs that finished before it without being reported.
 
 If `norman wait` fails, check `norman server status` and tell the user before waiting again.
 
