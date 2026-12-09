@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/k1LoW/norman/internal/gitx"
 	"github.com/k1LoW/norman/internal/herdr"
 	"github.com/k1LoW/norman/internal/hooks"
-	"github.com/k1LoW/norman/internal/job"
 	"github.com/k1LoW/norman/internal/ledger"
 	"github.com/k1LoW/norman/internal/ops"
 	"github.com/k1LoW/norman/internal/server"
@@ -102,76 +100,34 @@ func newRetryCmd() *cobra.Command {
 	})
 }
 
-// WaitItem is one thing that needs a human.
-type WaitItem struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"` // question, failed, external, done
-	Issue    string   `json:"issue"`
-	Short    string   `json:"short"`
-	Workflow string   `json:"workflow"`
-	Subject  string   `json:"subject,omitempty"`
-	QID      string   `json:"qid,omitempty"`
-	Question string   `json:"question,omitempty"`
-	Options  []string `json:"options,omitempty"`
-}
-
-func humanItems(ctx context.Context, l *ledger.Ledger) ([]WaitItem, error) {
-	issues, err := l.ListIssues(ctx)
-	if err != nil {
-		return nil, err
-	}
-	var items []WaitItem
-	for _, is := range issues {
-		base := WaitItem{Issue: is.ID, Short: ledger.ShortID(is.ID), Workflow: is.Workflow, Subject: is.Subject}
-		switch is.State {
-		case ledger.StateWaiting:
-			v, err := job.Load(ctx, l, is.ID)
-			if err != nil {
-				continue
-			}
-			for _, q := range v.OpenQuestions() {
-				it := base
-				it.ID, it.Kind, it.QID, it.Question, it.Options = is.ID+"/"+q.QID, "question", q.QID, q.Question.Question, q.Options
-				items = append(items, it)
-			}
-		case ledger.StateFailed, ledger.StateExternal:
-			it := base
-			it.ID, it.Kind = is.ID, is.State
-			items = append(items, it)
-		}
-	}
-	return items, nil
-}
-
 func newWaitCmd() *cobra.Command {
 	var asJSON bool
 	var known []string
+	var sinceFlag string
 	cmd := &cobra.Command{
 		Use:   "wait",
 		Short: "Wait until something needs a human (does not start the server)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
+			since := time.Now()
+			if sinceFlag != "" {
+				t, err := time.Parse(time.RFC3339, sinceFlag)
+				if err != nil {
+					return fmt.Errorf("--since: %w", err)
+				}
+				since = t
+			}
 			app, err := loadApp(ctx)
 			if err != nil {
 				return err
 			}
 			ctx, cancel := context.WithTimeout(ctx, time.Duration(app.Config.Wait.IdleReturn))
 			defer cancel()
-			done := make(chan string, 1)
-			go func() {
-				resp, err := server.Ask(ctx, app.Sock(), server.Request{Op: "wait_done"})
-				if err == nil && resp != nil {
-					var id string
-					if json.Unmarshal(resp.Data, &id) == nil && id != "" {
-						done <- id
-					}
-				}
-			}()
-			print := func(items []WaitItem) error {
+			print := func(items []ops.WaitItem) error {
 				if asJSON {
 					if items == nil {
-						items = []WaitItem{}
+						items = []ops.WaitItem{}
 					}
 					return json.NewEncoder(cmd.OutOrStdout()).Encode(items)
 				}
@@ -188,13 +144,13 @@ func newWaitCmd() *cobra.Command {
 			t := time.NewTicker(2 * time.Second)
 			defer t.Stop()
 			for {
-				items, err := humanItems(ctx, app.Ledger)
+				items, err := ops.HumanItems(ctx, app.Ledger, since)
 				if err != nil && ctx.Err() == nil {
 					return err
 				}
-				var fresh []WaitItem
+				var fresh []ops.WaitItem
 				for _, it := range items {
-					if !slices.Contains(known, it.ID) && !slices.Contains(known, ledger.ShortID(it.Issue)+"/"+it.QID) {
+					if !ops.Known(known, it) {
 						fresh = append(fresh, it)
 					}
 				}
@@ -202,13 +158,6 @@ func newWaitCmd() *cobra.Command {
 					return print(fresh)
 				}
 				select {
-				case id := <-done:
-					is, _, _ := app.Ledger.Current(context.Background(), id)
-					it := WaitItem{ID: id, Kind: "done", Issue: id, Short: ledger.ShortID(id)}
-					if is != nil {
-						it.Workflow, it.Subject = is.Workflow, is.Subject
-					}
-					return print([]WaitItem{it})
 				case <-ctx.Done():
 					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 						return print(nil)
@@ -221,6 +170,7 @@ func newWaitCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "output JSON")
 	cmd.Flags().StringSliceVar(&known, "known", nil, "item ids already shown (repeatable)")
+	cmd.Flags().StringVar(&sinceFlag, "since", "", "report jobs done at or after this time (RFC 3339, default: now)")
 	return cmd
 }
 

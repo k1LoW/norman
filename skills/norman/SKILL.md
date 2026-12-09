@@ -14,22 +14,21 @@ This skill builds on the `norman-new` skill, which holds the commands, how to re
 ## Open the desk
 
 1. **Read `norman-new`.**
-2. **Check the server** with `norman server status`. If it is not running, say that finished jobs will not be reported, and offer `norman server start`.
-3. **Show where things stand.** Summarize `norman ls --json` in a few lines, the jobs that need the user first.
+2. **Check the server** with `norman server status`. If it is not running, say that no job moves until it runs, and offer `norman server start`.
+3. **Show where things stand.** Note the time with `date -u +%Y-%m-%dT%H:%M:%SZ` as the desk's `since`, then summarize `norman ls --json` in a few lines, the jobs that need the user first.
 4. **Start waiting** (below).
 
 ## Wait for the user's turn
 
-1. Run `norman wait --json` in the background (Bash with `run_in_background: true`), with `--known <id>` for each entry of the known list (below). Wrap it in a shell loop that runs it again while it returns `[]`, so that a quiet factory does not wake this session every `wait.idle_return`. Run one wait at a time, and do not poll with `/loop` or `sleep`.
+1. Run `norman wait --json --since <since>` in the background (Bash with `run_in_background: true`), with `--known <id>` for each `id` in the known list (below). Wrap it in a shell loop that runs it again while it returns `[]`, so that a quiet factory does not wake this session every `wait.idle_return`. Run one wait at a time, and do not poll with `/loop` or `sleep`.
 
    ```sh
-   while :; do out=$(norman wait --json --known <id> ...) || exit $?; [ "$out" = "[]" ] || break; done; printf '%s\n' "$out"
+   while :; do out=$(norman wait --json --since <since> --known <id> ...) || exit $?; [ "$out" = "[]" ] || break; done; printf '%s\n' "$out"
    ```
-2. When it exits, add every item it returned to the known list, reconcile the list and start the next wait at once, before handling anything. The server tells only the waits running at that moment that a job is done, so a job that finishes while no wait runs, such as while the user thinks over a question, is not reported by any later wait.
+2. When it exits, add the `id` of every item it returned to the known list and start the next wait at once, before handling anything.
 3. Handle each returned item by its `kind` (below). Say nothing about the wait itself, such as that it is still running or that norman is still idle.
-4. Catch what finished in the gaps. Each time a wait exits, compare `norman ls --all --json` with the listing from the last time, and report as `done` the jobs that have become `done` there without a `done` item reaching you.
 
-**The known list.** Keep each entry with its `id` and `kind`. The `id` of a `failed` or `external` item is the issue ID, the same for both kinds, and `norman wait` leaves out any item whose `id` is known, so an entry kept too long hides what the job does next, such as an `external` wait that later fails. Reconcile it each time a wait exits. Read the issues' states from `norman ls --json`, and drop a `failed` or `external` entry whose issue is no longer in that state, and a `question` entry whose issue is no longer `waiting`. Drop an entry also once the user has acted on it. When unsure of the list, after a compaction for example, run without `--known`. Everything open comes back once, and nothing is lost.
+**The known list** holds every `id` the waits have returned since the desk opened. Only add to it. An `id` names one occurrence, such as one failure, so a known `id` never hides what the same job does next, and a job that finished while no wait ran is still reported, because `--since` stays at the time the desk opened. When unsure of the list, after a compaction for example, empty it and take a new `since`. Everything open comes back once.
 
 If `norman wait` fails, check `norman server status` and tell the user before waiting again.
 

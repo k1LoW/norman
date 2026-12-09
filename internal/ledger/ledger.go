@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -375,6 +376,44 @@ func (l *Ledger) JobEvents(ctx context.Context, id string) ([]EventCommit, error
 		return nil, err
 	}
 	return l.EventsAt(ctx, sha, id)
+}
+
+// EventsSince returns the valid events of type typ committed at or after since, on main or on
+// any job branch, in no particular order.
+func (l *Ledger) EventsSince(ctx context.Context, typ string, since time.Time) ([]EventCommit, error) {
+	// One walk over main and the job branches, stopped by commit date, keeps this cheap however
+	// large the done archive grows. A job's issue.done is committed on its branch and merged
+	// later, so main alone would miss it until then.
+	out, err := l.Repo.Git(ctx, "log", "-z", "--format=%H%x01%ct%x01%B",
+		fmt.Sprintf("--since=@%d", since.Unix()),
+		"--fixed-strings", `--grep="type":"`+typ+`"`,
+		MainRef, "--glob="+JobsPrefix+"*", "--")
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var evs []EventCommit
+	for rec := range strings.SplitSeq(out, "\x00") {
+		f := strings.SplitN(strings.TrimLeft(rec, "\n"), "\x01", 3)
+		if len(f) != 3 || seen[f[0]] {
+			continue
+		}
+		seen[f[0]] = true
+		sec, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		t := time.Unix(sec, 0)
+		if t.Before(since.Truncate(time.Second)) {
+			continue
+		}
+		ev, ok, err := ParseEventMessage(f[2])
+		if !ok || err != nil || ev.Type != typ {
+			continue
+		}
+		evs = append(evs, EventCommit{Event: ev, SHA: f[0], Time: t})
+	}
+	return evs, nil
 }
 
 func (l *Ledger) EventsAt(ctx context.Context, rev, id string) ([]EventCommit, error) {

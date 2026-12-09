@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -57,8 +56,7 @@ type Server struct {
 	notified       map[string]bool
 	notShownLogged bool
 	wtBefore       map[string]map[string]string // attempt -> worktree list when the prompt was sent
-	doneWaiters    []chan string
-	recent         []string // log lines for board
+	recent         []string                     // log lines for board
 	passMu         sync.Mutex
 	idleSince      map[string]time.Time // attempt -> first pass that saw the agent idle without a result
 	mirror         mirrorState
@@ -255,45 +253,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	case "board":
 		b, _ := json.Marshal(s.Board(ctx))
 		reply(Response{OK: true, Data: b})
-	case "wait_done":
-		ch := make(chan string, 1)
-		s.mu.Lock()
-		s.doneWaiters = append(s.doneWaiters, ch)
-		s.mu.Unlock()
-		// The client closes the connection when it stops waiting.
-		closed := make(chan struct{})
-		go func() {
-			_, _ = io.Copy(io.Discard, conn)
-			close(closed)
-		}()
-		select {
-		case id := <-ch:
-			b, _ := json.Marshal(id)
-			reply(Response{OK: true, Data: b})
-		case <-closed:
-		case <-ctx.Done():
-		}
-		s.mu.Lock()
-		for i, c := range s.doneWaiters {
-			if c == ch {
-				s.doneWaiters = append(s.doneWaiters[:i], s.doneWaiters[i+1:]...)
-				break
-			}
-		}
-		s.mu.Unlock()
 	default:
 		reply(Response{Error: "unknown op " + req.Op})
-	}
-}
-
-func (s *Server) broadcastDone(id string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, ch := range s.doneWaiters {
-		select {
-		case ch <- id:
-		default:
-		}
 	}
 }
 

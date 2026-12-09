@@ -40,7 +40,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 | `norman new <workflow> [subject] [body]` | File an issue (`--param k=v`, repeatable) |
 | `norman ls [--all] [--json]` | List issues. Without `--all`, done and canceled issues are left out |
 | `norman show <id> [--json]` | Show an issue with its events |
-| `norman wait [--json] [--known <id>]` | Block until something needs a human or a job finishes |
+| `norman wait [--json] [--known <id>] [--since <time>]` | Block until something needs a human or a job finishes |
 | `norman answer <id> <qid> <answer>` | Answer an open question with an option number (from 1) or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question. It replaces the question with a new one |
 | `norman stop <id>` | Cancel a job. Its panes and worktrees are kept |
@@ -77,8 +77,9 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 **`norman wait --json`** is an array of `{id, kind, issue, short, workflow, subject, qid, question, options}`, everything that needs a human now and is not in `--known`.
 
 - `kind` is `question` (an open question), `failed` (a job to retry or stop), `external` (a job waiting outside norman) or `done` (a job that just finished).
-- `id` is the issue ID for `failed`, `external` and `done`, and `<issue>/<qid>` for a question. Pass it to `--known` as it is.
-- `failed` and `external` items come back on every call until they are in `--known`. `done` comes only once, and only while the server runs.
+- `id` names one occurrence. It is `<issue>/<qid>` for a question, and `<issue>@<event id>` for `failed`, `external` and `done`, with the event that put the job there. Pass it to `--known` as it is. A job that fails again after a retry, or an `external` job that later fails, gets a new `id`, so a known `id` never hides it. Use `issue` or `short`, not `id`, with `show`, `answer`, `retry` and `stop`.
+- Every item comes back on every call until its `id` is in `--known`.
+- `done` lists the jobs that finished at or after `--since` (RFC 3339, the time `norman wait` started by default). It reads the ledger, so a job that finished while no wait ran, or while the server was down, is still reported.
 - With nothing to report it returns `[]` after `wait.idle_return` (10 minutes by default).
 
 ## Rules
