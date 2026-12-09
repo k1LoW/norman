@@ -79,6 +79,11 @@ type Config struct {
 	Wait struct {
 		IdleReturn Duration `yaml:"idle_return"`
 	} `yaml:"wait"`
+	Claude struct {
+		// PermissionMode is passed to the workers as --permission-mode. Only modes that never
+		// stop at a prompt are accepted: the other modes ask in the pane, which nobody answers.
+		PermissionMode string `yaml:"permission_mode"`
+	} `yaml:"claude"`
 }
 
 func Default() *Config {
@@ -92,6 +97,7 @@ func Default() *Config {
 	c.Timeouts.Poll = Duration(7 * 24 * time.Hour)
 	c.Timeouts.NoResult = Duration(10 * time.Minute)
 	c.Wait.IdleReturn = Duration(10 * time.Minute)
+	c.Claude.PermissionMode = "auto"
 	return c
 }
 
@@ -129,8 +135,22 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// goccy/go-yaml zeroes the target for a document without nodes, such as a file of only
+	// comments, which would drop the defaults.
+	var keys map[string]any
+	if err := yaml.Unmarshal(b, &keys); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	if len(keys) == 0 {
+		return c, nil
+	}
 	if err := yaml.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	switch c.Claude.PermissionMode {
+	case "auto", "dontAsk":
+	default:
+		return nil, fmt.Errorf("%s: claude.permission_mode must be auto or dontAsk, got %q", p, c.Claude.PermissionMode)
 	}
 	return c, nil
 }

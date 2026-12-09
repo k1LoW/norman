@@ -187,7 +187,7 @@ func DeniedSince(path string, since time.Time) bool {
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	for sc.Scan() {
 		line := sc.Bytes()
-		if !bytes.Contains(line, []byte("has been denied")) {
+		if !bytes.Contains(line, []byte(" denied")) {
 			continue
 		}
 		var rec struct {
@@ -231,12 +231,22 @@ func deniedText(raw json.RawMessage) bool {
 		}
 	}
 	for _, t := range texts {
-		if strings.HasPrefix(t, "Permission to use ") && strings.Contains(t, " has been denied") {
+		switch {
+		case strings.HasPrefix(t, "Permission to use ") && strings.Contains(t, " has been denied"),
+			strings.HasPrefix(t, autoClassifierDenial),
+			strings.HasPrefix(t, noPromptDenial):
 			return true
 		}
 	}
 	return false
 }
+
+// The wordings of Claude Code 2.1.334 for a call refused by the auto mode classifier and for one
+// refused under permissions.denyInsteadOfPrompting.
+const (
+	autoClassifierDenial = "Permission for this action was denied by the Claude Code auto mode classifier."
+	noPromptDenial       = "Permission for this tool use was denied."
+)
 
 // LastAssistantText returns the last text the assistant wrote in the transcript.
 func LastAssistantText(sessionID string) string {
