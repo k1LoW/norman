@@ -577,7 +577,7 @@ func TestIdleWithoutResultWaitsBeforeAsking(t *testing.T) {
 	pane := v.Issue.Panes[0]
 	e.fake.SetStatus(pane, herdr.StatusWorking)
 	e.passes(1)
-	// claude ended its turn while background work it started was still running.
+	// claude ended its turn, and no Stop hook said what it left running.
 	e.fake.SetStatus(pane, herdr.StatusIdle)
 	now := time.Now()
 	e.srv.Now = func() time.Time { return now }
@@ -593,6 +593,75 @@ func TestIdleWithoutResultWaitsBeforeAsking(t *testing.T) {
 	if e.state_(id) != ledger.StateWaiting {
 		e.dump(id)
 		t.Fatalf("want waiting after the no-result timeout, got %s", e.state_(id))
+	}
+}
+
+func TestIdleWithBackgroundWorkWaitsForIt(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	pane, sid := v.Issue.Panes[0], v.Issue.Sessions[0]
+	stop := func(bg string) string {
+		t.Helper()
+		var out bytes.Buffer
+		in := `{"session_id":"` + sid + `","stop_hook_active":false,"background_tasks":` + bg + `,"session_crons":[]}`
+		if err := hooks.Stop(e.ctx, e.l, e.state, strings.NewReader(in), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+
+	// claude starts a background command and ends its turn without a result.
+	if out := stop(`[{"id":"b1","type":"shell","status":"running","description":"sleep 25"}]`); out != "" {
+		t.Fatalf("a stop with background work must pass: %s", out)
+	}
+	e.fake.SetStatus(pane, herdr.StatusIdle)
+	e.passes(2)
+	if e.state_(id) != ledger.StateRunning {
+		e.dump(id)
+		t.Fatalf("an agent waiting for background work must not be asked about, got %s", e.state_(id))
+	}
+
+	// The work reports back, claude writes the result while another task still runs.
+	dir := job.Paths{State: e.state}.StepDir(id, v.Steps[len(v.Steps)-1].Seq)
+	if err := os.WriteFile(filepath.Join(dir, "result.json"), []byte(`{"status":"succeeded","summary":"done"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := stop(`[{"id":"m1","type":"monitor","status":"running","description":"watch"}]`)
+	if !strings.Contains(out, `"decision":"block"`) || !strings.Contains(out, "TaskStop") {
+		t.Fatalf("a finished step must not leave background work running: %s", out)
+	}
+	e.passes(2)
+	if e.state_(id) != ledger.StateRunning {
+		e.dump(id)
+		t.Fatalf("the step must not finish while background work runs, got %s", e.state_(id))
+	}
+
+	// claude stops it and ends its turn.
+	if out := stop(`[]`); out != "" {
+		t.Fatalf("a stop with a result and nothing running must pass: %s", out)
+	}
+	e.passes(2)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done once nothing runs, got %s", e.state_(id))
+	}
+}
+
+func TestBackgroundRecordIsPerAttemptAndClearedOnLaunch(t *testing.T) {
+	p := job.Paths{State: t.TempDir()}
+	if err := job.WriteBackground(p, "s1", "a1", []job.BackgroundTask{{Type: "shell"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(job.PendingBackground(p, "s1", "a1")) != 1 || job.PendingBackground(p, "s1", "a2") != nil {
+		t.Fatal("the record belongs to its attempt")
+	}
+	job.ClearBackground(p, "s1")
+	if job.PendingBackground(p, "s1", "a1") != nil {
+		t.Fatal("cleared")
 	}
 }
 

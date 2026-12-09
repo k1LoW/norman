@@ -118,6 +118,13 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		s.mu.Unlock()
 	case herdr.StatusIdle, herdr.StatusDone:
 		res, rerr := job.ReadResult(a.dir, trigger, a.args.Outputs)
+		// Background work reports back into the session and claude resumes by itself, so until
+		// it has, the agent is waiting rather than stopped, and its result may not be final.
+		// The step's timeout still bounds the wait.
+		if bg := job.PendingBackground(s.Paths, st.Session, st.Attempt); len(bg) > 0 {
+			s.noteBackground(a, bg)
+			break
+		}
 		if rerr == nil {
 			return s.handleResult(ctx, a, res)
 		}
@@ -132,8 +139,8 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		if !seen && s.Now().Sub(lastDelivery(st)) < s.Grace {
 			break
 		}
-		// claude may end its turn while background work it started is still running and resume by
-		// itself when that work reports back, so an idle agent is given time before it is asked about.
+		// Without background work on record (as from a Claude Code that does not report it), an
+		// idle agent is still given time before it is asked about.
 		if s.Now().Sub(idle) < s.NoResult {
 			break
 		}
@@ -150,6 +157,22 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		return false, err
 	}
 	return s.checkAgentTimeout(ctx, a, pane)
+}
+
+// noteBackground logs the background work an idle agent waits for, once for each change.
+func (s *Server) noteBackground(a *agentCtx, bg []job.BackgroundTask) {
+	var ids []string
+	for _, t := range bg {
+		ids = append(ids, t.Type+" "+t.Description)
+	}
+	key := strings.Join(ids, "; ")
+	s.mu.Lock()
+	changed := s.background[a.st.Attempt] != key
+	s.background[a.st.Attempt] = key
+	s.mu.Unlock()
+	if changed {
+		s.logf(slog.LevelInfo, "waiting for background work", "job", ledger.ShortID(a.v.Issue.ID), "work", key)
+	}
 }
 
 // starting reports whether an undetected agent is still coming up. Herdr answers agent.start
@@ -294,6 +317,8 @@ func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 		return err
 	}
 	resume = resume || a.sessionUsedBefore()
+	// Background work dies with the claude process that ran it.
+	job.ClearBackground(s.Paths, st.Session)
 	args := s.claudeArgs(a, settings, resume)
 	startErr := s.startAgent(ctx, pane, name, args)
 	var ae *herdr.APIError
@@ -664,10 +689,6 @@ func (s *Server) writeSettings(ctx context.Context, a *agentCtx, rev string) (st
 	}
 	allow = append(allow, "Read(/"+filepath.Clean(s.Paths.RevDir(a.v.Issue.WorkflowRev))+"/**)")
 	deny = append(deny, edit(filepath.Join(s.Paths.State, "rev")))
-	// Background work lets claude end its turn without a result, which norman cannot tell apart
-	// from a stop. Bash's run_in_background is a parameter and cannot be denied, the system prompt
-	// forbids it instead.
-	deny = append(deny, "Monitor")
 	perms["allow"], perms["deny"] = allow, deny
 	base["permissions"] = perms
 
