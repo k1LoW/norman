@@ -55,17 +55,23 @@ func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache *I
 		if is.State != ledger.StateWaiting && is.State != ledger.StateFailed && is.State != ledger.StateExternal {
 			continue
 		}
-		_, head, err := l.Head(ctx, is.ID)
-		if err == nil {
+		if _, head, err := l.Head(ctx, is.ID); err == nil {
 			if c, ok := cache.issues[is.ID]; ok && c.head == head {
 				items = append(items, c.items...)
 				continue
 			}
 		}
-		its := issueItems(ctx, l, is)
-		if err == nil {
-			cache.issues[is.ID] = cachedItems{head: head, items: its}
+		v, err := job.Load(ctx, l, is.ID)
+		if err != nil {
+			// The item still has to reach the human, so a failed or external job falls back to
+			// its issue ID. Nothing is cached, so the next poll reads it again.
+			if is.State != ledger.StateWaiting {
+				items = append(items, WaitItem{ID: is.ID, Kind: is.State, Issue: is.ID, Short: ledger.ShortID(is.ID), Workflow: is.Workflow, Subject: is.Subject})
+			}
+			continue
 		}
+		its := viewItems(v)
+		cache.issues[is.ID] = cachedItems{head: v.Head, items: its}
 		items = append(items, its...)
 	}
 	dones, err := l.EventsSince(ctx, ledger.EvIssueDone, since)
@@ -87,13 +93,13 @@ func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache *I
 	return items, nil
 }
 
-func issueItems(ctx context.Context, l *ledger.Ledger, is *ledger.Issue) []WaitItem {
+// viewItems reads the state, the questions and the events from one view of the job, since the
+// issue may have moved on since it was listed.
+func viewItems(v *job.View) []WaitItem {
+	is := v.Issue
 	base := WaitItem{Issue: is.ID, Short: ledger.ShortID(is.ID), Workflow: is.Workflow, Subject: is.Subject}
-	v, err := job.Load(ctx, l, is.ID)
-	if is.State == ledger.StateWaiting {
-		if err != nil {
-			return nil
-		}
+	switch is.State {
+	case ledger.StateWaiting:
 		var out []WaitItem
 		for _, q := range v.OpenQuestions() {
 			it := base
@@ -101,17 +107,15 @@ func issueItems(ctx context.Context, l *ledger.Ledger, is *ledger.Issue) []WaitI
 			out = append(out, it)
 		}
 		return out
-	}
-	it := base
-	it.ID, it.Kind = is.ID, is.State
-	// Without the event the item still has to reach the human, so it falls back to the issue ID
-	// rather than being dropped.
-	if err == nil {
+	case ledger.StateFailed, ledger.StateExternal:
+		it := base
+		it.ID, it.Kind = is.ID, is.State
 		if ev := enteringEvent(v); ev != "" {
 			it.ID = is.ID + "@" + ev
 		}
+		return []WaitItem{it}
 	}
-	return []WaitItem{it}
+	return nil
 }
 
 // enteringEvent returns the id of the event that put the job in its current failed or external
