@@ -247,7 +247,14 @@ func newBoardCmd() *cobra.Command {
 				return err
 			}
 			w := cmd.OutOrStdout()
-			fmt.Fprintf(w, "ledger %s  herdr %v\n\nqueue:\n", d.Ledger, d.Herdr)
+			fmt.Fprintf(w, "ledger %s  herdr %v\n", d.Ledger, d.Herdr)
+			switch {
+			case d.Mirror != "" && d.MirrorErr != "":
+				fmt.Fprintf(w, "mirror %s  failing: %s\n", d.Mirror, d.MirrorErr)
+			case d.Mirror != "":
+				fmt.Fprintf(w, "mirror %s\n", d.Mirror)
+			}
+			fmt.Fprint(w, "\nqueue:\n")
 			for _, j := range d.Queue {
 				fmt.Fprintf(w, "  %s %-9s %s %s\n", j.Short, j.State, j.Workflow, j.Subject)
 			}
@@ -358,7 +365,18 @@ func newHookCmd() *cobra.Command {
 				return nil
 			}
 			_, _ = io.Copy(io.Discard, os.Stdin)
-			server.Kick(cmd.Context(), server.SocketPath(sd))
+			if server.Kick(cmd.Context(), server.SocketPath(sd)) {
+				return nil // the running server relays main to the mirror
+			}
+			// With no server, relay here so a push to origin still reaches the mirror. A failure
+			// does not fail the push, which the ledger has already accepted.
+			l, err := ledger.Open(cmd.Context(), p)
+			if err != nil || l.Mirror(cmd.Context()) == "" {
+				return nil
+			}
+			if err := l.PushMirror(cmd.Context()); err != nil {
+				fmt.Fprintf(os.Stderr, "norman: relaying main to %s failed: %v\nnorman: the server retries when it starts\n", l.Mirror(cmd.Context()), err)
+			}
 			return nil
 		}},
 		&cobra.Command{Use: "stop", RunE: func(cmd *cobra.Command, args []string) error {

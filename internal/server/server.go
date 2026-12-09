@@ -59,6 +59,7 @@ type Server struct {
 	recent         []string // log lines for board
 	passMu         sync.Mutex
 	idleSince      map[string]time.Time // attempt -> first pass that saw the agent idle without a result
+	mirror         mirrorState
 }
 
 func New(l *ledger.Ledger, cfg *config.Config, stateDir, exe string, h herdr.Herdr, log *slog.Logger) *Server {
@@ -126,6 +127,8 @@ func (s *Server) Run(ctx context.Context) error {
 		case <-s.wake:
 		case <-t.C:
 		}
+		// Before Pass, which returns early while Herdr is down; the relay does not need Herdr.
+		s.syncMirror(ctx)
 		s.Pass(ctx)
 	}
 }
@@ -154,6 +157,9 @@ type BoardData struct {
 	Queue   []BoardJob `json:"queue"`
 	Running []BoardJob `json:"running"`
 	Log     []string   `json:"log"`
+	// Mirror is where main is relayed to; MirrorErr is the last relay's failure.
+	Mirror    string `json:"mirror,omitempty"`
+	MirrorErr string `json:"mirror_err,omitempty"`
 }
 
 func (s *Server) Board(ctx context.Context) BoardData {
@@ -161,7 +167,9 @@ func (s *Server) Board(ctx context.Context) BoardData {
 	s.mu.Lock()
 	d.Herdr = s.herdrOK
 	d.Log = append([]string{}, s.recent...)
+	d.MirrorErr = s.mirror.err
 	s.mu.Unlock()
+	d.Mirror = s.L.Mirror(ctx)
 	issues, err := s.L.ListIssues(ctx)
 	if err != nil {
 		return d

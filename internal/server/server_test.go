@@ -352,6 +352,42 @@ export default function (w: Workflow) {
 	}
 }
 
+func TestServerRelaysMainToTheMirror(t *testing.T) {
+	e := newEnv(t)
+	gh := filepath.Join(t.TempDir(), "gh.git")
+	if out, err := exec.Command("git", "init", "--quiet", "--bare", gh).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if err := e.l.SetMirror(e.ctx, gh); err != nil {
+		t.Fatal(err)
+	}
+	relayed := func() bool {
+		head, _ := e.l.Repo.Resolve(e.ctx, ledger.MainRef)
+		got, _ := e.l.MirrorHead(e.ctx)
+		return got == head
+	}
+	waitRelay := func(what string) {
+		t.Helper()
+		for range 100 {
+			e.srv.syncMirror(e.ctx)
+			if relayed() {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("main was not relayed after %s", what)
+	}
+	waitRelay("setting the mirror")
+	// norman's own commit (filing an issue) reaches the mirror too.
+	if _, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "adhoc", Body: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	waitRelay("filing an issue")
+	if d := e.srv.Board(e.ctx); d.Mirror != gh || d.MirrorErr != "" {
+		t.Fatalf("board mirror %q err %q", d.Mirror, d.MirrorErr)
+	}
+}
+
 func TestAskHookAndStopHook(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": `

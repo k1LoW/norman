@@ -76,10 +76,11 @@ func Ping(ctx context.Context, sock string) (*Response, error) {
 }
 
 // Kick tells a running server to look again. It never starts a server.
-func Kick(ctx context.Context, sock string) {
+func Kick(ctx context.Context, sock string) bool {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_, _ = Ask(ctx, sock, Request{Op: "kick"})
+	_, err := Ask(ctx, sock, Request{Op: "kick"})
+	return err == nil
 }
 
 // Ensure makes sure a server for ledger is running, starting `norman --foreground` in its own
