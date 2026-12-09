@@ -167,8 +167,10 @@ func link(ctx context.Context, l *ledger.Ledger, work, abs string, hadOrigin, im
 }
 
 // restoreOrigin puts back origin's settings as git config --get-regexp printed them, or removes
-// origin when there were none.
+// origin when there were none. It runs even when ctx is canceled.
 func restoreOrigin(ctx context.Context, work, saved string) {
+	// An interrupt that caused the failure must not also stop the restore.
+	ctx = context.WithoutCancel(ctx)
 	_, _ = gitOut(ctx, work, "config", "--remove-section", "remote.origin")
 	for line := range strings.SplitSeq(saved, "\n") {
 		if key, value, ok := strings.Cut(line, " "); ok {

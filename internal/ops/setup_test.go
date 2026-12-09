@@ -332,3 +332,19 @@ func TestDefaultLedgerPathFollowsOrigin(t *testing.T) {
 		t.Fatalf("with a nested namespace: %s", got)
 	}
 }
+
+func TestRestoreOriginWorksAfterCancel(t *testing.T) {
+	isolate(t)
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	git(t, work, "remote", "add", "origin", "git@github.com:you/pantry.git")
+	saved := git(t, work, "config", "--get-regexp", `^remote\.origin\.`)
+	git(t, work, "remote", "set-url", "origin", "/somewhere/else.git")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	restoreOrigin(ctx, work, saved)
+	if got := git(t, work, "config", "--get-regexp", `^remote\.origin\.`); got != saved {
+		t.Fatalf("origin is\n%s\nwant\n%s", got, saved)
+	}
+}
