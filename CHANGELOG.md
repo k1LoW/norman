@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.2.0](https://github.com/k1LoW/norman/compare/v0.1.0...v0.2.0) - 2026-12-09
+
+### New Features 🎉
+- feat: run workers in auto mode by default by @k1LoW in https://github.com/k1LoW/norman/pull/8
+### Other Changes
+- fix!: keep an idle norman wait from waking the desk without losing items by @k1LoW in https://github.com/k1LoW/norman/pull/10
+
 ## [v0.1.0](https://github.com/k1LoW/norman/compare/v0.0.1...v0.1.0) - 2026-12-09
 
 ### Other Changes
