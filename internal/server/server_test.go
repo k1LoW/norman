@@ -572,6 +572,29 @@ func TestAgentTimeout(t *testing.T) {
 	}
 }
 
+func TestResultWrittenInTimeIsKeptWhenJudgedLate(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }
+	id := e.file("one", "")
+	for range 30 {
+		calls, _ := e.fake.Snapshot()
+		if strings.Contains(strings.Join(calls, "\n"), "agent.prompt") {
+			break
+		}
+		e.srv.Pass(e.ctx)
+	}
+	// The server was stopped after claude wrote its result and is judging it past the timeout.
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	e.passes(2)
+	calls, _ := e.fake.Snapshot()
+	if e.state_(id) != ledger.StateDone || strings.Contains(strings.Join(calls, "\n"), "[esc]") {
+		e.dump(id)
+		t.Fatalf("a result written in time is not a timeout: %s %v", e.state_(id), calls)
+	}
+}
+
 func TestAgentTimeoutStopsBackgroundWorkWhenClaudeAsks(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": oneAgent})

@@ -49,7 +49,14 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		return false, s.launch(ctx, a, false)
 	}
 	ag, alive := s.paneAlive(ctx, pane)
-	if over, _ := s.overTime(a); over || (alive && ag.Kind == "" && s.starting(st, ag)) {
+	over, _ := s.overTime(a)
+	if over && alive && ag.Kind != "" && (ag.Status == herdr.StatusIdle || ag.Status == herdr.StatusDone) {
+		// The step may have finished in time and only been judged late, after a server stop.
+		if res, ok := s.resultInTime(a); ok {
+			return s.handleResult(ctx, a, res)
+		}
+	}
+	if over || (alive && ag.Kind == "" && s.starting(st, ag)) {
 		// A step past its timeout is ended before anything else is judged: a claude gone on
 		// purpose is not resumed, and its exit question is not turned into a human's question,
 		// also after a server restart lost the progress of the ending.
@@ -675,6 +682,25 @@ func (s *Server) overTime(a *agentCtx) (bool, time.Duration) {
 	now := s.Now()
 	limit := s.timeout(a.args.Timeout, s.Cfg.Timeouts.Agent)
 	return now.Sub(a.st.Started)-a.v.WaitingDuration(a.st.Started, now) > limit, limit
+}
+
+// resultInTime returns the step's result when claude wrote it before the step's timeout and left
+// nothing running in the background.
+func (s *Server) resultInTime(a *agentCtx) (*job.AgentResult, bool) {
+	fi, err := os.Stat(filepath.Join(a.dir, "result.json"))
+	if err != nil {
+		return nil, false
+	}
+	at := fi.ModTime()
+	limit := s.timeout(a.args.Timeout, s.Cfg.Timeouts.Agent)
+	if at.Sub(a.st.Started)-a.v.WaitingDuration(a.st.Started, at) > limit {
+		return nil, false
+	}
+	if len(job.PendingBackground(s.Paths, a.st.Session, a.st.Attempt)) > 0 {
+		return nil, false
+	}
+	res, err := job.ReadResult(a.dir, a.v.LastPromptTrigger(a.st), a.args.Outputs)
+	return res, err == nil
 }
 
 // endClaude ends the claude of attempt in pane and everything it started, over several passes:
