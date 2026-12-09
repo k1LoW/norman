@@ -72,7 +72,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 - `step.started` has the step's `seq`, `kind` and `session`. `step.finished` has its `status` and, in `result`, its `summary`, `outputs` and `dir`.
 - Other events are `issue.created`, `issue.started`, `issue.answered`, `issue.asked_back`, `issue.failed`, `issue.canceled`, `issue.retried`, `issue.done`, `step.delivered` and `step.polled`.
 
-**Step files.** A finished step's `result.json` and the files its worker wrote are in the ledger at `jobs/<id>/steps/<seq>/` on `ref`, without logs. Read them with `git --git-dir "$LEDGER" show <ref>:jobs/<id>/steps/<seq>/result.json`. While the step runs they are in its `dir` on disk. A worker's transcript is `~/.claude/projects/*/<session>.jsonl`, with the session from `step.started`.
+**Step files.** A finished step's `result.json` and the files its worker wrote are in the ledger at `jobs/<id>/steps/<seq>/` on `ref`, without logs. Read them with `git --git-dir "$LEDGER" show <ref>:jobs/<id>/steps/<seq>/result.json`. While the step runs they are in its `dir` on disk. A worker's transcript is `projects/*/<session>.jsonl` in Claude Code's config directory, `$CLAUDE_CONFIG_DIR` when it is set and `~/.claude` otherwise, with the session from `step.started`. If it is not found there, say so rather than guess.
 
 **`norman wait --json`** is an array of `{id, kind, issue, short, workflow, subject, qid, question, options}`, everything that needs a human now and is not in `--known`.
 
