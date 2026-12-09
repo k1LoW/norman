@@ -310,6 +310,10 @@ func TestSplitRemoteURL(t *testing.T) {
 		{"ssh://git@ghe.example.com:2222/org/pantry.git", "ghe.example.com", "org", "pantry", true},
 		{"git@gitlab.com:group-a/team/pantry.git", "gitlab.com", "group-a/team", "pantry", true},
 		{"/tmp/gh.git", "", "", "", false},
+		{"git@host:../../../../tmp/pantry.git", "", "", "", false},
+		{"https://host/you/./pantry", "", "", "", false},
+		{"https://host/you//pantry", "", "", "", false},
+		{"..:you/pantry", "", "", "", false},
 	}
 	for _, tt := range tests {
 		host, owner, repo, ok := splitRemoteURL(tt.url)
@@ -330,6 +334,10 @@ func TestDefaultLedgerPathFollowsOrigin(t *testing.T) {
 	git(t, work, "remote", "add", "origin", "git@github.com:you/norman-pantry.git")
 	if got, _ := DefaultLedgerPath(ctx, work, "/base"); got != filepath.Join("/base", "github.com", "you", "norman-pantry.git") {
 		t.Fatalf("with origin: %s", got)
+	}
+	git(t, work, "remote", "set-url", "origin", "git@host:../../../../tmp/pantry.git")
+	if got, _ := DefaultLedgerPath(ctx, work, "/base"); got != filepath.Join("/base", "local", "pantry.git") {
+		t.Fatalf("with dot segments: %s", got)
 	}
 	git(t, work, "remote", "set-url", "origin", "git@gitlab.com:group-a/team/pantry.git")
 	if got, _ := DefaultLedgerPath(ctx, work, "/base"); got != filepath.Join("/base", "gitlab.com", "group-a", "team", "pantry.git") {

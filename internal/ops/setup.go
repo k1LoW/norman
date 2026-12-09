@@ -208,7 +208,8 @@ func DefaultLedgerPath(ctx context.Context, dir, base string) (string, error) {
 }
 
 // splitRemoteURL reads host, owner and repo from git@host:owner/repo.git, ssh://git@host/owner/repo
-// and https://host/owner/repo.git. A local path has no host and is not split.
+// and https://host/owner/repo.git. A local path has no host and is not split, and neither is a URL
+// with an empty, "." or ".." part.
 func splitRemoteURL(url string) (host, owner, repo string, ok bool) {
 	var rest string
 	switch {
@@ -225,8 +226,14 @@ func splitRemoteURL(url string) (host, owner, repo string, ok bool) {
 	}
 	host, _, _ = strings.Cut(host, ":") // drop a port
 	parts := strings.Split(strings.Trim(strings.TrimSuffix(rest, ".git"), "/"), "/")
-	if host == "" || len(parts) < 2 {
+	if len(parts) < 2 {
 		return "", "", "", false
+	}
+	// The parts become directories under the data directory, so none may climb out of it.
+	for _, p := range append(parts, host) {
+		if p == "" || p == "." || p == ".." {
+			return "", "", "", false
+		}
 	}
 	// owner keeps every namespace above the repo, such as a GitLab group and its subgroups.
 	return host, strings.Join(parts[:len(parts)-1], "/"), parts[len(parts)-1], true
