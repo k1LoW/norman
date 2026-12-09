@@ -31,12 +31,18 @@ $ go install github.com/k1LoW/norman@latest
 
 ## Getting started
 
-Create a ledger. This also records its path in `~/.config/norman/config.yaml`.
+Make a git repo to keep your workflows in, and set it up with `norman init`.
 
 ```console
-$ norman init ~/ledger.git
-$ git clone ~/ledger.git ~/ledger
+$ mkdir norman-pantry && cd norman-pantry
+$ git init
+$ git remote add origin git@github.com:you/norman-pantry.git   # optional
+$ norman init
 ```
+
+`norman init` creates the ledger, norman's own git repo, at `~/.local/share/norman/github.com/you/norman-pantry.git` (after `origin`, or under `local/` without one), and points `origin` at it. From then on you edit workflows here and `git push origin` as usual. norman checks every push, and when it accepts one, relays `main` to the URL `origin` had before, here the GitHub repo. norman's own records (issues and step results) are relayed there too. A push that fails the checks is rejected and reaches neither the ledger nor GitHub. Do not push to the GitHub repo directly.
+
+On another machine, clone the GitHub repo and run `norman init` in it. The ledger starts from what is on GitHub. To add or change the GitHub copy later, use `norman mirror set <url>`, and check it with `norman mirror`.
 
 Point norman at your Herdr session (the default is `default`).
 
@@ -61,7 +67,8 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 
 | Command | Description |
 |---|---|
-| `norman init <path>` | Create a ledger |
+| `norman init` | Set up the current git repo as the place to edit a new ledger |
+| `norman mirror` / `norman mirror set <url>` / `norman mirror unset` | Show, set or remove where `main` is relayed to, such as a GitHub repo |
 | `norman new <workflow> [subject] [body]` | File an issue (`--param k=v` to pass parameters) |
 | `norman ls` / `norman show <id>` | List issues, or show an issue and its history (`--json`) |
 | `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes |
@@ -76,7 +83,7 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 
 ## Writing workflows
 
-Workflows are yours to write. Put one in `workflows/<name>/main.ts` of your ledger clone and push it. It takes effect from the next job that starts. The default export receives a `Workflow`.
+Workflows are yours to write. Put one in `workflows/<name>/main.ts` of the repo you set up with `norman init` and push it. It takes effect from the next job that starts. The default export receives a `Workflow`.
 
 This one reviews a pull request whenever it gets a new push, until it is merged or closed.
 

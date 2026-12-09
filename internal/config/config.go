@@ -178,6 +178,18 @@ func StateBase() (string, error) {
 	return filepath.Join(h, ".local", "state", "norman"), nil
 }
 
+// DataBase honors XDG_DATA_HOME. `norman init` puts ledgers here unless told otherwise.
+func DataBase() (string, error) {
+	if x := os.Getenv("XDG_DATA_HOME"); x != "" {
+		return filepath.Join(x, "norman"), nil
+	}
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(h, ".local", "share", "norman"), nil
+}
+
 // LedgerHash is derived from the absolute path; the path itself is not used as a directory
 // name so that the socket path stays within the macOS limit.
 func LedgerHash(absLedger string) string {

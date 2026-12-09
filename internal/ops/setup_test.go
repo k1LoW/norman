@@ -1,0 +1,217 @@
+package ops
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/k1LoW/norman/internal/ledger"
+)
+
+func isolate(t *testing.T) {
+	t.Helper()
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_AUTHOR_NAME", "t")
+	t.Setenv("GIT_AUTHOR_EMAIL", "t@example.com")
+	t.Setenv("GIT_COMMITTER_NAME", "t")
+	t.Setenv("GIT_COMMITTER_EMAIL", "t@example.com")
+}
+
+// trueExe stands in for norman in the ledger's hooks, so every push is accepted.
+func trueExe(t *testing.T) string {
+	t.Helper()
+	p, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func git(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput() //nolint:gosec // test git commands
+	if err != nil {
+		t.Fatalf("git %v: %v %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func bare(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "gh.git")
+	git(t, ".", "init", "--quiet", "--bare", "--initial-branch=main", p)
+	return p
+}
+
+func TestSetUpEmptyRepoStartsFromTemplatesAndRelaysToOldOrigin(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	gh := bare(t)
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	git(t, work, "remote", "add", "origin", gh)
+	lp := filepath.Join(t.TempDir(), "pantry.git")
+
+	res, err := SetUp(ctx, work, lp, trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Imported || res.Mirror != gh || res.MirrorErr != nil {
+		t.Fatalf("result: %+v", res)
+	}
+	if got := git(t, work, "remote", "get-url", "origin"); got != lp {
+		t.Fatalf("origin must point to the ledger, got %s", got)
+	}
+	if _, err := os.Stat(filepath.Join(work, "workflows", "adhoc", "main.ts")); err != nil {
+		t.Fatal("the templates must be checked out in the repo")
+	}
+	l, err := ledger.Open(ctx, lp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.Mirror(ctx) != gh {
+		t.Fatalf("the old origin must become the mirror, got %q", l.Mirror(ctx))
+	}
+	if git(t, gh, "rev-parse", "main") != git(t, lp, "rev-parse", "main") {
+		t.Fatal("the mirror must have the ledger's main")
+	}
+	if git(t, work, "rev-parse", "--abbrev-ref", "main@{upstream}") != "origin/main" {
+		t.Fatal("main must track the ledger")
+	}
+}
+
+func TestSetUpRepoWithCommitsBecomesTheLedger(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	// A ledger kept on GitHub, cloned on a new machine.
+	src, err := ledger.Init(ctx, filepath.Join(t.TempDir(), "old.git"), trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := bare(t)
+	git(t, src.Path, "push", "--quiet", gh, "main")
+	work := filepath.Join(t.TempDir(), "pantry")
+	git(t, ".", "clone", "--quiet", gh, work)
+	lp := filepath.Join(t.TempDir(), "pantry.git")
+
+	res, err := SetUp(ctx, work, lp, trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Imported || res.Mirror != gh {
+		t.Fatalf("result: %+v", res)
+	}
+	if git(t, lp, "rev-parse", "main") != git(t, gh, "rev-parse", "main") {
+		t.Fatal("the ledger must start from the repo's main")
+	}
+}
+
+func TestSetUpEmptyRepoStartsFromALedgerOnOrigin(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	src, err := ledger.Init(ctx, filepath.Join(t.TempDir(), "old.git"), trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := bare(t)
+	git(t, src.Path, "push", "--quiet", gh, "main")
+	// git init and git remote add, without fetching.
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	git(t, work, "remote", "add", "origin", gh)
+	lp := filepath.Join(t.TempDir(), "pantry.git")
+
+	res, err := SetUp(ctx, work, lp, trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Imported || res.MirrorErr != nil {
+		t.Fatalf("result: %+v", res)
+	}
+	if git(t, lp, "rev-parse", "main") != git(t, gh, "rev-parse", "main") {
+		t.Fatal("the ledger must start from origin's main, not the templates")
+	}
+}
+
+func TestSetUpRefusesARepoThatIsNotALedger(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	work := t.TempDir()
+	git(t, work, "init", "--quiet", "--initial-branch=main")
+	if err := os.WriteFile(filepath.Join(work, "README.md"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(t, work, "add", ".")
+	git(t, work, "commit", "--quiet", "-m", "x")
+	lp := filepath.Join(t.TempDir(), "pantry.git")
+
+	if _, err := SetUp(ctx, work, lp, trueExe(t), time.Now()); err == nil {
+		t.Fatal("a repo without issues/ and workflows/ must be refused")
+	}
+	if _, err := os.Stat(lp); !os.IsNotExist(err) {
+		t.Fatal("the half-made ledger must be removed")
+	}
+	if out, _ := exec.Command("git", "-C", work, "remote").Output(); strings.TrimSpace(string(out)) != "" {
+		t.Fatal("the repo's remotes must be left alone")
+	}
+}
+
+func TestSetUpWithoutOriginHasNoMirror(t *testing.T) {
+	isolate(t)
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	res, err := SetUp(context.Background(), work, filepath.Join(t.TempDir(), "p.git"), trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Mirror != "" {
+		t.Fatalf("no origin means no mirror, got %q", res.Mirror)
+	}
+}
+
+func TestSetUpNeedsAGitRepo(t *testing.T) {
+	isolate(t)
+	if _, err := SetUp(context.Background(), t.TempDir(), filepath.Join(t.TempDir(), "p.git"), trueExe(t), time.Now()); err == nil || !strings.Contains(err.Error(), "git init") {
+		t.Fatalf("want a hint to run git init, got %v", err)
+	}
+}
+
+func TestSplitRemoteURL(t *testing.T) {
+	tests := []struct {
+		url               string
+		host, owner, repo string
+		ok                bool
+	}{
+		{"git@github.com:you/norman-pantry.git", "github.com", "you", "norman-pantry", true},
+		{"https://github.com/you/norman-pantry.git", "github.com", "you", "norman-pantry", true},
+		{"https://github.com/you/norman-pantry", "github.com", "you", "norman-pantry", true},
+		{"ssh://git@github.com/you/norman-pantry.git", "github.com", "you", "norman-pantry", true},
+		{"ssh://git@ghe.example.com:2222/org/pantry.git", "ghe.example.com", "org", "pantry", true},
+		{"/tmp/gh.git", "", "", "", false},
+	}
+	for _, tt := range tests {
+		host, owner, repo, ok := splitRemoteURL(tt.url)
+		if host != tt.host || owner != tt.owner || repo != tt.repo || ok != tt.ok {
+			t.Errorf("%s: got %q %q %q %v", tt.url, host, owner, repo, ok)
+		}
+	}
+}
+
+func TestDefaultLedgerPathFollowsOrigin(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	work := filepath.Join(t.TempDir(), "pantry")
+	git(t, ".", "init", "--quiet", work)
+	if got, _ := DefaultLedgerPath(ctx, work, "/base"); got != filepath.Join("/base", "local", "pantry.git") {
+		t.Fatalf("without origin: %s", got)
+	}
+	git(t, work, "remote", "add", "origin", "git@github.com:you/norman-pantry.git")
+	if got, _ := DefaultLedgerPath(ctx, work, "/base"); got != filepath.Join("/base", "github.com", "you", "norman-pantry.git") {
+		t.Fatalf("with origin: %s", got)
+	}
+}

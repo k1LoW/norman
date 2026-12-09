@@ -26,15 +26,8 @@ func Init(ctx context.Context, path, normanExe string, now time.Time) (*Ledger, 
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	out, err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch=main", abs).CombinedOutput()
+	r, err := InitBare(ctx, abs, normanExe)
 	if err != nil {
-		return nil, fmt.Errorf("git init: %w: %s", err, out)
-	}
-	r := gitx.Open(abs)
-	if _, err := r.Git(ctx, "config", "receive.denyNonFastForwards", "true"); err != nil {
-		return nil, err
-	}
-	if err := WriteHooks(abs, normanExe); err != nil {
 		return nil, err
 	}
 	all := templates.All()
@@ -59,6 +52,26 @@ func Init(ctx context.Context, path, normanExe string, now time.Time) (*Ledger, 
 		return nil, err
 	}
 	return Open(ctx, abs)
+}
+
+// InitBare creates an empty bare repo at abs with the ledger's settings and hooks, and no
+// commit. A first push into it goes through the same pre-receive checks as any later push.
+func InitBare(ctx context.Context, abs, normanExe string) (*gitx.Repo, error) {
+	if ents, err := os.ReadDir(abs); err == nil && len(ents) > 0 {
+		return nil, fmt.Errorf("%s exists and is not empty", abs)
+	}
+	out, err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch=main", abs).CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("git init: %w: %s", err, out)
+	}
+	r := gitx.Open(abs)
+	if _, err := r.Git(ctx, "config", "receive.denyNonFastForwards", "true"); err != nil {
+		return nil, err
+	}
+	if err := WriteHooks(abs, normanExe); err != nil {
+		return nil, err
+	}
+	return r, nil
 }
 
 // WriteHooks places pre-receive and post-receive scripts that call back into norman.
