@@ -21,6 +21,12 @@ type Fake struct {
 
 	// StartErr makes StartAgent fail (claude does not come up).
 	StartErr error
+	// LookupErr makes GetAgent and ListPanes fail, as when the Herdr socket does not answer.
+	LookupErr error
+	// AgentErr makes only GetAgent fail.
+	AgentErr error
+	// CloseErr makes ClosePane fail and leave the pane.
+	CloseErr error
 	// StartBusy makes the next StartBusy calls of StartAgent fail as a pane whose shell is not
 	// ready yet.
 	StartBusy int
@@ -103,6 +109,9 @@ func (f *Fake) GetTab(_ context.Context, id string) (Tab, bool, error) { //nosty
 func (f *Fake) ListPanes(_ context.Context, ws string) ([]Pane, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.LookupErr != nil {
+		return nil, f.LookupErr
+	}
 	var out []Pane
 	for _, p := range f.Panes {
 		if ws == "" || p.WorkspaceID == ws {
@@ -114,6 +123,10 @@ func (f *Fake) ListPanes(_ context.Context, ws string) ([]Pane, error) {
 
 func (f *Fake) ClosePane(_ context.Context, id string) error {
 	f.mu.Lock()
+	if f.CloseErr != nil {
+		f.mu.Unlock()
+		return f.CloseErr
+	}
 	p, ok := f.Panes[id]
 	delete(f.Panes, id)
 	if ok {
@@ -218,6 +231,12 @@ func (f *Fake) Prompt(_ context.Context, target, text string) error {
 func (f *Fake) GetAgent(_ context.Context, target string) (Agent, bool, error) { //nostyle:getters
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.LookupErr != nil {
+		return Agent{}, false, f.LookupErr
+	}
+	if f.AgentErr != nil {
+		return Agent{}, false, f.AgentErr
+	}
 	p := f.pane(target)
 	if p == nil {
 		return Agent{}, false, nil

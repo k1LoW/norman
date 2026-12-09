@@ -20,8 +20,20 @@ type ClaudeInput struct {
 	SessionID      string `json:"session_id"`
 	TranscriptPath string `json:"transcript_path"`
 	StopHookActive bool   `json:"stop_hook_active"`
-	ToolName       string `json:"tool_name"`
-	ToolInput      struct {
+	// BackgroundTasks and SessionCrons list what the session leaves running or scheduled as it
+	// ends a turn, given to the Stop hook since Claude Code 2.1.145.
+	BackgroundTasks []struct {
+		ID          string `json:"id"`
+		Type        string `json:"type"`
+		Description string `json:"description"`
+	} `json:"background_tasks"`
+	SessionCrons []struct {
+		ID       string `json:"id"`
+		Schedule string `json:"schedule"`
+		Prompt   string `json:"prompt"`
+	} `json:"session_crons"`
+	ToolName  string `json:"tool_name"`
+	ToolInput struct {
 		Questions []struct {
 			Question string `json:"question"`
 			Header   string `json:"header"`
@@ -71,9 +83,11 @@ func Trace(stateDir string, rec map[string]any) {
 	_, _ = f.Write(append(b, '\n')) // tracing is best effort
 }
 
-// Stop implements `norman hook stop`. It blocks the stop while the step has no valid
-// result.json, except right after an AskUserQuestion was taken over (blocking then makes claude
-// ask the same question again) and on the second stop (stop_hook_active).
+// Stop implements `norman hook stop`. It records what the session leaves running, and blocks the
+// stop while the step has no valid result.json, except while background work is still to report
+// back, right after an AskUserQuestion was taken over (blocking then makes claude ask the same
+// question again) and on the second stop (stop_hook_active). It also blocks a stop that leaves
+// background work running after result.json is written.
 func Stop(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, out io.Writer) error {
 	var ci ClaudeInput
 	if err := json.NewDecoder(in).Decode(&ci); err != nil {
@@ -81,11 +95,15 @@ func Stop(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, 
 	}
 	decision := "pass"
 	defer func() { Trace(stateDir, map[string]any{"hook": "stop", "session": ci.SessionID, "decision": decision}) }()
-	if ci.StopHookActive {
-		return nil
-	}
 	v, st, err := findStep(ctx, l, ci.SessionID)
 	if err != nil || v == nil {
+		return err
+	}
+	paths := job.Paths{State: stateDir}
+	bg := ci.background()
+	// Recorded on every stop, the second one included, because the server reads it to tell a
+	// session waiting for its background work from one that stopped.
+	if err := job.WriteBackground(paths, ci.SessionID, st.Attempt, bg); err != nil {
 		return err
 	}
 	if v.Issue.State == ledger.StateWaiting && !st.PromptDeliveredSince(v.LastWaitingIdx) {
@@ -93,10 +111,25 @@ func Stop(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, 
 	}
 	var a job.AgentArgs
 	_ = json.Unmarshal(st.Args, &a)
-	dir := job.Paths{State: stateDir}.StepDir(v.Issue.ID, st.Seq)
+	dir := paths.StepDir(v.Issue.ID, st.Seq)
 	_, rerr := job.ReadResult(dir, v.LastPromptTrigger(st), a.Outputs)
-	if rerr == nil {
+	switch {
+	case ci.StopHookActive && (rerr != nil || len(bg) == 0):
+		// The loop guard holds for a missing result, which claude may be unable to produce. Work
+		// left running is always in claude's power to stop, so that check repeats, and the step's
+		// timeout bounds it if claude never does.
 		return nil
+	case rerr == nil && len(bg) > 0:
+		// Work left running would report back into this session after the step ended, in the
+		// middle of whatever comes next.
+		decision = "block"
+		reason := "result.json is written, but work you started is still running. Stop it with TaskStop (or CronDelete for a cron), or wait for it to finish, before you end.\n" + describe(bg)
+		return json.NewEncoder(out).Encode(map[string]any{"decision": "block", "reason": reason})
+	case rerr == nil:
+		return nil
+	case len(bg) > 0:
+		decision = "background"
+		return nil // claude resumes when the work reports back
 	}
 	decision = "block"
 	reason := fmt.Sprintf(`No human is here. If you have a question, ask it again with AskUserQuestion. If the work is done, write result.json.
@@ -107,6 +140,27 @@ Check before you finish.
 - outputs match the requested shape
 - the files you made are in %s/`, dir, rerr.Error(), dir)
 	return json.NewEncoder(out).Encode(map[string]any{"decision": "block", "reason": reason})
+}
+
+// background is what the session leaves running, in the form the server reads.
+func (ci *ClaudeInput) background() []job.BackgroundTask {
+	var tasks []job.BackgroundTask
+	for _, t := range ci.BackgroundTasks {
+		tasks = append(tasks, job.BackgroundTask{ID: t.ID, Type: t.Type, Description: t.Description})
+	}
+	for _, c := range ci.SessionCrons {
+		tasks = append(tasks, job.BackgroundTask{ID: c.ID, Type: "cron", Description: c.Schedule + " " + c.Prompt})
+	}
+	return tasks
+}
+
+// describe lists background work for claude, one line each.
+func describe(tasks []job.BackgroundTask) string {
+	var b strings.Builder
+	for _, t := range tasks {
+		fmt.Fprintf(&b, "- %s %s %s\n", t.Type, t.ID, t.Description)
+	}
+	return b.String()
 }
 
 // Ask implements `norman hook ask`, an AskUserQuestion is copied into the Questions section, the

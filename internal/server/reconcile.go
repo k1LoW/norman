@@ -503,8 +503,10 @@ func oneLine(s string) string {
 	return strings.Join(strings.Fields(strings.ReplaceAll(s, "\n", " ")), " ")
 }
 
-// finalize handles a job branch whose issue has finished, interrupt a canceled job's running
-// work, merge the branch into main and release the subject claim.
+// finalize handles a job branch whose issue has finished, ends a canceled job's running work,
+// merges the branch into main and releases the subject claim. A canceled job's claude is ended
+// over several passes; until it is gone the job is not merged, because its background work
+// could still change the worktree that the released claim lets another job take.
 func (s *Server) finalize(ctx context.Context, is *ledger.Issue) {
 	if is.State == ledger.StateCanceled {
 		if v, err := job.Load(ctx, s.L, is.ID); err == nil {
@@ -512,7 +514,13 @@ func (s *Server) finalize(ctx context.Context, is *ledger.Issue) {
 				switch st.Kind {
 				case job.KindAgent:
 					if p := st.Pane(); p != "" {
-						_ = s.H.SendKeys(ctx, p, []string{"ctrl+c"})
+						gone, err := s.endClaude(ctx, st.Attempt, p)
+						if err != nil {
+							s.logf(slog.LevelWarn, "ending a canceled job's claude", "job", ledger.ShortID(is.ID), "err", err)
+						}
+						if !gone {
+							return
+						}
 					}
 				case job.KindCommand:
 					if p := st.Pane(); p != "" {
