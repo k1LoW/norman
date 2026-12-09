@@ -3,7 +3,7 @@ package version
 
 const (
 	Name    = "norman"
-	Version = "0.0.0" //nostyle:repetition
+	Version = "0.0.1" //nostyle:repetition
 )
 
 // Revision is set at build time with -ldflags.
