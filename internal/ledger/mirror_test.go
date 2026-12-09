@@ -2,9 +2,11 @@ package ledger
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestMirrorRelaysMainWithoutForcing(t *testing.T) {
@@ -59,5 +61,27 @@ func TestMirrorRelaysMainWithoutForcing(t *testing.T) {
 	}
 	if err := l.SetMirror(ctx, ""); err != nil {
 		t.Fatal("unsetting twice must be harmless")
+	}
+}
+
+func TestPushMirrorReturnsWhenCanceledWithAStalledTransport(t *testing.T) {
+	l := newLedger(t)
+	t.Setenv("GIT_ALLOW_PROTOCOL", "ext")
+	// The transport and a child of it hang and hold git's pipes.
+	hang := filepath.Join(t.TempDir(), "hang")
+	if err := os.WriteFile(hang, []byte("#!/bin/sh\nsleep 60 &\nsleep 60\n"), 0o700); err != nil { //nolint:gosec // an executable test script
+		t.Fatal(err)
+	}
+	if err := l.SetMirror(context.Background(), "ext::"+hang); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if err := l.PushMirror(ctx); err == nil {
+		t.Fatal("a canceled push must fail")
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("push returned %s after cancel", d)
 	}
 }

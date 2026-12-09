@@ -1,8 +1,13 @@
 package ledger
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"os"
+	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/k1LoW/norman/internal/gitx"
 )
@@ -34,21 +39,45 @@ func (l *Ledger) SetMirror(ctx context.Context, url string) error {
 	return err
 }
 
+// mirrorTimeout bounds one exchange with the mirror, so a stalled transport cannot hold up the
+// server's retries, post-receive or norman init forever.
+const mirrorTimeout = 5 * time.Minute
+
 // PushMirror pushes main to the mirror. It never forces: a mirror that was pushed to directly is
 // reported, not overwritten.
 func (l *Ledger) PushMirror(ctx context.Context) error {
-	r := &gitx.Repo{Dir: l.Repo.Dir, Env: append(append([]string{}, l.Repo.Env...), "GIT_TERMINAL_PROMPT=0")}
-	_, err := r.Git(ctx, "push", "--quiet", mirrorRemote, MainRef+":"+MainRef)
+	_, err := l.mirrorGit(ctx, "push", "--quiet", mirrorRemote, MainRef+":"+MainRef)
 	return err
 }
 
 // MirrorHead returns the commit main points to on the mirror, or "" when it has no main.
 func (l *Ledger) MirrorHead(ctx context.Context) (string, error) {
-	r := &gitx.Repo{Dir: l.Repo.Dir, Env: append(append([]string{}, l.Repo.Env...), "GIT_TERMINAL_PROMPT=0")}
-	out, err := r.Git(ctx, "ls-remote", mirrorRemote, MainRef)
+	out, err := l.mirrorGit(ctx, "ls-remote", mirrorRemote, MainRef)
 	if err != nil {
 		return "", err
 	}
 	sha, _, _ := strings.Cut(out, "\t")
 	return sha, nil
+}
+
+// mirrorGit runs git against the mirror within mirrorTimeout. gitx.Repo is not used because
+// killing git alone leaves its transport (ssh or a remote helper) running and holding the
+// output pipes, so the call would still not return. The whole process group is killed instead.
+func (l *Ledger) mirrorGit(ctx context.Context, args ...string) (string, error) {
+	parent := ctx
+	ctx, cancel := context.WithTimeout(ctx, mirrorTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = append(append(os.Environ(), "GIT_DIR="+l.Repo.Dir, "GIT_TERMINAL_PROMPT=0"), l.Repo.Env...)
+	killGroupOnCancel(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil && parent.Err() == nil {
+			err = fmt.Errorf("no answer within %s: %w", mirrorTimeout, err)
+		}
+		return "", &gitx.Error{Args: args, Stderr: strings.TrimSpace(stderr.String()), Err: err}
+	}
+	return strings.TrimRight(stdout.String(), "\n"), nil
 }
