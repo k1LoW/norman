@@ -16,7 +16,7 @@ const (
 	StateQueued   = "queued"
 	StateRunning  = "running"
 	StateWaiting  = "waiting"
-	StateReview   = "review"
+	StateExternal = "external"
 	StateDone     = "done"
 	StateFailed   = "failed"
 	StateCanceled = "canceled"
@@ -220,9 +220,9 @@ func SubjectParts(s string) (owner, repo, num string, ok bool) {
 func Timestamp(t time.Time) string { return t.Local().Format("2006-01-02T15:04:05-07:00") }
 
 const (
-	SectionDecisions = "## 判断の記録"
-	SectionQuestions = "## 質問"
-	SectionAnswers   = "## 回答"
+	SectionDecisions = "## Decisions"
+	SectionQuestions = "## Questions"
+	SectionAnswers   = "## Answers"
 )
 
 var sectionOrder = []string{SectionDecisions, SectionQuestions, SectionAnswers}

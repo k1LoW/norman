@@ -1,0 +1,146 @@
+# norman
+
+norman is a personal, local software factory. You file issues in a ledger (a dedicated bare git repo), and norman works through each one by following a workflow written in TypeScript. It runs Claude Code in interactive mode inside your own [Herdr](https://herdr.dev) session, so every worker is a pane you can watch and step into.
+
+## How it works
+
+- **The ledger is the only state.** Issues, events and step results are commits in a bare git repo. The server keeps nothing it cannot rebuild from the ledger, so it can be stopped and restarted at any time and picks up where it left off.
+- **Workflows are plain TypeScript.** A workflow is a function that calls `w.agent()`, `w.command()`, `w.poll()` and `w.ask()` with ordinary `if` and `for`. Each job runs to the end on the ledger revision it started with.
+- **Workers are interactive `claude` sessions in Herdr.** norman opens a tab per job in a `norman` workspace of your Herdr session and drives it through the Herdr socket API. It never touches your own panes, never answers permission or trust prompts for you, and reads results from files, not from the screen.
+- **Humans decide.** When a worker needs a decision, the job waits and you get a notification. Answer with `norman answer` and the job continues from there.
+- **No trace in your repos.** Branch names, worktree paths, files, commit messages and PR bodies never mention norman, and norman itself never writes to GitHub. Only the commands a workflow runs do.
+
+## Requirements
+
+- Go 1.27 or later (to build)
+- git 2.38 or later
+- [Herdr](https://herdr.dev) 0.9.5 (socket protocol 22), with a running session
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (checked with 2.1.334)
+- [ghq](https://github.com/x-motemen/ghq), to find target repos from `owner/repo`
+- `tsc` from TypeScript 7 (optional), used for type checking when it is on `PATH`
+
+## Install
+
+```console
+$ go install github.com/k1LoW/norman@latest
+```
+
+## Getting started
+
+Create a ledger. This also records its path in `~/.config/norman/config.yaml`.
+
+```console
+$ norman init ~/ledger.git
+$ git clone ~/ledger.git ~/ledger
+```
+
+Point norman at your Herdr session (the default is `default`).
+
+```yaml
+# ~/.config/norman/config.yaml
+ledger: /Users/you/ledger.git
+herdr:
+  session: default
+```
+
+Trust norman's state directory in Claude Code once, so workers do not stop at the workspace trust prompt. Start `claude` in `~/.local/state/norman/<hash>/` (created by the first run) and choose "Yes, I trust this folder". Do the same once for each target repo. If a worker still stops at a trust prompt, norman turns it into a question that tells you what to choose.
+
+File an issue. Any write command starts the server if it is not running. The ledger comes with one workflow, `adhoc`, which hands the issue body to a worker as its prompt.
+
+```console
+$ norman new adhoc "List the TODO comments in ~/src/github.com/you/repo and summarize them"
+```
+
+Watch the job in the `norman` workspace of your Herdr session, or follow it with `norman show <id>`. Everything else is a workflow you write (see below).
+
+## Commands
+
+| Command | Description |
+|---|---|
+| `norman init <path>` | Create a ledger |
+| `norman new <workflow> [subject] [body]` | File an issue (`--param k=v` to pass parameters) |
+| `norman ls` / `norman show <id>` | List issues, or show an issue and its history (`--json`) |
+| `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes |
+| `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
+| `norman askback <id> <qid> <question>` | Ask the worker back about an open question |
+| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept |
+| `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
+| `norman approve <id>` | Move a proposed issue to queued |
+| `norman board` | Show the server's log, queue and running jobs |
+| `norman server start\|stop\|restart\|status` | Manage the server |
+| `norman types` | Write the current `norman.d.ts` and `tsconfig.json` into the ledger |
+
+## Writing workflows
+
+Workflows are yours to write. Put one in `workflows/<name>/main.ts` of your ledger clone and push it. It takes effect from the next job that starts. The default export receives a `Workflow`.
+
+This one reviews a pull request whenever it gets a new push, until it is merged or closed.
+
+```ts
+// workflows/review/main.ts
+import type { Workflow } from "norman";
+
+export default function review(w: Workflow) {
+  const [repo, num] = w.subject!.split("#");
+  let reviewed = "";
+  for (;;) {
+    const pr = w.poll(["gh", "pr", "view", num, "-R", repo, "--json", "state,headRefOid"], {
+      label: "await push",
+      every: "30m",
+      timeout: "30d",
+      state: "external",
+      until: (o: { state: string; headRefOid: string }) => o.state !== "OPEN" || o.headRefOid !== reviewed,
+    });
+    const { state, headRefOid } = pr.outputs as { state: string; headRefOid: string };
+    if (state !== "OPEN") return;
+    reviewed = headRefOid;
+    const r = w.agent({
+      label: "review",
+      timeout: "30m",
+      prompt: `Review the pull request ${w.subject} and write the result as report.html`,
+    });
+    w.command(["open", `${r.dir}/report.html`]);
+  }
+}
+```
+
+```console
+$ norman new review you/repo#123
+```
+
+The job is in `external` state while it waits for a push, which means it waits on the world outside norman. When the PR is merged or closed, the workflow returns, the job is `done`, and its branch is merged into the ledger's `main`.
+
+Use `s` from `norman` to declare the outputs a worker must return, and `w.ask()` to ask a human.
+
+```ts
+import { s, type Workflow } from "norman";
+
+export default function count(w: Workflow) {
+  const r = w.agent({
+    label: "count",
+    prompt: `Count the open TODO comments in ${w.subject}`,
+    outputs: s.object({ n: s.int() }),
+  });
+  if (r.outputs.n > 0) {
+    w.ask(`There are ${r.outputs.n} TODOs. Go on?`, ["yes", "no"]);
+  }
+}
+```
+
+The workflow's JavaScript has no access to the outside world (no `fetch`, timers, files or environment). Everything that touches the world goes through a step, and every step is recorded in the ledger, so a job can be replayed after a restart. Run `norman types` to get `norman.d.ts`, the typed SDK, in the ledger.
+
+## Writing workflows with Claude Code
+
+The `norman-workflow-new` skill helps Claude Code write a workflow with you. Install it with the GitHub CLI.
+
+```console
+$ gh skill install k1LoW/norman norman-workflow-new
+```
+
+## Configuration
+
+`~/.config/norman/config.yaml` holds the ledger path, the Herdr session, limits and default timeouts. The ledger is chosen from `--ledger`, then `NORMAN_LEDGER`, then the config file. Set `NORMAN_DEBUG` to log Herdr events. If you want notifications to show, enable toast delivery under `[ui.toast]` in your Herdr config. norman warns once in its log when Herdr does not show them.
+
+## License
+
+[MIT](LICENSE)

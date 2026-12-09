@@ -133,8 +133,8 @@ func (s *Server) notifyState(ctx context.Context, id string) {
 		}
 	case ledger.StateFailed:
 		s.notifyOnce(ctx, "f:"+id+":"+last.String(), "norman "+short+" failed", v.Issue.Workflow+" "+v.Issue.Subject)
-	case ledger.StateReview:
-		s.notifyOnce(ctx, "r:"+id+":"+v.LastWaiting.String()+fmt.Sprint(len(v.Steps)), "norman "+short+" review", reviewBody(v))
+	case ledger.StateExternal:
+		s.notifyOnce(ctx, "r:"+id+":"+v.LastWaiting.String()+fmt.Sprint(len(v.Steps)), "norman "+short+" external", externalBody(v))
 	}
 }
 
@@ -157,7 +157,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 					return ledger.ErrAbort
 				}
 				cur.State = ledger.StateFailed
-				cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 動かさない。workflow %s が無い", ledger.Timestamp(tx.Time), is.Workflow))
+				cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s not started. workflow %s does not exist", ledger.Timestamp(tx.Time), is.Workflow))
 				return tx.PutIssue(cur)
 			})
 		if errors.Is(err, ledger.ErrAbort) {
@@ -182,7 +182,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 			}
 			cur.State = ledger.StateRunning
 			cur.WorkflowRev = mainHead
-			cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 着手する。workflow %s を %s の版で動かす", ledger.Timestamp(tx.Time), cur.Workflow, mainHead[:12]))
+			cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s started. Running workflow %s at revision %s", ledger.Timestamp(tx.Time), cur.Workflow, mainHead[:12]))
 			return tx.PutIssue(cur)
 		})
 	if err == nil {
@@ -346,8 +346,8 @@ func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b
 		var a job.CommandArgs
 		_ = json.Unmarshal(n.Args, &a)
 		label = a.Label
-		if n.Kind == job.KindPoll && a.State == ledger.StateReview {
-			state = ledger.StateReview
+		if n.Kind == job.KindPoll && a.State == ledger.StateExternal {
+			state = ledger.StateExternal
 		}
 	}
 	d.Label = label
@@ -383,14 +383,14 @@ func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, stat
 		for rel, data := range files {
 			tx.Put(fmt.Sprintf("jobs/%s/steps/%d/%s", is.ID, st.Seq, rel), data)
 		}
-		if is.State == ledger.StateReview {
+		if is.State == ledger.StateExternal {
 			is.State = ledger.StateRunning
 		}
 		if mutate != nil {
 			mutate(is)
 		}
 		if status == "failed" && reason != "" {
-			is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 工程 %d (%s) が失敗した。%s", ledger.Timestamp(tx.Time), st.Seq, st.Kind, reason))
+			is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s step %d (%s) failed. %s", ledger.Timestamp(tx.Time), st.Seq, st.Kind, reason))
 		}
 		return tx.PutIssue(is)
 	})
@@ -454,7 +454,7 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 		}
 		cur.State = ledger.StateDone
 		cur.Panes, cur.Tab, cur.Worktrees = nil, "", nil
-		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 終わった", ledger.Timestamp(tx.Time)))
+		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s finished", ledger.Timestamp(tx.Time)))
 		return tx.MoveIssue(cur, ledger.DonePath(cur.ID, tx.Time))
 	})
 	if err != nil && !errors.Is(err, ledger.ErrAbort) {
@@ -485,7 +485,7 @@ func (s *Server) failJob(ctx context.Context, v *job.View, reason string) error 
 			return ledger.ErrAbort
 		}
 		cur.State = ledger.StateFailed
-		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 失敗にする。%s", ledger.Timestamp(tx.Time), oneLine(reason)))
+		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s marked failed. %s", ledger.Timestamp(tx.Time), oneLine(reason)))
 		return tx.PutIssue(cur)
 	})
 	if err != nil && !errors.Is(err, ledger.ErrAbort) {
@@ -574,7 +574,7 @@ func (s *Server) recover(ctx context.Context) {
 	}
 }
 
-func reviewBody(v *job.View) string {
+func externalBody(v *job.View) string {
 	b := v.Issue.Workflow
 	if v.Issue.Subject != "" {
 		b += " " + v.Issue.Subject

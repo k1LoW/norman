@@ -601,16 +601,16 @@ func FormatQuestion(ts string, q Question) string {
 	}
 	fmt.Fprintf(&b, ": %s", oneLine(q.Question))
 	if len(q.Options) > 0 {
-		b.WriteString(sentenceEnd(b.String()) + "選択肢は")
+		b.WriteString(sentenceEnd(b.String()) + "Options are")
 		for i, o := range q.Options {
 			fmt.Fprintf(&b, " %d) %s", i+1, oneLine(o))
 			if q.Recommended != nil && *q.Recommended == i {
-				b.WriteString(" (推奨)")
+				b.WriteString(" (recommended)")
 			}
 		}
 	}
 	if q.Reason != "" {
-		fmt.Fprintf(&b, "%s根拠は %s", sentenceEnd(b.String()), oneLine(q.Reason))
+		fmt.Fprintf(&b, "%sThe reason is %s", sentenceEnd(b.String()), oneLine(q.Reason))
 	}
 	return b.String()
 }
@@ -623,7 +623,7 @@ func sentenceEnd(s string) string {
 			return " "
 		}
 	}
-	return "。"
+	return ". "
 }
 
 func oneLine(s string) string {

@@ -1,4 +1,4 @@
-// norman-sdk-version: 1
+// norman-sdk-version: 2
 // Type definitions for the norman workflow SDK. Placed by `norman init` / `norman types`.
 // Do not edit: `norman types` overwrites this file.
 
@@ -75,7 +75,7 @@ export interface PollOptions<T> {
   timeout: string;
   until: (outputs: T) => boolean;
   label?: string;
-  state?: "review";
+  state?: "external";
   cwd?: string;
 }
 

@@ -69,7 +69,7 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		// would retry forever without a question or a timeout.
 		screen, _ := s.H.ReadAgent(ctx, pane, 40)
 		screen = lastLines(screen, 15)
-		question := "claude が想定外の画面で止まった。画面は次のとおり。" + strings.TrimSpace(screen)
+		question := "claude stopped at an unexpected screen. Its last lines are below.\n" + strings.TrimSpace(screen)
 		if q, ok := s.trustQuestion(screen, a.cwd, pane); ok {
 			question = q
 		}
@@ -95,7 +95,7 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	}
 	if last := lastLaunch(st); last != nil && last.Kind == job.DeliverResume && !st.PromptDeliveredSince(last.Idx) && ag.Status != herdr.StatusWorking {
 		if _, err := job.ReadResult(a.dir, trigger, a.args.Outputs); err != nil {
-			text := fmt.Sprintf("中断した作業を続きから再開せよ。作業が終わったら %s/result.json を書け。\nattempt: %s\n", a.dir, st.Attempt)
+			text := fmt.Sprintf("Resume the interrupted work where you left off. When the work is done, write %s/result.json.\nattempt: %s\n", a.dir, st.Attempt)
 			return false, s.sendPrompt(ctx, a, pane, text, job.DeliverResume)
 		}
 	}
@@ -139,7 +139,7 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		}
 		msg := job.LastAssistantText(st.Session)
 		if msg == "" {
-			msg = "result.json を書かずに止まった (" + rerr.Error() + ")"
+			msg = "stopped without writing result.json (" + rerr.Error() + ")"
 		}
 		seq := st.Seq
 		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "no_result", []job.Question{{
@@ -192,13 +192,13 @@ func lastLines(screen string, n int) string {
 func (s *Server) trustQuestion(screen, cwd, pane string) (string, bool) {
 	switch {
 	case strings.Contains(screen, "Yes, I trust this folder") && strings.Contains(screen, "Accessing workspace"):
-		return fmt.Sprintf("claude が作業フォルダ %s を信頼するかの確認で止まった。このジョブはペイン %s で「Yes, I trust this folder」を選んでから「%s」と答えよ。"+
-			"worktree ならここで信頼すると repo 全体に効く。job のフォルダはジョブごとに新しいので、%s で一度 claude を起動して「Yes, I trust this folder」を選んでおくと次から出ない。",
+		return fmt.Sprintf("claude stopped at the prompt asking whether to trust the working folder %s. For this job, choose \"Yes, I trust this folder\" in pane %s, then answer \"%s\". "+
+			"In a worktree, trusting here covers the whole repo. The job folder is new for every job, so start claude once in %s and choose \"Yes, I trust this folder\" to keep the prompt from coming back.",
 			cwd, pane, ops.AnswerRetry, s.Paths.State), true
 	case strings.Contains(screen, "Adding a new directory") && strings.Contains(screen, "Yes, add it"):
 		// The answer holds only for the running claude, so this comes back on every launch.
-		return fmt.Sprintf("claude が --add-dir で渡したフォルダ (job のフォルダ) を使ってよいかの確認で止まった。このジョブはペイン %s で「Yes, add it」を選んでから「%s」と答えよ。"+
-			"この確認は claude を起動するたびに出る。%s で一度 claude を起動して「Yes, I trust this folder」を選んでおくと次から出ない。",
+		return fmt.Sprintf("claude stopped at the prompt asking whether it may use the folder passed with --add-dir (the job folder). For this job, choose \"Yes, add it\" in pane %s, then answer \"%s\". "+
+			"The prompt comes back every time claude starts. Start claude once in %s and choose \"Yes, I trust this folder\" to keep it from coming back.",
 			pane, ops.AnswerRetry, s.Paths.State), true
 	}
 	return "", false
@@ -379,9 +379,9 @@ func (s *Server) buildPrompt(a *agentCtx) string {
 	if a.v.Issue.Subject != "" {
 		fmt.Fprintf(&b, "subject: %s\n", a.v.Issue.Subject)
 	}
-	fmt.Fprintf(&b, "作ったファイル (成果物) は %s/ に置け。\n", a.dir)
-	fmt.Fprintf(&b, "成果物にしない途中のファイルは %s/ に置け。\n", s.Paths.JobDir(a.v.Issue.ID))
-	fmt.Fprintf(&b, "作業が終わったら、最後に %s/result.json を次の JSON Schema に合う形で書け。人間に判断を求めるときは status を needs_human にして questions を書いて止まれ。\n", a.dir)
+	fmt.Fprintf(&b, "Put the files you make (artifacts) in %s/.\n", a.dir)
+	fmt.Fprintf(&b, "Put scratch files that are not artifacts in %s/.\n", s.Paths.JobDir(a.v.Issue.ID))
+	fmt.Fprintf(&b, "When the work is done, write %s/result.json last, matching the JSON Schema below. To ask a human for a decision, set status to needs_human, write questions, and stop.\n", a.dir)
 	b.Write(job.ResultSchema(a.args.Outputs))
 	b.WriteString("\n")
 	return b.String()
@@ -498,7 +498,7 @@ func (s *Server) sendAnswers(ctx context.Context, a *agentCtx, pane string) (boo
 	for _, q := range answered {
 		switch q.Answer {
 		case ops.AnswerStop:
-			return false, ops.Stop(ctx, s.L, v.Issue.ID, q.QID+" で止めると答えた")
+			return false, ops.Stop(ctx, s.L, v.Issue.ID, "answered stop to "+q.QID)
 		case ops.AnswerRetry:
 			_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
 			if err := job.ArchiveResult(a.dir); err != nil {
@@ -520,11 +520,11 @@ func (s *Server) sendAnswers(ctx context.Context, a *agentCtx, pane string) (boo
 		return false, err
 	}
 	var b strings.Builder
-	b.WriteString("人間からの答え:\n")
+	b.WriteString("The human answered.\n")
 	for _, q := range answered {
 		fmt.Fprintf(&b, "- %s (%s): %s\n", q.QID, oneLine(q.Question.Question), q.Answer)
 	}
-	fmt.Fprintf(&b, "\n答えはこれ。続きから再開せよ。作業が終わったら %s/result.json を書け。\n", a.dir)
+	fmt.Fprintf(&b, "\nResume where you left off. When the work is done, write %s/result.json.\n", a.dir)
 	return false, s.sendPrompt(ctx, a, pane, b.String(), job.DeliverAnswer)
 }
 
@@ -536,7 +536,7 @@ func (s *Server) sendAskBack(ctx context.Context, a *agentCtx, pane string) erro
 	var b strings.Builder
 	for _, q := range v.Questions {
 		if len(q.AskedBack) > 0 && q.Open() {
-			fmt.Fprintf(&b, "人間からの %s への聞き返し: %s\n", q.QID, q.AskedBack[len(q.AskedBack)-1])
+			fmt.Fprintf(&b, "The human asks back about %s. %s\n", q.QID, q.AskedBack[len(q.AskedBack)-1])
 		}
 	}
 	var others []string
@@ -546,9 +546,9 @@ func (s *Server) sendAskBack(ctx context.Context, a *agentCtx, pane string) erro
 		}
 	}
 	if len(others) > 0 {
-		b.WriteString("ほかの質問への答え:\n" + strings.Join(others, "\n") + "\n")
+		b.WriteString("Answers to the other questions.\n" + strings.Join(others, "\n") + "\n")
 	}
-	fmt.Fprintf(&b, "答えて、まだ決まっていない質問を直した %s/result.json を status needs_human で書いて止まれ。作業は進めるな。\n", a.dir)
+	fmt.Fprintf(&b, "Answer it, then write %s/result.json with status needs_human and the questions still open revised, and stop. Do not go on with the work.\n", a.dir)
 	return s.sendPrompt(ctx, a, pane, b.String(), job.DeliverAskback)
 }
 

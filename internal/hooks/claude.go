@@ -99,17 +99,17 @@ func Stop(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, 
 		return nil
 	}
 	decision = "block"
-	reason := fmt.Sprintf(`人間はここにいない。質問があるなら AskUserQuestion で聞き直せ。作業が終わったなら result.json を書け。
-終わる前のチェックリスト:
-- %s/result.json がある (今の状態: %s)
-- status は succeeded、failed、needs_human のどれか
-- summary に何をしたかを数行で書いた
-- outputs が指定の形に合っている
-- 作ったファイルは %s/ に置いた`, dir, rerr.Error(), dir)
+	reason := fmt.Sprintf(`No human is here. If you have a question, ask it again with AskUserQuestion. If the work is done, write result.json.
+Check before you finish.
+- %s/result.json exists (now %s)
+- status is succeeded, failed or needs_human
+- summary says in a few lines what you did
+- outputs match the requested shape
+- the files you made are in %s/`, dir, rerr.Error(), dir)
 	return json.NewEncoder(out).Encode(map[string]any{"decision": "block", "reason": reason})
 }
 
-// Ask implements `norman hook ask`, an AskUserQuestion is copied into the 質問 section, the
+// Ask implements `norman hook ask`, an AskUserQuestion is copied into the Questions section, the
 // issue goes to waiting, and the tool call is denied so claude stops and waits.
 func Ask(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, out io.Writer) (bool, error) {
 	var ci ClaudeInput
@@ -132,7 +132,7 @@ func Ask(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, o
 			}
 		}
 		if q.MultiSelect {
-			reasons = append(reasons, "複数選んでよい")
+			reasons = append(reasons, "more than one may be chosen")
 		}
 		jq.Reason = strings.Join(reasons, " / ")
 		qs = append(qs, jq)
@@ -157,7 +157,7 @@ func Ask(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, o
 		"hookSpecificOutput": map[string]any{
 			"hookEventName":            "PreToolUse",
 			"permissionDecision":       "deny",
-			"permissionDecisionReason": "質問は人間に回した。ここで止まって答えを待て",
+			"permissionDecisionReason": "The question went to the human. Stop here and wait for the answer.",
 		},
 	})
 }

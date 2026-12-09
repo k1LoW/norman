@@ -14,9 +14,9 @@ import (
 
 // Answer texts with a special meaning for agent steps.
 const (
-	AnswerRetry      = "工程をやり直す"
-	AnswerStop       = "止める"
-	AnswerPermission = "許可を足したので続ける"
+	AnswerRetry      = "retry the step"
+	AnswerStop       = "stop"
+	AnswerPermission = "permission added, continue"
 )
 
 // OfferPermission adds AnswerPermission to the options of questions asked after a denial, so the
@@ -46,7 +46,7 @@ func loadTx(tx *ledger.Tx, id string) (*job.View, error) {
 }
 
 // Wait records questions on the job branch, the issue goes to waiting, the questions get ids and
-// are copied into the 質問 section, all in one commit with issue.waiting. replaceOpen closes
+// are copied into the Questions section, all in one commit with issue.waiting. replaceOpen closes
 // questions still open (an asked-back answer re-asks them).
 func Wait(ctx context.Context, l *ledger.Ledger, id string, seq *int, source string, qs []job.Question, replaceOpen bool) ([]string, error) {
 	if len(qs) == 0 {
@@ -80,7 +80,7 @@ func Wait(ctx context.Context, l *ledger.Ledger, id string, seq *int, source str
 			lines = append(lines, job.FormatQuestion(ts, q))
 		}
 		for _, r := range data.Replaces {
-			is.Body = appendUnderQuestion(is.Body, r, fmt.Sprintf("  - %s 聞き返しで置き換え (%s)", ts, strings.Join(qids, ", ")))
+			is.Body = appendUnderQuestion(is.Body, r, fmt.Sprintf("  - %s replaced after asking back (%s)", ts, strings.Join(qids, ", ")))
 		}
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionQuestions, lines...)
 		is.State = ledger.StateWaiting
@@ -202,7 +202,7 @@ func AskBack(ctx context.Context, l *ledger.Ledger, id, qid, text string) error 
 		case q.Source == "ask" || q.Source == "blocked":
 			return fmt.Errorf("%s did not come from the agent's work; answer it instead", qid)
 		}
-		is.Body = appendUnderQuestion(is.Body, qid, fmt.Sprintf("  - %s 聞き返し: %s", ledger.Timestamp(tx.Time), oneLine(text)))
+		is.Body = appendUnderQuestion(is.Body, qid, fmt.Sprintf("  - %s asked back. %s", ledger.Timestamp(tx.Time), oneLine(text)))
 		if err := tx.PutIssue(is); err != nil {
 			return err
 		}
@@ -232,7 +232,7 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 			return fmt.Errorf("issue %s is %s without a job branch", id, is.State)
 		}
 		is.State = ledger.StateCanceled
-		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s 止めた。%s", ledger.Timestamp(tx.Time), oneLine(reason)))
+		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s stopped. %s", ledger.Timestamp(tx.Time), oneLine(reason)))
 		return tx.PutIssue(is)
 	})
 	return err
@@ -275,7 +275,7 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 			return fmt.Errorf("issue %s is %s", id, is.State)
 		}
 		is.State = ledger.StateQueued
-		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s やり直す", ledger.Timestamp(tx.Time)))
+		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s retrying", ledger.Timestamp(tx.Time)))
 		return tx.PutIssue(is)
 	})
 	return err

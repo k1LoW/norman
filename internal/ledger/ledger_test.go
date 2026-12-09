@@ -175,7 +175,7 @@ func TestAppendToSection(t *testing.T) {
 	body = AppendToSection(body, SectionQuestions, "- q1")
 	body = AppendToSection(body, SectionDecisions, "- d1")
 	body = AppendToSection(body, SectionQuestions, "- q2")
-	want := "request\n## 判断の記録\n- d1\n## 質問\n- q1\n- q2\n## 回答\n- a1\n"
+	want := "request\n## Decisions\n- d1\n## Questions\n- q1\n- q2\n## Answers\n- a1\n"
 	if body != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", body, want)
 	}

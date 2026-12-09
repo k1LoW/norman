@@ -10,7 +10,7 @@
     "workflow_rev": {"type": ["string", "null"]},
     "subject": {"type": ["string", "null"], "pattern": "^$|^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+$"},
     "params": {"type": ["object", "null"]},
-    "state": {"enum": ["proposed", "queued", "running", "waiting", "review", "done", "failed", "canceled"]},
+    "state": {"enum": ["proposed", "queued", "running", "waiting", "external", "done", "failed", "canceled"]},
     "parent": {"type": ["string", "null"]},
     "created_by": {"type": ["string", "null"]},
     "sessions": {"type": ["array", "null"], "items": {"type": "string", "format": "uuid"}},

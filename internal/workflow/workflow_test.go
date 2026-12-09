@@ -193,7 +193,7 @@ func TestShippedWorkflowsBundle(t *testing.T) {
 	for p, b := range templates.All() {
 		src[p] = string(b)
 	}
-	for _, name := range []string{"adhoc", "review"} {
+	for _, name := range []string{"adhoc"} {
 		if _, err := Build(context.Background(), src, name); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}

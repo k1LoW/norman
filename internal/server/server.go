@@ -377,7 +377,7 @@ func (s *Server) Board(ctx context.Context) BoardData {
 		switch is.State {
 		case ledger.StateQueued, ledger.StateProposed:
 			d.Queue = append(d.Queue, b)
-		case ledger.StateRunning, ledger.StateWaiting, ledger.StateReview:
+		case ledger.StateRunning, ledger.StateWaiting, ledger.StateExternal:
 			if v, err := job.Load(ctx, s.L, is.ID); err == nil {
 				if st := v.InFlight(); st != nil {
 					b.Step = fmt.Sprintf("%s#%d %s", st.Kind, st.Seq, st.Label)

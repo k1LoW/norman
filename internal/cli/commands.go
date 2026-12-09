@@ -105,7 +105,7 @@ func newRetryCmd() *cobra.Command {
 // WaitItem is one thing that needs a human.
 type WaitItem struct {
 	ID       string   `json:"id"`
-	Kind     string   `json:"kind"` // question, failed, review, done
+	Kind     string   `json:"kind"` // question, failed, external, done
 	Issue    string   `json:"issue"`
 	Short    string   `json:"short"`
 	Workflow string   `json:"workflow"`
@@ -134,7 +134,7 @@ func humanItems(ctx context.Context, l *ledger.Ledger) ([]WaitItem, error) {
 				it.ID, it.Kind, it.QID, it.Question, it.Options = is.ID+"/"+q.QID, "question", q.QID, q.Question.Question, q.Options
 				items = append(items, it)
 			}
-		case ledger.StateFailed, ledger.StateReview:
+		case ledger.StateFailed, ledger.StateExternal:
 			it := base
 			it.ID, it.Kind = is.ID, is.State
 			items = append(items, it)

@@ -122,7 +122,7 @@ export default function (w: Workflow) {
   const c = w.command(["echo", "{\"n\":" + r.outputs.n + "}"]);
   const ans = w.ask("ship it?", ["yes", "no"]);
   if (ans !== "yes") return;
-  w.poll(["echo", "{\"state\":\"MERGED\"}"], { every: "1m", timeout: "1h", state: "review", until: (o: { state: string }) => o.state === "MERGED" });
+  w.poll(["echo", "{\"state\":\"MERGED\"}"], { every: "1m", timeout: "1h", state: "external", until: (o: { state: string }) => o.state === "MERGED" });
   w.command(["echo", String((c.outputs as { n: number }).n)]);
 }
 `
@@ -160,7 +160,7 @@ func TestEndToEnd(t *testing.T) {
 		}
 	}
 	// The prompt sends scratch files to the job directory, which is not committed.
-	if jobDir := filepath.Dir(filepath.Dir(gotDir)); !strings.Contains(gotPrompt, "途中のファイルは "+jobDir+"/ に置け") {
+	if jobDir := filepath.Dir(filepath.Dir(gotDir)); !strings.Contains(gotPrompt, "Put scratch files that are not artifacts in "+jobDir+"/") {
 		t.Fatalf("prompt does not name the job directory %s for scratch files:\n%s", jobDir, gotPrompt)
 	}
 	var cmdRes CommandResult
@@ -230,7 +230,7 @@ export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
 				map[string]any{"question": "which way?", "options": []any{map[string]any{"label": "A", "recommended": true}, map[string]any{"label": "B"}}},
 			}}
 		case 2:
-			if !strings.Contains(prompt, "聞き返し") {
+			if !strings.Contains(prompt, "asks back about") {
 				t.Errorf("turn 2 should be the ask-back: %s", prompt)
 			}
 			return map[string]any{"status": "needs_human", "summary": "?", "questions": []any{map[string]any{"question": "A or B, now with facts?"}}}
@@ -256,7 +256,7 @@ export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
 		e.dump(id)
 		t.Fatalf("ask-back should replace q1 with q2: %+v", open)
 	}
-	if !strings.Contains(v.Issue.Body, "聞き返しで置き換え") || !strings.Contains(v.Issue.Body, "聞き返し: why A?") {
+	if !strings.Contains(v.Issue.Body, "replaced after asking back") || !strings.Contains(v.Issue.Body, "asked back. why A?") {
 		t.Fatalf("body:\n%s", v.Issue.Body)
 	}
 	if _, err := ops.Answer(e.ctx, e.l, id, "q2", "B"); err != nil {
@@ -556,14 +556,14 @@ func TestPollRecordsChangesAndReview(t *testing.T) {
 	e.push(map[string]string{"workflows/p/main.ts": `
 import type { Workflow } from "norman";
 export default function (w: Workflow) {
-  w.poll(["cat", String(w.params.f)], { every: "1m", timeout: "1h", state: "review", until: (o: { state: string }) => o.state === "MERGED" });
+  w.poll(["cat", String(w.params.f)], { every: "1m", timeout: "1h", state: "external", until: (o: { state: string }) => o.state === "MERGED" });
 }`})
 	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "p", Params: map[string]any{"f": marker}, Body: "x"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	e.passes(2)
-	if e.state_(is.ID) != ledger.StateReview {
+	if e.state_(is.ID) != ledger.StateExternal {
 		e.dump(is.ID)
 		t.Fatalf("want review, got %s", e.state_(is.ID))
 	}
