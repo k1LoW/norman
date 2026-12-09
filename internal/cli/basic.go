@@ -18,21 +18,55 @@ import (
 
 func newInitCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "init <path>",
-		Short: "Create a new ledger (bare git repo)",
-		Args:  cobra.ExactArgs(1),
+		Use:   "init",
+		Short: "Set up the current git repo as the place to edit a new ledger",
+		Long: `Set up the current git repo as the place to edit a new ledger.
+
+norman keeps the ledger in its own repo, ~/.local/share/norman/<host>/<owner>/<repo>.git after
+origin (or local/<directory>.git without one, or --ledger), and points
+origin of the current repo at it. Pushes to origin are checked by norman and, when accepted,
+relayed to the URL origin had before, such as a GitHub repo. A repo without commits starts from
+the templates; a repo with commits, such as a clone of that GitHub repo, becomes the ledger.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			exe, err := os.Executable()
 			if err != nil {
 				return err
 			}
-			l, err := ledger.Init(ctx, args[0], exe, time.Now())
+			wd, err := os.Getwd()
+			if err != nil {
+				return err
+			}
+			path := g.ledgerFlag
+			if path == "" {
+				base, err := config.DataBase()
+				if err != nil {
+					return err
+				}
+				if path, err = ops.DefaultLedgerPath(ctx, wd, base); err != nil {
+					return err
+				}
+			}
+			res, err := ops.SetUp(ctx, wd, config.ExpandHome(path), exe, time.Now())
 			if err != nil {
 				return err
 			}
 			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "created ledger %s\n", l.Path)
+			if res.Imported {
+				fmt.Fprintf(out, "created ledger %s from main of %s\n", res.Ledger, res.Work)
+			} else {
+				fmt.Fprintf(out, "created ledger %s\n", res.Ledger)
+			}
+			fmt.Fprintln(out, "origin now points to the ledger; pushes to origin are checked there")
+			switch {
+			case res.Mirror != "" && res.MirrorErr == nil:
+				fmt.Fprintf(out, "accepted pushes and norman's records are relayed to %s\n", res.Mirror)
+			case res.Mirror != "":
+				fmt.Fprintf(out, "relaying to %s failed (%v); %s\n", res.Mirror, res.MirrorErr, retryNote(kick(ctx)))
+			default:
+				fmt.Fprintln(out, "to keep a copy on GitHub, run norman mirror set <url>")
+			}
 			cfg, err := config.Load()
 			if err != nil {
 				return err
@@ -40,15 +74,14 @@ func newInitCmd() *cobra.Command {
 			cp, _ := config.Path()
 			switch {
 			case cfg.Ledger == "":
-				if err := config.SetLedger(l.Path); err != nil {
+				if err := config.SetLedger(res.Ledger); err != nil {
 					return err
 				}
 				fmt.Fprintf(out, "recorded the ledger path in %s\n", cp)
-			case filepath.Clean(config.ExpandHome(cfg.Ledger)) != l.Path:
+			case filepath.Clean(config.ExpandHome(cfg.Ledger)) != res.Ledger:
 				fmt.Fprintf(out, "%s already points to %s; left unchanged.\n", cp, cfg.Ledger)
-				fmt.Fprintf(out, "to use the new ledger, pass --ledger %s, set NORMAN_LEDGER=%s, or edit ledger: in %s\n", l.Path, l.Path, cp)
+				fmt.Fprintf(out, "to use the new ledger, pass --ledger %s, set NORMAN_LEDGER=%s, or edit ledger: in %s\n", res.Ledger, res.Ledger, cp)
 			}
-			fmt.Fprintf(out, "\nedit workflows, playbooks and settings in a clone:\n  git clone %s\n", l.Path)
 			return nil
 		},
 	}

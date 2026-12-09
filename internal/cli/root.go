@@ -39,13 +39,14 @@ func (a *App) EnsureServer(ctx context.Context) error {
 	return server.Ensure(ctx, a.Exe, a.Ledger.Path, a.StateDir)
 }
 
-func (a *App) Kick(ctx context.Context) { server.Kick(ctx, a.Sock()) }
+// Kick tells a running server to look at the ledger now, and reports whether one answered.
+func (a *App) Kick(ctx context.Context) bool { return server.Kick(ctx, a.Sock()) }
 
 const resolveHelp = `the ledger is chosen from, in order:
   1. --ledger <path>
   2. the NORMAN_LEDGER environment variable
   3. "ledger:" in ~/.config/norman/config.yaml
-create one with: norman init <path>`
+set one up by running norman init in a git repo`
 
 // resolveLedgerPath applies the order --ledger, NORMAN_LEDGER, config.
 func resolveLedgerPath(cfg *config.Config) (string, error) {
@@ -116,7 +117,7 @@ func NewRoot() *cobra.Command {
 		newInitCmd(), newNewCmd(), newEmitCmd(), newLsCmd(), newShowCmd(),
 		newHookCmd(), newTypesCmd(), newApproveCmd(),
 		newAnswerCmd(), newAskbackCmd(), newStopCmd(), newRetryCmd(),
-		newWaitCmd(), newBoardCmd(), newServerCmd(),
+		newWaitCmd(), newBoardCmd(), newServerCmd(), newMirrorCmd(),
 	)
 	return root
 }

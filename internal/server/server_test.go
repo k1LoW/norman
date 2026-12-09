@@ -352,6 +352,66 @@ export default function (w: Workflow) {
 	}
 }
 
+func TestServerRelaysMainToTheMirror(t *testing.T) {
+	e := newEnv(t)
+	gh := filepath.Join(t.TempDir(), "gh.git")
+	if out, err := exec.Command("git", "init", "--quiet", "--bare", gh).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if err := e.l.SetMirror(e.ctx, gh); err != nil {
+		t.Fatal(err)
+	}
+	relayed := func() bool {
+		head, _ := e.l.Repo.Resolve(e.ctx, ledger.MainRef)
+		got, _ := e.l.MirrorHead(e.ctx)
+		return got == head
+	}
+	waitRelay := func(what string) {
+		t.Helper()
+		for range 100 {
+			e.srv.syncMirror(e.ctx)
+			if relayed() {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatalf("main was not relayed after %s", what)
+	}
+	waitRelay("setting the mirror")
+	// norman's own commit (filing an issue) reaches the mirror too.
+	if _, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "adhoc", Body: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	waitRelay("filing an issue")
+	if d := e.srv.Board(e.ctx); d.Mirror != gh || d.MirrorErr != "" {
+		t.Fatalf("board mirror %q err %q", d.Mirror, d.MirrorErr)
+	}
+
+	// A new mirror gets main even though main has not moved since the last relay, and even
+	// after it was first unreachable.
+	gh2 := filepath.Join(t.TempDir(), "gh2.git")
+	if err := e.l.SetMirror(e.ctx, gh2); err != nil {
+		t.Fatal(err)
+	}
+	for range 100 {
+		e.srv.syncMirror(e.ctx)
+		e.srv.mu.Lock()
+		failed := e.srv.mirror.err != "" && !e.srv.mirror.running
+		e.srv.mu.Unlock()
+		if failed {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if out, err := exec.Command("git", "init", "--quiet", "--bare", gh2).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	e.srv.mu.Lock()
+	e.srv.mirror.tried = time.Time{} // skip the retry wait
+	e.srv.mu.Unlock()
+	waitRelay("switching to a mirror that came up late")
+}
+
 func TestAskHookAndStopHook(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": `

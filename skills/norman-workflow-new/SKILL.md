@@ -1,16 +1,16 @@
 ---
 name: norman-workflow-new
 license: MIT
-description: Writes a new norman workflow (workflows/<name>/main.ts in a norman ledger clone) from what the user wants to automate, following the norman SDK and its rules. Use when the user wants to create or draft a norman workflow, or asks how to automate something with norman. Phrases like "new norman workflow", "write a norman workflow", "/norman-workflow-new".
+description: Writes a new norman workflow (workflows/<name>/main.ts in the repo set up with norman init) from what the user wants to automate, following the norman SDK and its rules. Use when the user wants to create or draft a norman workflow, or asks how to automate something with norman. Phrases like "new norman workflow", "write a norman workflow", "/norman-workflow-new".
 ---
 
 # norman-workflow-new
 
-Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a TypeScript file in a ledger clone, `workflows/<name>/main.ts`, whose default export receives a `Workflow`. norman runs it step by step and records every step in the ledger.
+Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a TypeScript file, `workflows/<name>/main.ts`, in the git repo the user set up with `norman init`, whose default export receives a `Workflow`. norman runs it step by step and records every step in the ledger.
 
 ## Steps
 
-1. **Find the ledger clone.** It is a git clone of the ledger with `workflows/norman.d.ts` in it. Ask the user for its path if the current directory is not one. If `workflows/norman.d.ts` is missing or old, ask the user to run `norman types` and pull.
+1. **Find the repo set up with `norman init`.** Its `origin` is the ledger and it has `workflows/norman.d.ts`. Ask the user for its path if the current directory is not one. If `workflows/norman.d.ts` is missing or old, ask the user to run `norman types` and pull.
 2. **Read `workflows/norman.d.ts`.** It is the source of truth for the SDK. Do not use an API it does not declare.
 3. **Ask what to automate,** if the request does not say. Settle these before writing.
    - What the job is about (the subject), such as a pull request `owner/repo#123` or nothing.
@@ -21,7 +21,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 4. **Check the permissions.** For each `w.agent()` step, list the commands and tools the worker will need, including those of any skill the prompt tells it to use (read its SKILL.md). Compare them with `settings/factory.json`. Propose missing entries to the user rather than adding them, and point out that the file applies to every workflow in the ledger. Flag broad entries such as `gh api`, which can also write. The change ships in the same push as the workflow.
 5. **Write `workflows/<name>/main.ts`.** Follow the rules below. Shared helpers go in `workflows/lib/` and are imported with a relative path.
 6. **Type check,** if `tsc` is on `PATH`, with `tsc --noEmit -p workflows/tsconfig.json`.
-7. **Show the workflow to the user** and let them commit and push it. The ledger's pre-receive hook validates the push. A pushed workflow takes effect from the next job that starts. Jobs that are already running keep the revision they started with.
+7. **Show the workflow to the user** and let them commit and `git push origin`. norman validates the push, and relays it to the GitHub copy when one is set. A pushed workflow takes effect from the next job that starts. Jobs that are already running keep the revision they started with.
 8. **Tell the user how to file a job,** for example `norman new <name> owner/repo#123` or `norman new <name> "request text"`.
 
 ## The SDK in short
