@@ -56,7 +56,7 @@ flowchart LR
 
 On another machine, clone the GitHub repo and run `norman init` in it. The ledger starts from what is on GitHub. To add or change the GitHub copy later, use `norman mirror set <url>`, and check it with `norman mirror`.
 
-`norman init` also records the ledger path in `~/.config/norman/config.yaml`. If your Herdr session is not named `default`, set it there too.
+`norman init` also records the ledger path in `~/.config/norman/config.yaml`, but only when no ledger is set there yet. If the config already points to another ledger, it is left unchanged and the other commands keep using that one. To use the new ledger, pass `--ledger`, set `NORMAN_LEDGER`, or edit `ledger:` yourself. If your Herdr session is not named `default`, set it there too.
 
 ```yaml
 # ~/.config/norman/config.yaml
@@ -216,11 +216,11 @@ herdr:
 limits:
   concurrency: 2       # workers running at once
   steps_per_job: 100
-  issue_depth: 3       # how deep issues filed by jobs may nest
+  issue_depth: 3       # limit on an issue's parent chain; norman new does not set a parent yet, so it has no effect today
 timeouts:
   agent: 60m           # w.agent() without timeout
   command: 30m         # w.command() without timeout
-  poll: 7d             # w.poll() without timeout
+  poll: 7d             # server-side fallback only; w.poll() requires timeout
   no_result: 10m       # how long a worker may sit idle without a valid result before you are asked
 wait:
   idle_return: 10m     # how long norman wait blocks before returning with nothing
