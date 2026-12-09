@@ -46,7 +46,7 @@ type Ledger struct {
 	Log *slog.Logger
 }
 
-var ErrNotLedger = errors.New("not a norman ledger")
+var ErrNotLedger = errors.New("not a norman ledger") //nostyle:repetition
 
 // Open checks that path is a bare repo whose main tree has the ledger layout.
 func Open(ctx context.Context, path string) (*Ledger, error) {
@@ -77,7 +77,7 @@ func Open(ctx context.Context, path string) (*Ledger, error) {
 // Tx is one commit being prepared against the current head of a ref.
 type Tx struct {
 	l       *Ledger
-	ctx     context.Context
+	ctx     context.Context //nostyle:contexts
 	Ref     string
 	Head    string // "" when the ref does not exist yet
 	Base    string // commit whose tree the changes apply to (Head, or the fork point)
@@ -205,53 +205,6 @@ func (l *Ledger) Commit(ctx context.Context, ref string, opts CommitOptions, fn 
 	return "", fmt.Errorf("gave up committing to %s after %d conflicts", ref, maxRetries)
 }
 
-func (l *Ledger) write(ctx context.Context, tx *Tx) (string, error) {
-	issueChanged := false
-	for _, c := range tx.changes {
-		if strings.HasPrefix(c.Path, "issues/") && strings.HasSuffix(c.Path, ".md") {
-			issueChanged = true
-		}
-	}
-	var msg string
-	switch {
-	case tx.event != nil:
-		if err := tx.event.Validate(); err != nil {
-			return "", err
-		}
-		m, err := tx.event.Message()
-		if err != nil {
-			return "", err
-		}
-		msg = m
-	case issueChanged:
-		return "", errors.New("an issue change must be committed together with its event")
-	case tx.message != "":
-		msg = tx.message
-	default:
-		return "", errors.New("commit has neither an event nor a message")
-	}
-	var baseTree string
-	if tx.Base != "" {
-		baseTree = tx.Base + "^{tree}"
-	}
-	tree, err := l.Repo.BuildTree(ctx, baseTree, tx.changes)
-	if err != nil {
-		return "", err
-	}
-	parents := tx.parents
-	if parents == nil && tx.Base != "" {
-		parents = []string{tx.Base}
-	}
-	sha, err := l.Repo.CommitTree(ctx, tree, parents, msg, tx.Time)
-	if err != nil {
-		return "", err
-	}
-	if err := l.Repo.UpdateRef(ctx, tx.Ref, sha, tx.Head); err != nil {
-		return "", err
-	}
-	return sha, nil
-}
-
 // Claim takes a claim ref. It succeeds only when the ref does not exist yet. The claim points to
 // a commit that names the job.
 func (l *Ledger) Claim(ctx context.Context, ref, jobID string) (bool, error) {
@@ -287,7 +240,7 @@ func (l *Ledger) ClaimOwner(ctx context.Context, ref string) (string, string, er
 	if err != nil {
 		return "", "", err
 	}
-	for _, line := range strings.Split(c.Message, "\n") {
+	for line := range strings.SplitSeq(c.Message, "\n") {
 		if v, ok := strings.CutPrefix(line, "job: "); ok {
 			return strings.TrimSpace(v), sha, nil
 		}
@@ -301,46 +254,6 @@ func (l *Ledger) Release(ctx context.Context, ref string) error {
 		return err
 	}
 	return l.Repo.DeleteRef(ctx, ref, sha)
-}
-
-// issueAt finds issue id at commit, looking at the active path first and then the done archive.
-func (l *Ledger) issueAt(ctx context.Context, commit, id string, tx *Tx) (*Issue, error) {
-	read := func(p string) ([]byte, bool, error) {
-		if tx != nil {
-			return tx.ReadFile(p)
-		}
-		return l.Repo.ReadFile(ctx, commit, p)
-	}
-	p := IssuePath(id)
-	b, ok, err := read(p)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		entries, err := l.Repo.ListTree(ctx, commit, "issues/done", true)
-		if err != nil {
-			return nil, err
-		}
-		for _, e := range entries {
-			if filepath.Base(e.Path) == id+".md" {
-				p = e.Path
-				b, ok, err = read(p)
-				if err != nil {
-					return nil, err
-				}
-				break
-			}
-		}
-	}
-	if !ok {
-		return nil, fmt.Errorf("issue %s not found", id)
-	}
-	is, err := ParseIssue(b)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", p, err)
-	}
-	is.Path = p
-	return is, nil
 }
 
 // IssueAt reads issue id at commit.
@@ -533,4 +446,91 @@ func (l *Ledger) MergeJob(ctx context.Context, id string) error {
 		return nil
 	}
 	return fmt.Errorf("gave up merging jobs/%s", id)
+}
+
+func (l *Ledger) write(ctx context.Context, tx *Tx) (string, error) {
+	issueChanged := false
+	for _, c := range tx.changes {
+		if strings.HasPrefix(c.Path, "issues/") && strings.HasSuffix(c.Path, ".md") {
+			issueChanged = true
+		}
+	}
+	var msg string
+	switch {
+	case tx.event != nil:
+		if err := tx.event.Validate(); err != nil {
+			return "", err
+		}
+		m, err := tx.event.Message()
+		if err != nil {
+			return "", err
+		}
+		msg = m
+	case issueChanged:
+		return "", errors.New("an issue change must be committed together with its event")
+	case tx.message != "":
+		msg = tx.message
+	default:
+		return "", errors.New("commit has neither an event nor a message")
+	}
+	var baseTree string
+	if tx.Base != "" {
+		baseTree = tx.Base + "^{tree}"
+	}
+	tree, err := l.Repo.BuildTree(ctx, baseTree, tx.changes)
+	if err != nil {
+		return "", err
+	}
+	parents := tx.parents
+	if parents == nil && tx.Base != "" {
+		parents = []string{tx.Base}
+	}
+	sha, err := l.Repo.CommitTree(ctx, tree, parents, msg, tx.Time)
+	if err != nil {
+		return "", err
+	}
+	if err := l.Repo.UpdateRef(ctx, tx.Ref, sha, tx.Head); err != nil {
+		return "", err
+	}
+	return sha, nil
+}
+
+// issueAt finds issue id at commit, looking at the active path first and then the done archive.
+func (l *Ledger) issueAt(ctx context.Context, commit, id string, tx *Tx) (*Issue, error) {
+	read := func(p string) ([]byte, bool, error) {
+		if tx != nil {
+			return tx.ReadFile(p)
+		}
+		return l.Repo.ReadFile(ctx, commit, p)
+	}
+	p := IssuePath(id)
+	b, ok, err := read(p)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		entries, err := l.Repo.ListTree(ctx, commit, "issues/done", true)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if filepath.Base(e.Path) == id+".md" {
+				p = e.Path
+				b, ok, err = read(p)
+				if err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
+	}
+	if !ok {
+		return nil, fmt.Errorf("issue %s not found", id)
+	}
+	is, err := ParseIssue(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	is.Path = p
+	return is, nil
 }

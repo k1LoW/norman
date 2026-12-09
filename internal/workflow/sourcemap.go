@@ -70,9 +70,9 @@ func lookupSourceMap(raw []byte, genLine, genCol int) (string, int, int, bool) {
 	srcIdx, srcLine, srcCol := 0, 0, 0
 	found := false
 	var fs, fl, fc int
-	for li, lineStr := range strings.Split(sm.Mappings, ";") {
+	for li, mapLine := range strings.Split(sm.Mappings, ";") {
 		col := 0
-		for _, seg := range strings.Split(lineStr, ",") {
+		for seg := range strings.SplitSeq(mapLine, ",") {
 			if seg == "" {
 				continue
 			}

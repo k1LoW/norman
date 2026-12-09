@@ -1,0 +1,4 @@
+license:
+  # ekuma is under BSD-0-Clause (0BSD), a permissive license that trivy does not classify.
+  permissive:
+    - BSD-0-Clause

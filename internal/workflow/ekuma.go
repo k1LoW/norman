@@ -14,7 +14,7 @@ import (
 // nothing that reaches the outside world (fetch, timers, console, files, env) is added.
 type Ekuma struct{}
 
-func (Ekuma) Run(parent context.Context, b *Bundle, env Env, host Host) (bool, error) {
+func (Ekuma) Run(parent context.Context, b *Bundle, env Env, host Host) (bool, error) { //nostyle:recvtype
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stopped := false

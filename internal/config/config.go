@@ -29,7 +29,7 @@ func (d *Duration) UnmarshalYAML(unmarshal func(any) error) error {
 	return nil
 }
 
-func (d Duration) MarshalYAML() (any, error) { return FormatDuration(time.Duration(d)), nil }
+func (d Duration) MarshalYAML() (any, error) { return FormatDuration(time.Duration(d)), nil } //nostyle:recvtype
 
 // ParseDuration accepts Go durations plus a "d" (day) suffix, as used in workflows ("7d", "30d").
 func ParseDuration(s string) (time.Duration, error) {
@@ -153,7 +153,7 @@ func SetLedger(path string) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(p, b, 0o644)
+	return os.WriteFile(p, b, 0o600)
 }
 
 func ExpandHome(p string) string {

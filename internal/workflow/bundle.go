@@ -11,7 +11,7 @@ import (
 )
 
 // Source reads files of the ledger at one commit (workflow_rev).
-type Source interface {
+type Source interface { //nostyle:ifacenames
 	ReadFile(ctx context.Context, path string) ([]byte, bool, error)
 }
 

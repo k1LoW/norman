@@ -251,7 +251,7 @@ func newShowCmd() *cobra.Command {
 			}
 			w := cmd.OutOrStdout()
 			fmt.Fprintf(w, "# %s (%s)\n", is.Path, ref)
-			w.Write(b)
+			_, _ = w.Write(b)
 			fmt.Fprintln(w, "\n# events")
 			for _, e := range evs {
 				fmt.Fprintf(w, "%s %-16s %s\n", ledger.Timestamp(e.Time), e.Type, string(e.Data))

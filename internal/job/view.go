@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,9 +120,9 @@ func (s *Step) InFlight() bool { return s.Finished == nil }
 
 // Pane returns the pane the step's agent or command was last delivered to.
 func (s *Step) Pane() string {
-	for i := len(s.Deliveries) - 1; i >= 0; i-- {
-		if s.Deliveries[i].Pane != "" {
-			return s.Deliveries[i].Pane
+	for _, v := range slices.Backward(s.Deliveries) {
+		if v.Pane != "" {
+			return v.Pane
 		}
 	}
 	return ""
@@ -582,16 +583,16 @@ type Paths struct {
 	State string // ~/.local/state/norman/<hash>
 }
 
-func (p Paths) JobDir(id string) string { return filepath.Join(p.State, "jobs", id) }
-func (p Paths) StepDir(id string, seq int) string {
+func (p Paths) JobDir(id string) string { return filepath.Join(p.State, "jobs", id) } //nostyle:recvtype
+func (p Paths) StepDir(id string, seq int) string { //nostyle:recvtype
 	return filepath.Join(p.State, "jobs", id, "steps", strconv.Itoa(seq))
 }
-func (p Paths) RevDir(sha string) string      { return filepath.Join(p.State, "rev", sha) }
-func (p Paths) SessionDir(uuid string) string { return filepath.Join(p.State, "sessions", uuid) }
-func (p Paths) Settings(uuid string) string {
+func (p Paths) RevDir(sha string) string      { return filepath.Join(p.State, "rev", sha) }       //nostyle:recvtype
+func (p Paths) SessionDir(uuid string) string { return filepath.Join(p.State, "sessions", uuid) } //nostyle:recvtype
+func (p Paths) Settings(uuid string) string { //nostyle:recvtype
 	return filepath.Join(p.State, "sessions", uuid, "settings.json")
 }
-func (p Paths) LogDir() string { return filepath.Join(p.State, "log") }
+func (p Paths) LogDir() string { return filepath.Join(p.State, "log") } //nostyle:recvtype
 
 func FormatQuestion(ts string, q Question) string {
 	var b strings.Builder

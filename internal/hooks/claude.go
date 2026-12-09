@@ -68,7 +68,7 @@ func Trace(stateDir string, rec map[string]any) {
 	defer f.Close()
 	rec["time"] = time.Now().Format(time.RFC3339)
 	b, _ := json.Marshal(rec)
-	f.Write(append(b, '\n'))
+	_, _ = f.Write(append(b, '\n')) // tracing is best effort
 }
 
 // Stop implements `norman hook stop`. It blocks the stop while the step has no valid

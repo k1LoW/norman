@@ -167,7 +167,7 @@ func (s *Server) starting(st *job.Step, ag herdr.Agent) bool {
 // command line, which is long and says nothing about why claude stopped.
 func lastLines(screen string, n int) string {
 	var keep []string
-	for _, l := range strings.Split(screen, "\n") {
+	for l := range strings.SplitSeq(screen, "\n") {
 		if strings.TrimSpace(l) != "" {
 			keep = append(keep, strings.TrimRight(l, " "))
 		}
@@ -228,8 +228,8 @@ func lastDelivery(st *job.Step) time.Time {
 // agentPane is the pane the step's claude runs in, this attempt's pane, or for a shared session
 // the pane the session last ran in. "" means claude has to be launched.
 func (s *Server) agentPane(ctx context.Context, a *agentCtx) string {
-	for i := len(a.st.Deliveries) - 1; i >= 0; i-- {
-		d := a.st.Deliveries[i]
+	for _, d := range slices.Backward(a.st.Deliveries) {
+
 		if d.Attempt == a.st.Attempt && d.Pane != "" {
 			return d.Pane
 		}
@@ -330,7 +330,7 @@ func (s *Server) startAgent(ctx context.Context, pane, name string, args []strin
 	for attempt := 1; ; attempt++ {
 		err := s.H.StartAgent(ctx, pane, name, args)
 		var ae *herdr.APIError
-		if !errors.As(err, &ae) || !(ae.Code == "agent_pane_busy" || slices.Contains(alsoRetry, ae.Code)) || attempt >= 30 {
+		if !errors.As(err, &ae) || (ae.Code != "agent_pane_busy" && !slices.Contains(alsoRetry, ae.Code)) || attempt >= 30 {
 			return err
 		}
 		s.Log.Debug("agent start retry", "pane", pane, "code", ae.Code, "attempt", attempt)
@@ -589,7 +589,7 @@ func (s *Server) restartWithMainSettings(ctx context.Context, a *agentCtx, pane 
 	}()
 	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
 	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
-	for i := 0; i < 50; i++ {
+	for range 50 {
 		if ag, ok := s.paneAlive(ctx, pane); !ok || ag.Kind == "" {
 			break
 		}
@@ -599,7 +599,7 @@ func (s *Server) restartWithMainSettings(ctx context.Context, a *agentCtx, pane 
 	// in the same pane waits it out instead of failing over to a new pane.
 	if err := s.startAgent(ctx, pane, s.paneName(a), s.claudeArgs(a, settings, true), "agent_name_taken"); err != nil {
 		var ae *herdr.APIError
-		if !(errors.As(err, &ae) && ae.Code == "agent_not_ready") {
+		if !errors.As(err, &ae) || ae.Code != "agent_not_ready" {
 			return err
 		}
 	}

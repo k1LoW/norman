@@ -83,20 +83,6 @@ func (s *Server) Wake() {
 	}
 }
 
-func (s *Server) logf(level slog.Level, msg string, args ...any) {
-	s.Log.Log(context.Background(), level, msg, args...)
-	line := time.Now().Format("15:04:05") + " " + msg
-	for i := 0; i+1 < len(args); i += 2 {
-		line += fmt.Sprintf(" %v=%v", args[i], args[i+1])
-	}
-	s.mu.Lock()
-	s.recent = append(s.recent, line)
-	if len(s.recent) > 50 {
-		s.recent = s.recent[len(s.recent)-50:]
-	}
-	s.mu.Unlock()
-}
-
 // Run serves the socket and runs the loop until ctx ends.
 func (s *Server) Run(ctx context.Context) error {
 	s.started = s.Now()
@@ -142,6 +128,74 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		s.Pass(ctx)
 	}
+}
+
+func sleep(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+type BoardJob struct {
+	ID       string `json:"id"`
+	Short    string `json:"short"`
+	State    string `json:"state"`
+	Workflow string `json:"workflow"`
+	Subject  string `json:"subject,omitempty"`
+	Step     string `json:"step,omitempty"`
+}
+
+type BoardData struct {
+	Ledger  string     `json:"ledger"`
+	Herdr   bool       `json:"herdr"`
+	Queue   []BoardJob `json:"queue"`
+	Running []BoardJob `json:"running"`
+	Log     []string   `json:"log"`
+}
+
+func (s *Server) Board(ctx context.Context) BoardData {
+	d := BoardData{Ledger: s.L.Path, Queue: []BoardJob{}, Running: []BoardJob{}}
+	s.mu.Lock()
+	d.Herdr = s.herdrOK
+	d.Log = append([]string{}, s.recent...)
+	s.mu.Unlock()
+	issues, err := s.L.ListIssues(ctx)
+	if err != nil {
+		return d
+	}
+	for _, is := range issues {
+		b := BoardJob{ID: is.ID, Short: ledger.ShortID(is.ID), State: is.State, Workflow: is.Workflow, Subject: is.Subject}
+		switch is.State {
+		case ledger.StateQueued, ledger.StateProposed:
+			d.Queue = append(d.Queue, b)
+		case ledger.StateRunning, ledger.StateWaiting, ledger.StateExternal:
+			if v, err := job.Load(ctx, s.L, is.ID); err == nil {
+				if st := v.InFlight(); st != nil {
+					b.Step = fmt.Sprintf("%s#%d %s", st.Kind, st.Seq, st.Label)
+				}
+			}
+			d.Running = append(d.Running, b)
+		}
+	}
+	return d
+}
+
+func (s *Server) logf(level slog.Level, msg string, args ...any) {
+	s.Log.Log(context.Background(), level, msg, args...)
+	var line strings.Builder
+	line.WriteString(time.Now().Format("15:04:05") + " " + msg)
+	for i := 0; i+1 < len(args); i += 2 {
+		fmt.Fprintf(&line, " %v=%v", args[i], args[i+1])
+	}
+	s.mu.Lock()
+	s.recent = append(s.recent, line.String())
+	if len(s.recent) > 50 {
+		s.recent = s.recent[len(s.recent)-50:]
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) serve(ctx context.Context, ln net.Listener) {
@@ -300,22 +354,12 @@ func (s *Server) subscribePane(ctx context.Context, pane string) {
 		}()
 		for i := 0; ctx.Err() == nil && i < 100; i++ {
 			err := s.H.Subscribe(ctx, []herdr.Subscription{{Type: "pane.agent_status_changed", PaneID: pane}}, s.onEvent)
-			var ae *herdr.APIError
-			if errors.As(err, &ae) {
+			if _, ok := errors.AsType[*herdr.APIError](err); ok {
 				return // the pane is gone
 			}
 			sleep(ctx, 5*time.Second)
 		}
 	}()
-}
-
-func sleep(ctx context.Context, d time.Duration) {
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-	case <-t.C:
-	}
 }
 
 // notifyOnce shows a notification once per key (a state entered at a commit time).
@@ -328,8 +372,7 @@ func (s *Server) notifyOnce(ctx context.Context, key, title, body string) {
 	s.notified[key] = true
 	s.mu.Unlock()
 	err := s.H.Notify(ctx, title, body, "request")
-	var ns *herdr.NotShownError
-	if errors.As(err, &ns) {
+	if ns, ok := errors.AsType[*herdr.NotShownError](err); ok {
 		// Delivery is the human's Herdr setting, so it is reported once, not on every notice.
 		s.mu.Lock()
 		first := !s.notShownLogged
@@ -343,48 +386,4 @@ func (s *Server) notifyOnce(ctx context.Context, key, title, body string) {
 	if err != nil {
 		s.logf(slog.LevelWarn, "notify", "err", err)
 	}
-}
-
-type BoardJob struct {
-	ID       string `json:"id"`
-	Short    string `json:"short"`
-	State    string `json:"state"`
-	Workflow string `json:"workflow"`
-	Subject  string `json:"subject,omitempty"`
-	Step     string `json:"step,omitempty"`
-}
-
-type BoardData struct {
-	Ledger  string     `json:"ledger"`
-	Herdr   bool       `json:"herdr"`
-	Queue   []BoardJob `json:"queue"`
-	Running []BoardJob `json:"running"`
-	Log     []string   `json:"log"`
-}
-
-func (s *Server) Board(ctx context.Context) BoardData {
-	d := BoardData{Ledger: s.L.Path, Queue: []BoardJob{}, Running: []BoardJob{}}
-	s.mu.Lock()
-	d.Herdr = s.herdrOK
-	d.Log = append([]string{}, s.recent...)
-	s.mu.Unlock()
-	issues, err := s.L.ListIssues(ctx)
-	if err != nil {
-		return d
-	}
-	for _, is := range issues {
-		b := BoardJob{ID: is.ID, Short: ledger.ShortID(is.ID), State: is.State, Workflow: is.Workflow, Subject: is.Subject}
-		switch is.State {
-		case ledger.StateQueued, ledger.StateProposed:
-			d.Queue = append(d.Queue, b)
-		case ledger.StateRunning, ledger.StateWaiting, ledger.StateExternal:
-			if v, err := job.Load(ctx, s.L, is.ID); err == nil {
-				if st := v.InFlight(); st != nil {
-					b.Step = fmt.Sprintf("%s#%d %s", st.Kind, st.Seq, st.Label)
-				}
-			}
-			d.Running = append(d.Running, b)
-		}
-	}
-	return d
 }

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -109,7 +110,10 @@ func ValidateEvent(raw []byte) error {
 	if err := envSch.Validate(doc); err != nil {
 		return fmt.Errorf("event: %w", err)
 	}
-	m := doc.(map[string]any)
+	m, ok := doc.(map[string]any)
+	if !ok {
+		return errors.New("event: not a JSON object")
+	}
 	typ, _ := m["type"].(string)
 	ver := fmt.Sprint(m["version"])
 	if n, ok := m["version"].(json.Number); ok {

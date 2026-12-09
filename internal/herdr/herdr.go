@@ -70,7 +70,7 @@ type Herdr interface {
 	CreateWorkspace(ctx context.Context, label, cwd string, env map[string]string) (workspaceID, tabID, rootPane string, err error)
 	CreateTab(ctx context.Context, workspaceID, label, cwd string, env map[string]string) (tabID, rootPane string, err error)
 	SplitPane(ctx context.Context, targetPane, cwd string, env map[string]string) (paneID string, err error)
-	GetTab(ctx context.Context, tabID string) (Tab, bool, error)
+	GetTab(ctx context.Context, tabID string) (Tab, bool, error) //nostyle:getters
 	ListPanes(ctx context.Context, workspaceID string) ([]Pane, error)
 	ClosePane(ctx context.Context, paneID string) error
 	CloseTab(ctx context.Context, tabID string) error
@@ -79,7 +79,7 @@ type Herdr interface {
 
 	StartAgent(ctx context.Context, paneID, name string, args []string) error
 	Prompt(ctx context.Context, target, text string) error
-	GetAgent(ctx context.Context, target string) (Agent, bool, error)
+	GetAgent(ctx context.Context, target string) (Agent, bool, error) //nostyle:getters
 	ListAgents(ctx context.Context) ([]Agent, error)
 	ReadAgent(ctx context.Context, target string, lines int) (string, error)
 	SendKeys(ctx context.Context, target string, keys []string) error

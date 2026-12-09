@@ -38,7 +38,7 @@ type Call struct {
 	Until func(outputs json.RawMessage) (bool, error)
 }
 
-// Host answers SDK calls. Returning stop=true makes the engine abandon the run by cancelling its
+// Host answers SDK calls. Returning stop=true makes the engine abandon the run by canceling its
 // context; the engine never reports a stop to JavaScript as an exception, so a try/catch in the
 // workflow cannot swallow it.
 type Host interface {
@@ -48,7 +48,7 @@ type Host interface {
 
 // Engine runs a bundled workflow. It is an interface so that ekuma can be swapped for another
 // engine.
-type Engine interface {
+type Engine interface { //nostyle:ifacenames
 	// Run returns completed=true when the default export returned, completed=false with a nil
 	// error when the host stopped the run, and an error for an uncaught exception.
 	Run(ctx context.Context, b *Bundle, env Env, host Host) (completed bool, err error)

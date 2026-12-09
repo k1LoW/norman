@@ -55,7 +55,9 @@ func createIssue(t *testing.T, l *Ledger, is *Issue) {
 func TestInitRefusesNonEmpty(t *testing.T) {
 	isolateGit(t)
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "x"), []byte("x"), 0o644)
+	if err := os.WriteFile(filepath.Join(dir, "x"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := Init(context.Background(), dir, "/bin/true", time.Now()); err == nil {
 		t.Fatal("expected error for non-empty path")
 	}
@@ -117,13 +119,11 @@ func TestCommitRetriesOnConflict(t *testing.T) {
 	ctx := context.Background()
 	var wg sync.WaitGroup
 	for i := range 5 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			is := newIssue(t)
 			is.Body = strings.Repeat("x", i+1)
 			createIssue(t, l, is)
-		}()
+		})
 	}
 	wg.Wait()
 	issues, err := l.ListIssues(ctx)

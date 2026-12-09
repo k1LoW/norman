@@ -56,39 +56,6 @@ type Issue struct {
 	Path string `yaml:"-" json:"path,omitempty"`
 }
 
-// frontmatterMap renders the frontmatter with nulls where the design shows null, for both the
-// file and schema validation.
-func (is *Issue) frontmatterMap() map[string]any {
-	nullable := func(s string) any {
-		if s == "" {
-			return nil
-		}
-		return s
-	}
-	params := is.Params
-	if params == nil {
-		params = map[string]any{}
-	}
-	wts := []any{}
-	for _, w := range is.Worktrees {
-		wts = append(wts, map[string]any{"repo": w.Repo, "branch": w.Branch, "path": w.Path})
-	}
-	return map[string]any{
-		"id":           is.ID,
-		"workflow":     is.Workflow,
-		"workflow_rev": nullable(is.WorkflowRev),
-		"subject":      nullable(is.Subject),
-		"params":       params,
-		"state":        is.State,
-		"parent":       nullable(is.Parent),
-		"created_by":   nullable(is.CreatedBy),
-		"sessions":     orEmpty(is.Sessions),
-		"tab":          nullable(is.Tab),
-		"panes":        orEmpty(is.Panes),
-		"worktrees":    wts,
-	}
-}
-
 func orEmpty(s []string) []any {
 	out := []any{}
 	for _, v := range s {
@@ -132,6 +99,39 @@ func (is *Issue) Marshal() ([]byte, error) {
 
 func (is *Issue) Validate() error {
 	return ValidateFrontmatter(is.frontmatterMap())
+}
+
+// frontmatterMap renders the frontmatter with nulls where the design shows null, for both the
+// file and schema validation.
+func (is *Issue) frontmatterMap() map[string]any {
+	nullable := func(s string) any {
+		if s == "" {
+			return nil
+		}
+		return s
+	}
+	params := is.Params
+	if params == nil {
+		params = map[string]any{}
+	}
+	wts := []any{}
+	for _, w := range is.Worktrees {
+		wts = append(wts, map[string]any{"repo": w.Repo, "branch": w.Branch, "path": w.Path})
+	}
+	return map[string]any{
+		"id":           is.ID,
+		"workflow":     is.Workflow,
+		"workflow_rev": nullable(is.WorkflowRev),
+		"subject":      nullable(is.Subject),
+		"params":       params,
+		"state":        is.State,
+		"parent":       nullable(is.Parent),
+		"created_by":   nullable(is.CreatedBy),
+		"sessions":     orEmpty(is.Sessions),
+		"tab":          nullable(is.Tab),
+		"panes":        orEmpty(is.Panes),
+		"worktrees":    wts,
+	}
 }
 
 var ErrNoFrontmatter = errors.New("issue file has no YAML frontmatter")

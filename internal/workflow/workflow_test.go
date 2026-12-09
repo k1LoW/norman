@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +22,7 @@ func (m mapSource) ReadFile(_ context.Context, p string) ([]byte, bool, error) {
 func build(t *testing.T, files map[string]string) *Bundle {
 	t.Helper()
 	src := mapSource{}
-	for k, v := range files {
-		src[k] = v
-	}
+	maps.Copy(src, files)
 	b, err := Build(context.Background(), src, "w")
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +63,9 @@ func TestReplayStepsAndCatch(t *testing.T) {
 		t.Fatalf("first next: %+v", o)
 	}
 	var args map[string]any
-	json.Unmarshal(o.Next.Args, &args)
+	if err := json.Unmarshal(o.Next.Args, &args); err != nil {
+		t.Fatal(err)
+	}
 	if args["prompt"] != "review o/r#1" {
 		t.Fatalf("args: %v", args)
 	}
@@ -124,8 +125,7 @@ func TestMismatch(t *testing.T) {
 	b := build(t, map[string]string{"workflows/w/main.ts": twoSteps, "workflows/lib/greet.ts": `export function greet(s: string): string { return "x" + s; }`})
 	rec := Record{Seq: 0, Kind: "agent", ArgsHash: "different", Site: "workflow.js:1:1", Result: json.RawMessage(`{}`)}
 	o := run(t, b, []Record{rec}, nil)
-	var me *MismatchError
-	if !errors.As(o.Err, &me) {
+	if _, ok := errors.AsType[*MismatchError](o.Err); !ok {
 		t.Fatalf("expected mismatch: %+v", o)
 	}
 }

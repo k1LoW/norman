@@ -220,8 +220,7 @@ func (s *Server) reconcileJob(ctx context.Context, id string) error {
 		switch {
 		case out.Err != nil:
 			reason := out.Err.Error()
-			var me *workflow.MismatchError
-			if errors.As(out.Err, &me) {
+			if me, ok := errors.AsType[*workflow.MismatchError](out.Err); ok {
 				reason += " (at " + b.OriginalSite(me.Site) + ")"
 			}
 			return s.failJob(ctx, v, reason)
@@ -307,7 +306,7 @@ func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 				return "", err
 			}
-			if err := os.WriteFile(p, data, 0o444); err != nil {
+			if err := os.WriteFile(p, data, 0o444); err != nil { //nolint:gosec // a read-only export that workers and tools read
 				return "", err
 			}
 		}
@@ -414,7 +413,7 @@ func collectArtifacts(dir string) map[string][]byte {
 		if err != nil || runnerFiles[rel] {
 			return nil
 		}
-		if b, err := os.ReadFile(p); err == nil {
+		if b, err := os.ReadFile(p); err == nil { //nolint:gosec // the step directory belongs to norman and the job
 			out[filepath.ToSlash(rel)] = b
 		}
 		return nil

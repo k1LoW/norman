@@ -35,66 +35,6 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("herdr %s: %s: %s", e.Method, e.Code, e.Message)
 }
 
-func (c *Client) logCLI(line string) {
-	if c.Log != nil {
-		c.Log.Info("herdr", "cli", line)
-	}
-}
-
-func (c *Client) call(ctx context.Context, method string, params any, result any) error {
-	var d net.Dialer
-	conn, err := d.DialContext(ctx, "unix", c.Socket)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	defer stop()
-	if params == nil {
-		params = map[string]any{}
-	}
-	id := fmt.Sprintf("norman-%d", c.seq.Add(1))
-	req, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
-	if err != nil {
-		return err
-	}
-	if _, err := conn.Write(append(req, '\n')); err != nil {
-		return err
-	}
-	sc := bufio.NewScanner(conn)
-	sc.Buffer(make([]byte, 1<<20), 64<<20)
-	for sc.Scan() {
-		var resp struct {
-			ID     string          `json:"id"`
-			Result json.RawMessage `json:"result"`
-			Error  *struct {
-				Code    string `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
-			return err
-		}
-		if resp.ID != id {
-			continue
-		}
-		if resp.Error != nil {
-			return &APIError{Method: method, Code: resp.Error.Code, Message: resp.Error.Message}
-		}
-		if result != nil {
-			return json.Unmarshal(resp.Result, result)
-		}
-		return nil
-	}
-	if err := sc.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return err
-	}
-	return errors.New("herdr closed the connection")
-}
-
 func (c *Client) Ping(ctx context.Context) (int, string, error) {
 	var r struct {
 		Protocol int    `json:"protocol"`
@@ -168,7 +108,7 @@ func isNotFound(err error) bool {
 	return errors.As(err, &ae) && strings.Contains(ae.Code, "not_found")
 }
 
-func (c *Client) GetTab(ctx context.Context, tabID string) (Tab, bool, error) {
+func (c *Client) GetTab(ctx context.Context, tabID string) (Tab, bool, error) { //nostyle:getters
 	var r struct {
 		Tab struct {
 			TabID       string `json:"tab_id"`
@@ -252,7 +192,7 @@ func agentFrom(x paneInfo) Agent {
 	return Agent{PaneID: x.PaneID, TabID: x.TabID, WorkspaceID: x.WorkspaceID, Name: x.Name, Kind: x.Agent, Status: x.AgentStatus, LaunchPending: x.LaunchPending}
 }
 
-func (c *Client) GetAgent(ctx context.Context, target string) (Agent, bool, error) {
+func (c *Client) GetAgent(ctx context.Context, target string) (Agent, bool, error) { //nostyle:getters
 	var r struct {
 		Agent paneInfo `json:"agent"`
 	}
@@ -400,6 +340,66 @@ func (c *Client) Subscribe(ctx context.Context, subs []Subscription, fn func(Eve
 		return err
 	}
 	return errors.New("herdr closed the subscription")
+}
+
+func (c *Client) logCLI(line string) {
+	if c.Log != nil {
+		c.Log.Info("herdr", "cli", line)
+	}
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, result any) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", c.Socket)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	if params == nil {
+		params = map[string]any{}
+	}
+	id := fmt.Sprintf("norman-%d", c.seq.Add(1))
+	req, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
+	if err != nil {
+		return err
+	}
+	if _, err := conn.Write(append(req, '\n')); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 1<<20), 64<<20)
+	for sc.Scan() {
+		var resp struct {
+			ID     string          `json:"id"`
+			Result json.RawMessage `json:"result"`
+			Error  *struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
+			return err
+		}
+		if resp.ID != id {
+			continue
+		}
+		if resp.Error != nil {
+			return &APIError{Method: method, Code: resp.Error.Code, Message: resp.Error.Message}
+		}
+		if result != nil {
+			return json.Unmarshal(resp.Result, result)
+		}
+		return nil
+	}
+	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	return errors.New("herdr closed the connection")
 }
 
 var _ Herdr = (*Client)(nil)

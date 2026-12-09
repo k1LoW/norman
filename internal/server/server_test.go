@@ -25,7 +25,7 @@ import (
 
 type env struct {
 	t     *testing.T
-	ctx   context.Context
+	ctx   context.Context //nostyle:contexts
 	l     *ledger.Ledger
 	fake  *herdr.Fake
 	srv   *Server
@@ -57,7 +57,7 @@ func newEnv(t *testing.T) *env {
 			return
 		}
 		b, _ := json.Marshal(r)
-		_ = os.WriteFile(filepath.Join(m[1], "result.json"), b, 0o644)
+		_ = os.WriteFile(filepath.Join(m[1], "result.json"), b, 0o600)
 		p.Status = herdr.StatusIdle
 	}
 	e.fake.OnRun = func(p *herdr.FakePane, text string) {
@@ -292,7 +292,7 @@ export default function (w: Workflow) {
 	if e.state_(is.ID) != ledger.StateFailed {
 		t.Fatalf("want failed, got %s", e.state_(is.ID))
 	}
-	_ = os.WriteFile(flag, nil, 0o644)
+	_ = os.WriteFile(flag, nil, 0o600)
 	if err := ops.Retry(e.ctx, e.l, is.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +552,7 @@ func TestStopRunningJob(t *testing.T) {
 func TestPollRecordsChangesAndReview(t *testing.T) {
 	e := newEnv(t)
 	marker := filepath.Join(t.TempDir(), "state")
-	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o644)
+	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o600)
 	e.push(map[string]string{"workflows/p/main.ts": `
 import type { Workflow } from "norman";
 export default function (w: Workflow) {
@@ -588,7 +588,7 @@ export default function (w: Workflow) {
 	if countPolled() != 1 {
 		t.Fatalf("an unchanged result must not be committed: %d", countPolled())
 	}
-	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o644)
+	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o600)
 	e.srv.Now = func() time.Time { return now.Add(4 * time.Minute) }
 	e.passes(2)
 	if e.state_(is.ID) != ledger.StateDone {
@@ -698,7 +698,7 @@ export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
 	v, _ := job.Load(e.ctx, e.l, id)
 	settings := filepath.Join(e.state, "sessions", v.Steps[0].Session, "settings.json")
 	// claude dies; the plain resume must not fall back to workflow_rev's settings.
-	if err := os.WriteFile(settings, []byte("{}"), 0o644); err != nil {
+	if err := os.WriteFile(settings, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range e.fake.Panes {
@@ -716,12 +716,12 @@ export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
 func writeDenial(t *testing.T, sid string) string {
 	t.Helper()
 	dir := filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "projects", "x")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // CLAUDE_CONFIG_DIR is a t.TempDir set by the test
 		t.Fatal(err)
 	}
 	p := filepath.Join(dir, sid+".jsonl")
 	line := `{"type":"user","timestamp":"` + time.Now().UTC().Format(time.RFC3339Nano) + `","message":{"role":"user","content":[{"type":"tool_result","content":"Permission to use Bash has been denied because Claude Code is running in don't ask mode.","is_error":true}]}}` + "\n"
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // a test transcript under t.TempDir
 	if err != nil {
 		t.Fatal(err)
 	}

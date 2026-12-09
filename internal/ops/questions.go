@@ -228,7 +228,7 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 		case ledger.StateDone, ledger.StateCanceled:
 			return fmt.Errorf("issue %s is already %s", id, is.State)
 		}
-		if ref == ledger.MainRef && !(is.State == ledger.StateProposed || is.State == ledger.StateQueued || is.State == ledger.StateFailed) {
+		if ref == ledger.MainRef && (is.State != ledger.StateProposed && is.State != ledger.StateQueued && is.State != ledger.StateFailed) {
 			return fmt.Errorf("issue %s is %s without a job branch", id, is.State)
 		}
 		is.State = ledger.StateCanceled

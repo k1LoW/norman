@@ -1,0 +1,12 @@
+analyzers:
+  disable:
+    - mixedcaps # the underscores analyzer is more detailed
+    - funcfmt
+    # Best-effort cleanups (closing panes, removing temp files, tracing) discard their errors on
+    # purpose, so the server keeps reconciling instead of stopping on them.
+    - handlerrors
+    # JSON and YAML output tell an empty list from a missing one, so empty slices are deliberate.
+    - nilslices
+analyzers-settings:
+  errorstrings:
+    exclude-test: true

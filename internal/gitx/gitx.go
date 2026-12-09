@@ -26,23 +26,6 @@ type Repo struct {
 
 func Open(dir string) *Repo { return &Repo{Dir: dir} }
 
-func (r *Repo) run(ctx context.Context, stdin []byte, env []string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Env = append(os.Environ(), "GIT_DIR="+r.Dir)
-	cmd.Env = append(cmd.Env, r.Env...)
-	cmd.Env = append(cmd.Env, env...)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return stdout.Bytes(), &Error{Args: args, Stderr: strings.TrimSpace(stderr.String()), Err: err}
-	}
-	return stdout.Bytes(), nil
-}
-
 type Error struct {
 	Args   []string
 	Stderr string
@@ -116,7 +99,7 @@ func (r *Repo) ListTree(ctx context.Context, commit, dir string, recursive bool)
 		return nil, err
 	}
 	var entries []TreeEntry
-	for _, rec := range strings.Split(string(out), "\x00") {
+	for rec := range strings.SplitSeq(string(out), "\x00") {
 		if rec == "" {
 			continue
 		}
@@ -218,7 +201,7 @@ func (r *Repo) UpdateRef(ctx context.Context, ref, newSHA, oldSHA string) error 
 	_, err := r.run(ctx, nil, nil, "update-ref", "-m", "norman", ref, newSHA, oldSHA)
 	if err != nil {
 		cur, rerr := r.Resolve(ctx, ref)
-		if rerr == nil && cur != oldSHA && !(cur == "" && oldSHA == ZeroSHA) {
+		if rerr == nil && cur != oldSHA && (cur != "" || oldSHA != ZeroSHA) {
 			return fmt.Errorf("%w: %s", ErrRefConflict, ref)
 		}
 		return err
@@ -248,7 +231,7 @@ func (r *Repo) ForEachRef(ctx context.Context, patterns ...string) ([]Ref, error
 		return nil, err
 	}
 	var refs []Ref
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		sha, name, ok := strings.Cut(l, " ")
 		if ok {
 			refs = append(refs, Ref{Name: name, SHA: sha})
@@ -261,7 +244,7 @@ func (r *Repo) ForEachRef(ctx context.Context, patterns ...string) ([]Ref, error
 // cleanly.
 func (r *Repo) MergeTree(ctx context.Context, a, b string) (tree string, conflict bool, err error) {
 	out, err := r.run(ctx, nil, nil, "merge-tree", "--write-tree", "--no-messages", a, b)
-	first := strings.SplitN(strings.TrimSpace(string(out)), "\n", 2)[0]
+	first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && ee.ExitCode() == 1 {
@@ -295,7 +278,7 @@ func (r *Repo) Log(ctx context.Context, rev, grep string, firstParent bool) ([]C
 		return nil, err
 	}
 	var cs []Commit
-	for _, rec := range strings.Split(string(out), "\x00") {
+	for rec := range strings.SplitSeq(string(out), "\x00") {
 		if strings.TrimSpace(rec) == "" {
 			continue
 		}
@@ -349,10 +332,27 @@ func (r *Repo) DiffNames(ctx context.Context, oldSHA, newSHA string) ([]string, 
 		return nil, err
 	}
 	var names []string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if l != "" {
 			names = append(names, l)
 		}
 	}
 	return names, nil
+}
+
+func (r *Repo) run(ctx context.Context, stdin []byte, env []string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = append(os.Environ(), "GIT_DIR="+r.Dir)
+	cmd.Env = append(cmd.Env, r.Env...)
+	cmd.Env = append(cmd.Env, env...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return stdout.Bytes(), &Error{Args: args, Stderr: strings.TrimSpace(stderr.String()), Err: err}
+	}
+	return stdout.Bytes(), nil
 }

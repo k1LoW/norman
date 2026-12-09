@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/k1LoW/norman/version"
+
 	"github.com/k1LoW/norman/internal/config"
 	"github.com/k1LoW/norman/internal/ledger"
 	"github.com/k1LoW/norman/internal/server"
@@ -90,6 +92,7 @@ func NewRoot() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "norman",
 		Short:         "A personal local software factory driven by a git ledger",
+		Version:       version.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {

@@ -54,13 +54,6 @@ func NewFake() *Fake {
 	return &Fake{Workspaces: map[string]string{}, Tabs: map[string]Tab{}, Panes: map[string]*FakePane{}}
 }
 
-func (f *Fake) id(prefix string) string {
-	f.n++
-	return fmt.Sprintf("%s%d", prefix, f.n)
-}
-
-func (f *Fake) record(s string) { f.Calls = append(f.Calls, s) }
-
 func (f *Fake) Ping(context.Context) (int, string, error) { return Protocol, "fake", nil }
 
 func (f *Fake) CreateWorkspace(_ context.Context, label, cwd string, env map[string]string) (string, string, string, error) {
@@ -100,7 +93,7 @@ func (f *Fake) SplitPane(_ context.Context, target, cwd string, env map[string]s
 	return p, nil
 }
 
-func (f *Fake) GetTab(_ context.Context, id string) (Tab, bool, error) {
+func (f *Fake) GetTab(_ context.Context, id string) (Tab, bool, error) { //nostyle:getters
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t, ok := f.Tabs[id]
@@ -165,18 +158,6 @@ func (f *Fake) CloseWorkspace(_ context.Context, id string) error {
 
 func (f *Fake) RenamePane(_ context.Context, id, label string) error { return nil }
 
-func (f *Fake) pane(target string) *FakePane {
-	if p, ok := f.Panes[target]; ok {
-		return p
-	}
-	for _, p := range f.Panes {
-		if p.Name == target && p.Kind != "" {
-			return p
-		}
-	}
-	return nil
-}
-
 func (f *Fake) StartAgent(_ context.Context, paneID, name string, args []string) error {
 	f.mu.Lock()
 	p, ok := f.Panes[paneID]
@@ -234,7 +215,7 @@ func (f *Fake) Prompt(_ context.Context, target, text string) error {
 	return nil
 }
 
-func (f *Fake) GetAgent(_ context.Context, target string) (Agent, bool, error) {
+func (f *Fake) GetAgent(_ context.Context, target string) (Agent, bool, error) { //nostyle:getters
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	p := f.pane(target)
@@ -324,15 +305,6 @@ func (f *Fake) Subscribe(ctx context.Context, _ []Subscription, fn func(Event)) 
 	return ctx.Err()
 }
 
-func (f *Fake) emit(e Event) {
-	f.mu.Lock()
-	subs := append([]func(Event){}, f.subs...)
-	f.mu.Unlock()
-	for _, s := range subs {
-		s(e)
-	}
-}
-
 // SetStatus changes a pane's agent status (as claude finishing a turn would).
 func (f *Fake) SetStatus(paneID string, s Status) {
 	f.mu.Lock()
@@ -357,6 +329,34 @@ func (f *Fake) Snapshot() (calls []string, notices []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string{}, f.Calls...), append([]string{}, f.Notices...)
+}
+
+func (f *Fake) id(prefix string) string {
+	f.n++
+	return fmt.Sprintf("%s%d", prefix, f.n)
+}
+
+func (f *Fake) record(s string) { f.Calls = append(f.Calls, s) }
+
+func (f *Fake) pane(target string) *FakePane {
+	if p, ok := f.Panes[target]; ok {
+		return p
+	}
+	for _, p := range f.Panes {
+		if p.Name == target && p.Kind != "" {
+			return p
+		}
+	}
+	return nil
+}
+
+func (f *Fake) emit(e Event) {
+	f.mu.Lock()
+	subs := append([]func(Event){}, f.subs...)
+	f.mu.Unlock()
+	for _, s := range subs {
+		s(e)
+	}
 }
 
 var _ Herdr = (*Fake)(nil)

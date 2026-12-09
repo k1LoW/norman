@@ -28,7 +28,7 @@ func Init(ctx context.Context, path, normanExe string, now time.Time) (*Ledger, 
 	}
 	out, err := exec.CommandContext(ctx, "git", "init", "--bare", "--initial-branch=main", abs).CombinedOutput()
 	if err != nil {
-		return nil, fmt.Errorf("git init: %v: %s", err, out)
+		return nil, fmt.Errorf("git init: %w: %s", err, out)
 	}
 	r := gitx.Open(abs)
 	if _, err := r.Git(ctx, "config", "receive.denyNonFastForwards", "true"); err != nil {
@@ -65,7 +65,7 @@ func Init(ctx context.Context, path, normanExe string, now time.Time) (*Ledger, 
 func WriteHooks(ledgerPath, normanExe string) error {
 	for _, h := range []string{"pre-receive", "post-receive"} {
 		script := fmt.Sprintf("#!/bin/sh\nexec %q hook %s --ledger %q\n", normanExe, h, ledgerPath)
-		if err := os.WriteFile(filepath.Join(ledgerPath, "hooks", h), []byte(script), 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(ledgerPath, "hooks", h), []byte(script), 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
 			return err
 		}
 	}

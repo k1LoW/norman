@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -152,7 +153,7 @@ func ghqPath(ctx context.Context, repo string) (string, error) {
 		return p, nil
 	}
 	if out, err := exec.CommandContext(ctx, "ghq", "get", repo).CombinedOutput(); err != nil {
-		return "", fmt.Errorf("ghq get %s: %v: %s", repo, err, out)
+		return "", fmt.Errorf("ghq get %s: %w: %s", repo, err, out)
 	}
 	if p := find(); p != "" {
 		return p, nil
@@ -161,7 +162,7 @@ func ghqPath(ctx context.Context, repo string) (string, error) {
 }
 
 func gitIn(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+	out, err := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...).CombinedOutput() //nolint:gosec // fixed git subcommands
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -171,11 +172,11 @@ func removeWorktree(ctx context.Context, w ledger.Worktree) error {
 	}
 	common, err := gitIn(ctx, w.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
-		return fmt.Errorf("%v: %s", err, common)
+		return fmt.Errorf("%w: %s", err, common)
 	}
 	out, err := gitIn(ctx, filepath.Dir(common), "worktree", "remove", w.Path)
 	if err != nil {
-		return fmt.Errorf("%v: %s", err, out)
+		return fmt.Errorf("%w: %s", err, out)
 	}
 	return nil
 }
@@ -188,7 +189,7 @@ func worktreeList(ctx context.Context, dir string) map[string]string {
 	}
 	m := map[string]string{}
 	var path string
-	for _, l := range strings.Split(out, "\n") {
+	for l := range strings.SplitSeq(out, "\n") {
 		if p, ok := strings.CutPrefix(l, "worktree "); ok {
 			path = p
 			m[path] = ""
@@ -237,7 +238,7 @@ func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(b, '\n'), 0o644)
+	return os.WriteFile(path, append(b, '\n'), 0o600)
 }
 
 func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
@@ -264,7 +265,7 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, a.Argv[0], a.Argv[1:]...)
+	cmd := exec.CommandContext(cctx, a.Argv[0], a.Argv[1:]...) //nolint:gosec // running the workflow's poll command is the point
 	cmd.Dir = s.cwd(v, a.Cwd)
 	if err := os.MkdirAll(cmd.Dir, 0o755); err != nil {
 		return false, err
@@ -324,7 +325,7 @@ func jsonEqual(a, b json.RawMessage) bool {
 // shellQuote quotes one argument for POSIX shells.
 func shellQuote(s string) string {
 	if s != "" && strings.IndexFunc(s, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("-_./=:@%+,", r))
+		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("-_./=:@%+,", r)
 	}) < 0 {
 		return s
 	}
@@ -336,13 +337,14 @@ func shellQuote(s string) string {
 // each tee chain touches a marker when done and the script waits for both before writing
 // exit_code, a reader that sees exit_code also sees complete log files. (Waiting on $! for a
 // process substitution needs bash 4.4, and macOS ships bash 3.2.)
-func runScript(dir, cwd string, argv []string) string {
+func runScript(dir, cwd, attempt string, argv []string) string {
 	q := make([]string, len(argv))
 	for i, a := range argv {
 		q[i] = shellQuote(a)
 	}
 	d := shellQuote(dir)
 	return fmt.Sprintf(`#!/bin/bash
+# attempt: %s
 d=%s
 rm -f "$d/exit_code" "$d/.out.done" "$d/.err.done"
 cd %s || { echo 127 > "$d/exit_code.tmp"; mv "$d/exit_code.tmp" "$d/exit_code"; echo "__exit=127"; exit 0; }
@@ -351,7 +353,7 @@ code=$?
 while [ ! -e "$d/.out.done" ] || [ ! -e "$d/.err.done" ]; do sleep 0.05; done
 echo "$code" > "$d/exit_code.tmp" && mv "$d/exit_code.tmp" "$d/exit_code"
 echo "__exit=$code"
-`, d, shellQuote(cwd), strings.Join(q, " "))
+`, attempt, d, shellQuote(cwd), strings.Join(q, " "))
 }
 
 func (s *Server) stepCommand(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
@@ -359,9 +361,11 @@ func (s *Server) stepCommand(ctx context.Context, v *job.View, st *job.Step) (bo
 	_ = json.Unmarshal(st.Args, &a)
 	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
 	if len(st.Deliveries) == 0 {
-		// A crash between sending and recording, files written since the step started show that
-		// it ran. Older files are left from an earlier attempt (before a retry) and are removed.
-		if newerThan(filepath.Join(dir, "exit_code"), st.Started) || newerThan(filepath.Join(dir, "output.log"), st.Started) {
+		// A crash between sending and recording, output next to this attempt's run.sh shows that
+		// it ran. Files from an earlier attempt (before a retry) are removed. Not compared by
+		// modification time, because the step's start comes from a commit time in whole seconds
+		// and a retry within the same second would take the old exit code for its own.
+		if ranAttempt(dir, st.Attempt) {
 			return false, s.deliver(ctx, v, st, v.CommandPane(), job.DeliverCommand, false, nil)
 		}
 		for _, f := range []string{"exit_code", "stdout.log", "stderr.log", "output.log", "result.json"} {
@@ -373,7 +377,7 @@ func (s *Server) stepCommand(ctx context.Context, v *job.View, st *job.Step) (bo
 		cwd := s.cwd(v, a.Cwd)
 		_ = os.MkdirAll(cwd, 0o755)
 		script := filepath.Join(dir, "run.sh")
-		if err := os.WriteFile(script, []byte(runScript(dir, cwd, a.Argv)), 0o755); err != nil {
+		if err := os.WriteFile(script, []byte(runScript(dir, cwd, st.Attempt, a.Argv)), 0o600); err != nil {
 			return false, err
 		}
 		pane := v.CommandPane()
@@ -439,16 +443,24 @@ func (s *Server) waitExit(ctx context.Context, pane string) {
 	}
 }
 
-func newerThan(p string, t time.Time) bool {
-	st, err := os.Stat(p)
-	return err == nil && !st.ModTime().Before(t)
+// ranAttempt reports whether the command of this attempt was started, its run.sh names the
+// attempt and it left output.
+func ranAttempt(dir, attempt string) bool {
+	b, err := os.ReadFile(filepath.Join(dir, "run.sh"))
+	if err != nil || !strings.Contains(string(b), "\n# attempt: "+attempt+"\n") {
+		return false
+	}
+	for _, f := range []string{"exit_code", "output.log"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func addPane(is *ledger.Issue, pane string) {
-	for _, p := range is.Panes {
-		if p == pane {
-			return
-		}
+	if slices.Contains(is.Panes, pane) {
+		return
 	}
 	is.Panes = append(is.Panes, pane)
 }

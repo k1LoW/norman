@@ -20,7 +20,7 @@ type CommitSource struct {
 	Commit string
 }
 
-func (s CommitSource) ReadFile(ctx context.Context, p string) ([]byte, bool, error) {
+func (s CommitSource) ReadFile(ctx context.Context, p string) ([]byte, bool, error) { //nostyle:recvtype
 	return s.Repo.ReadFile(ctx, s.Commit, p)
 }
 
@@ -106,7 +106,7 @@ func TypeCheck(ctx context.Context, r *gitx.Repo, rev string) error {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(p, data, 0o644); err != nil {
+		if err := os.WriteFile(p, data, 0o600); err != nil {
 			return err
 		}
 	}
