@@ -167,12 +167,20 @@ The workflow's clock reads the commit time of the last step it has passed, so `n
 
 The workflow's JavaScript has no access to the outside world (no `fetch`, timers, files or environment). Everything that touches the world goes through a step, and every step is recorded in the ledger, so a job can be replayed after a restart. Run `norman types` to get `norman.d.ts`, the typed SDK, in the ledger.
 
-## Writing workflows with Claude Code
+## Skills for Claude Code
 
-The `norman-workflow-new` skill helps Claude Code write a workflow with you. Install it with the GitHub CLI.
+Three skills let the Claude Code you already use work with norman.
+
+| Skill | What it does |
+|---|---|
+| `norman-new` | Files a job from any session ("have norman review this PR"). It shows a draft, runs `norman new` once you approve, and goes back to what it was doing without waiting for the job |
+| `norman` | Started only with `/norman`. Turns the session into a desk that tells you how jobs stand, and waits in the background for questions, failures and finished jobs, asking you about each as it arrives. It needs `norman-new` |
+| `norman-workflow-new` | Writes a workflow with you |
+
+Install them with the GitHub CLI.
 
 ```console
-$ gh skill install k1LoW/norman norman-workflow-new
+$ gh skill install k1LoW/norman --all
 ```
 
 ## Configuration

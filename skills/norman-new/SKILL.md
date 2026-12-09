@@ -1,0 +1,88 @@
+---
+name: norman-new
+license: MIT
+description: Files a job with norman, the user's local software factory, from any Claude Code session. Shows a draft (workflow, subject, body and params), files it with `norman new` once the user approves, reports the issue ID and goes back to the work at hand without waiting for the job. Also the reference for norman's commands and their JSON output. Use when the user wants to hand work to norman or the factory, such as "have norman review this PR", "file this with norman", "これも norman に回して", "工場に投げて", "/norman-new".
+---
+
+# norman-new
+
+Hand one piece of work to [norman](https://github.com/k1LoW/norman). norman runs each job with its own Claude Code workers in Herdr, following a workflow, and records everything in its ledger (a bare git repo). This skill files the job and returns. It does not watch or wait for the job, so the session stays on what it was doing. Progress reaches the user as Herdr notifications, or in a session where they started the `norman` skill.
+
+## Steps
+
+1. **Find the workflows.** A job runs one workflow, `workflows/<name>/main.ts` on the ledger's `main`. Find the ledger path in the output of `norman server status` (after `ledger`), or in `NORMAN_LEDGER`, or in `ledger:` of `~/.config/norman/config.yaml`, and list them.
+
+   ```console
+   $ git --git-dir "$LEDGER" ls-tree -r --name-only main workflows | grep '/main.ts$'
+   ```
+
+   Read the `main.ts` of the workflow that fits (`git --git-dir "$LEDGER" show main:workflows/<name>/main.ts`) to see what it takes from `w.subject`, `w.params` and `w.request`. `adhoc` hands the body to a worker as its prompt, for a request no other workflow covers. If none fits, say so. Writing a workflow is the `norman-workflow-new` skill's job.
+2. **Draft the issue.**
+   - **Subject.** A pull request or issue, as `owner/repo#123` or its URL, or nothing. Only one unfinished job may exist per workflow and subject.
+   - **Body.** The request. The worker does not see this conversation, so write it to stand alone. Name the repo, paths and what done looks like.
+   - **Params.** `--param k=v`, as the workflow reads them from `w.params`. Values are strings.
+3. **Show the draft and wait for approval.** Show the exact `norman new` command. File it only after the user says yes. Approving one draft does not cover another.
+4. **File it.**
+
+   ```console
+   $ norman new <workflow> [subject] [body] [--param k=v ...]
+   ```
+
+   A first argument after the workflow that reads as a subject is taken as the subject. Pass `""` there when the job has no subject and the body could read as one. Give `-` as the body to read it from stdin, which suits a long body passed with a heredoc. The command prints `<short> <id>` and starts the server if it is not running.
+5. **Report and go back.** Tell the user the short ID and that `norman show <short>` follows the job. Do not poll it or wait for it here.
+
+## Commands
+
+IDs can be given in full or as the short ID (the last 8 characters). Write commands start the server when it is not running. `norman wait` does not.
+
+| Command | What it does |
+|---|---|
+| `norman new <workflow> [subject] [body]` | File an issue (`--param k=v`, repeatable) |
+| `norman ls [--all] [--json]` | List issues. Without `--all`, done and canceled issues are left out |
+| `norman show <id> [--json]` | Show an issue with its events |
+| `norman wait [--json] [--known <id>]` | Block until something needs a human or a job finishes |
+| `norman answer <id> <qid> <answer>` | Answer an open question with an option number (from 1) or text |
+| `norman askback <id> <qid> <question>` | Ask the worker back about an open question. It replaces the question with a new one |
+| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept |
+| `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
+| `norman approve <id>` | Move a proposed issue to queued |
+| `norman board` | Show the server's log, queue and running jobs |
+| `norman server status` | Tell whether the server runs, and the ledger it serves |
+
+## Reading the output
+
+**Issue states.**
+
+| State | Meaning |
+|---|---|
+| `proposed` | Filed by automation. Waits for `norman approve` |
+| `queued` | Waits for a worker slot |
+| `running` | A step is running |
+| `waiting` | A question waits for a human answer |
+| `external` | Waits on something outside norman, such as a merge or an approval. Takes no worker slot |
+| `failed` | Waits for a human to `retry` or `stop` it |
+| `done`, `canceled` | Finished |
+
+**`norman ls --json`** is an array of `{id, short, state, workflow, subject, request}`.
+
+**`norman show <id> --json`** is the issue (`id`, `workflow`, `subject`, `params`, `state`, `sessions`, `panes`, `worktrees`, `body`) with `ref`, the ledger ref that holds it, and `events`, each `{type, time, commit, data}`.
+
+- The body has a `## Decisions` section with what norman did and why a step failed, and `## Questions` and `## Answers` sections. Questions there number their options from 1 and mark the recommended one.
+- `issue.waiting` holds the questions in `data.questions`, each with `qid`, `question`, `options`, `recommended` and `reason`. `recommended` counts from 0 there, while `norman answer` counts from 1.
+- `step.started` has the step's `seq`, `kind` and `session`. `step.finished` has its `status` and, in `result`, its `summary`, `outputs` and `dir`.
+- Other events are `issue.created`, `issue.started`, `issue.answered`, `issue.asked_back`, `issue.failed`, `issue.canceled`, `issue.retried`, `issue.done`, `step.delivered` and `step.polled`.
+
+**Step files.** A finished step's `result.json` and the files its worker wrote are in the ledger at `jobs/<id>/steps/<seq>/` on `ref`, without logs. Read them with `git --git-dir "$LEDGER" show <ref>:jobs/<id>/steps/<seq>/result.json`. While the step runs they are in its `dir` on disk. A worker's transcript is `projects/*/<session>.jsonl` in Claude Code's config directory, `$CLAUDE_CONFIG_DIR` when it is set and `~/.claude` otherwise, with the session from `step.started`. If it is not found there, say so rather than guess.
+
+**`norman wait --json`** is an array of `{id, kind, issue, short, workflow, subject, qid, question, options}`, everything that needs a human now and is not in `--known`.
+
+- `kind` is `question` (an open question), `failed` (a job to retry or stop), `external` (a job waiting outside norman) or `done` (a job that just finished).
+- `id` is the issue ID for `failed`, `external` and `done`, and `<issue>/<qid>` for a question. Pass it to `--known` as it is.
+- `failed` and `external` items come back on every call until they are in `--known`. `done` comes only once, and only while the server runs.
+- With nothing to report it returns `[]` after `wait.idle_return` (10 minutes by default).
+
+## Rules
+
+- **Answer from norman's output.** Run `norman ls` or `norman show` before saying anything about a job. Do not answer from memory.
+- **Ask before changing anything.** Filing, answering, asking back, stopping, retrying and approving all wait for the user's yes.
+- **Change state only through `norman`.** Do not edit or push ledger files to change an issue, do not type into a worker's pane or drive Herdr, and do not run `norman emit`, which is for norman's own hooks.
