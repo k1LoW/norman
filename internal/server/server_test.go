@@ -313,6 +313,45 @@ export default function (w: Workflow) {
 	}
 }
 
+func TestWorkflowLoopsUntilATime(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/until/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const end = new Date(String(w.params.until));
+  while (new Date() < end) {
+    w.command(["sleep", "1"]);
+  }
+}`})
+	until := time.Now().Add(6 * time.Second).Format(time.RFC3339)
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "until", Params: map[string]any{"until": until}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The clock moves to each recorded step's commit time, so the loop ends once a step finishes
+	// past the deadline.
+	for range 40 {
+		e.passes(1)
+		if e.state_(is.ID) == ledger.StateDone {
+			break
+		}
+	}
+	if got := e.state_(is.ID); got != ledger.StateDone {
+		e.dump(is.ID)
+		t.Fatalf("want done after the deadline, got %s", got)
+	}
+	evs, _ := e.l.JobEvents(e.ctx, is.ID)
+	started := 0
+	for _, ev := range evs {
+		if ev.Type == ledger.EvStepStarted {
+			started++
+		}
+	}
+	if started < 2 || started > 8 {
+		t.Fatalf("want the loop to run a few times before the deadline, got %d steps", started)
+	}
+}
+
 func TestAskHookAndStopHook(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": `

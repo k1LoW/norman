@@ -131,6 +131,33 @@ export default function count(w: Workflow) {
 }
 ```
 
+To keep working until a time, loop on the clock.
+
+```ts
+import { s, type Workflow } from "norman";
+
+export default function until(w: Workflow) {
+  const end = new Date(String(w.params.until)); // e.g. 2026-12-10T18:00:00+09:00
+  const coder = w.session();
+  while (new Date() < end) {
+    const r = w.agent({
+      session: coder,
+      label: "work",
+      timeout: "1h",
+      prompt: `${w.request}\nDo the next piece of work. Set done to true when nothing is left.`,
+      outputs: s.object({ done: s.bool() }),
+    });
+    if (r.outputs.done) break;
+  }
+}
+```
+
+```console
+$ norman new until "Fix the flaky tests" --param until=2026-12-10T18:00:00+09:00
+```
+
+The workflow's clock reads the commit time of the last step it has passed, so `new Date()` after a step is close to the real time and stays the same on every replay. The deadline is checked between steps, so a step that starts before it runs to its end. Keep `timeout` short to limit the overrun, and mind `limits.steps_per_job` (100 by default) for long loops.
+
 The workflow's JavaScript has no access to the outside world (no `fetch`, timers, files or environment). Everything that touches the world goes through a step, and every step is recorded in the ledger, so a job can be replayed after a restart. Run `norman types` to get `norman.d.ts`, the typed SDK, in the ledger.
 
 ## Writing workflows with Claude Code

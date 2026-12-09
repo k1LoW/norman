@@ -40,7 +40,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 ## Rules
 
 - **The workflow cannot touch the world.** There is no `fetch`, timer, `console`, file or environment API, and npm packages cannot be imported. Anything outside goes through `w.command()`, `w.poll()` or `w.agent()`.
-- **Keep it deterministic.** norman replays the workflow from the top every time it wakes up, and each SDK call returns its recorded result. The calls must come in the same order with the same arguments on every replay, or the job fails. Branch only on step results, `w.subject`, `w.params` and `w.request`. `Date` and `Math.random` are fixed by norman, so they are safe but carry no real time.
+- **Keep it deterministic.** norman replays the workflow from the top every time it wakes up, and each SDK call returns its recorded result. The calls must come in the same order with the same arguments on every replay, or the job fails. Branch only on step results, `w.subject`, `w.params`, `w.request` and the clock. `Date` returns the commit time of the last step the replay has passed, and `Math.random` is seeded from the job id, so both are safe.
 - **Every step has an end.** Give `timeout` where the defaults do not fit, and give `w.poll()` a `timeout`.
 - **A failed step throws.** The job fails unless the step has `allowFailure: true`, in which case check `ok`. A result that is merely bad, such as review findings, belongs in `outputs`, not in a failure.
 - **Ask for structured results.** When the workflow branches on what a worker found, declare `outputs` with `s` and read `r.outputs`. Do not parse `summary`.
@@ -100,3 +100,30 @@ export default function develop(w: Workflow) {
   w.agent({ session: coder, label: "pr", prompt: "Open a draft pull request for this branch" });
 }
 ```
+
+Keep working until a time, such as "until 18:00".
+
+```ts
+import { s, type Workflow } from "norman";
+
+export default function until(w: Workflow) {
+  const end = new Date(String(w.params.until)); // e.g. 2026-12-10T18:00:00+09:00
+  const coder = w.session();
+  while (new Date() < end) {
+    const r = w.agent({
+      session: coder,
+      label: "work",
+      timeout: "1h",
+      prompt: `${w.request}\nDo the next piece of work. Set done to true when nothing is left.`,
+      outputs: s.object({ done: s.bool() }),
+    });
+    if (r.outputs.done) break;
+  }
+}
+```
+
+```console
+$ norman new until "Fix the flaky tests" --param until=2026-12-10T18:00:00+09:00
+```
+
+The workflow's clock reads the commit time of the last step it has passed, so `new Date()` after a step is close to the real time and stays the same on every replay. The deadline is checked between steps, so a step that starts before it runs to its end. Keep `timeout` short to limit the overrun, and mind `limits.steps_per_job` (100 by default) for long loops.
