@@ -50,13 +50,15 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	}
 	ag, alive := s.paneAlive(ctx, pane)
 	over, _ := s.overTime(a)
-	if over && alive && ag.Kind != "" && (ag.Status == herdr.StatusIdle || ag.Status == herdr.StatusDone) {
+	ending := endingStarted(a)
+	if over && !ending && alive && ag.Kind != "" && (ag.Status == herdr.StatusIdle || ag.Status == herdr.StatusDone) {
 		// The step may have finished in time and only been judged late, after a server stop.
 		if res, ok := s.resultInTime(a); ok {
 			return s.handleResult(ctx, a, res)
 		}
 	}
-	if over || (alive && ag.Kind == "" && s.starting(st, ag)) {
+	// A wait for a human made from a result taken that way is left to the human.
+	if (over && (ending || v.Issue.State != ledger.StateWaiting)) || (alive && ag.Kind == "" && s.starting(st, ag)) {
 		// A step past its timeout is ended before anything else is judged: a claude gone on
 		// purpose is not resumed, and its exit question is not turned into a human's question,
 		// also after a server restart lost the progress of the ending.
@@ -656,6 +658,9 @@ func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string
 	}
 	s.mu.Unlock()
 	if !sent {
+		if err := startEnding(a); err != nil {
+			return false, err
+		}
 		_ = s.H.SendKeys(ctx, pane, []string{"esc"})
 		// Nothing else wakes the loop before the next tick (10s); a little over the 3s grace so
 		// the wake does not land just short of it.
@@ -682,6 +687,21 @@ func (s *Server) overTime(a *agentCtx) (bool, time.Duration) {
 	now := s.Now()
 	limit := s.timeout(a.args.Timeout, s.Cfg.Timeouts.Agent)
 	return now.Sub(a.st.Started)-a.v.WaitingDuration(a.st.Started, now) > limit, limit
+}
+
+// endingPath marks that the step's attempt is being ended on timeout. It is a file rather than
+// server memory so that a restart does not take a result written in time, but left with work
+// running past the deadline, for a finished step: an interrupt does not run the Stop hook, so the
+// background record may not show that work.
+func endingPath(a *agentCtx) string { return filepath.Join(a.dir, "timeout-ending") }
+
+func startEnding(a *agentCtx) error {
+	return os.WriteFile(endingPath(a), []byte(a.st.Attempt), 0o600)
+}
+
+func endingStarted(a *agentCtx) bool {
+	b, err := os.ReadFile(endingPath(a))
+	return err == nil && string(b) == a.st.Attempt
 }
 
 // resultInTime returns the step's result when claude wrote it before the step's timeout and left

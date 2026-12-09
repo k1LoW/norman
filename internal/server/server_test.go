@@ -595,6 +595,67 @@ func TestResultWrittenInTimeIsKeptWhenJudgedLate(t *testing.T) {
 	}
 }
 
+func TestResultInTimeDoesNotStopAnEndingAlreadyStarted(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	// claude writes its result in time but keeps working.
+	e.reply = func(dir, prompt string) any {
+		_ = os.WriteFile(filepath.Join(dir, "result.json"), []byte(`{"status":"succeeded","summary":"ok"}`), 0o600)
+		return nil
+	}
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		switch strings.Join(keys, " ") {
+		case "esc":
+			p.Status = herdr.StatusIdle
+		case "ctrl+c ctrl+c":
+			p.Kind, p.Name, p.Status = "", "", herdr.StatusUnknown
+		}
+	}
+	id := e.file("one", "")
+	e.passes(2)
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	e.passes(1)
+	// The server restarts after the Esc, with claude now idle.
+	e.srv.mu.Lock()
+	clear(e.srv.interrupted)
+	clear(e.srv.exiting)
+	e.srv.mu.Unlock()
+	for _, d := range []time.Duration{2*time.Hour + 10*time.Second, 2*time.Hour + 15*time.Second, 2*time.Hour + 16*time.Second} {
+		e.srv.Now = func() time.Time { return now.Add(d) }
+		e.passes(1)
+	}
+	calls, _ := e.fake.Snapshot()
+	if e.state_(id) != ledger.StateFailed || !strings.Contains(strings.Join(calls, "\n"), "[ctrl+c ctrl+c]") {
+		e.dump(id)
+		t.Fatalf("an ending once started runs to its end: %s %v", e.state_(id), calls)
+	}
+}
+
+func TestNeedsHumanInTimeJudgedLateWaitsForTheHuman(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any {
+		return map[string]any{"status": "needs_human", "summary": "?", "questions": []any{map[string]any{"question": "A or B?"}}}
+	}
+	id := e.file("one", "")
+	for range 30 {
+		calls, _ := e.fake.Snapshot()
+		if strings.Contains(strings.Join(calls, "\n"), "agent.prompt") {
+			break
+		}
+		e.srv.Pass(e.ctx)
+	}
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	e.passes(3)
+	calls, _ := e.fake.Snapshot()
+	if e.state_(id) != ledger.StateWaiting || strings.Contains(strings.Join(calls, "\n"), "[esc]") {
+		e.dump(id)
+		t.Fatalf("a question asked in time is left to the human: %s %v", e.state_(id), calls)
+	}
+}
+
 func TestAgentTimeoutStopsBackgroundWorkWhenClaudeAsks(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": oneAgent})

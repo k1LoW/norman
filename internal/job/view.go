@@ -454,6 +454,9 @@ func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 		if e.Time.Before(since) {
 			continue
 		}
+		if e.Time.After(now) {
+			break // asked about a past moment, later events have not happened yet
+		}
 		switch e.Type {
 		case ledger.EvIssueWaiting:
 			var d WaitingData
