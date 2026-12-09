@@ -61,8 +61,7 @@ func load() {
 	entries, _ := fs.ReadDir(files, "files/events")
 	for _, e := range entries {
 		name := strings.TrimSuffix(e.Name(), ".json") // issue.created.v1
-		i := strings.LastIndex(name, ".v")
-		typ, ver := name[:i], name[i+2:]
+		typ, ver, _ := strings.CutLast(name, ".v")
 		s, err := c.Compile(base + path.Join("events", e.Name()))
 		if err != nil {
 			initErr = err

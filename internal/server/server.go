@@ -314,7 +314,8 @@ func (s *Server) watchRefs(ctx context.Context) {
 			}
 			add()
 			s.Wake()
-		case <-w.Errors:
+		case err := <-w.Errors:
+			s.logf(slog.LevelWarn, "watch refs", "err", err)
 		}
 	}
 }
