@@ -250,6 +250,40 @@ func TestSetUpThatFailsLeavesTheRepoAsItWas(t *testing.T) {
 	}
 }
 
+func TestSetUpKeepsMainWhenHEADIsOnAnOrphanBranch(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	work := t.TempDir()
+	git(t, work, "init", "--quiet", "--initial-branch=main")
+	git(t, work, "commit", "--quiet", "--allow-empty", "-m", "unpushed")
+	tip := git(t, work, "rev-parse", "main")
+	git(t, work, "switch", "--quiet", "--orphan", "scratch")
+	lp := filepath.Join(t.TempDir(), "pantry.git")
+
+	if _, err := SetUp(ctx, work, lp, trueExe(t), time.Now()); err == nil || !strings.Contains(err.Error(), "git switch main") {
+		t.Fatalf("want a hint to switch to main, got %v", err)
+	}
+	if got := git(t, work, "rev-parse", "main"); got != tip {
+		t.Fatal("main must keep its commits")
+	}
+}
+
+func TestSetUpRefusesAnOriginThatIsALedgerByFileURL(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	old, err := ledger.Init(ctx, filepath.Join(t.TempDir(), "old.git"), trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	git(t, work, "remote", "add", "origin", "file://"+old.Path)
+
+	if _, err := SetUp(ctx, work, filepath.Join(t.TempDir(), "pantry.git"), trueExe(t), time.Now()); err == nil || !strings.Contains(err.Error(), "already the ledger") {
+		t.Fatalf("a file URL to a ledger must be refused, got %v", err)
+	}
+}
+
 func TestSetUpRefusesARepoThatIsNotALedger(t *testing.T) {
 	isolate(t)
 	ctx := context.Background()

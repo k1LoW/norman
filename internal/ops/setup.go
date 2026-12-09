@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	neturl "net/url"
 	"errors"
 	"fmt"
 	"os"
@@ -70,6 +71,13 @@ func SetUp(ctx context.Context, dir, ledgerPath, normanExe string, now time.Time
 	head, err := gitOut(ctx, work, "rev-parse", "--verify", "--quiet", "HEAD")
 	if err != nil {
 		head = ""
+	}
+	if head == "" {
+		// HEAD can be unborn, as after git switch --orphan, while main has commits. Starting from
+		// the templates or origin would reset main and lose them.
+		if _, err := gitOut(ctx, work, "rev-parse", "--verify", "--quiet", "refs/heads/main"); err == nil {
+			return nil, fmt.Errorf("main of %s has commits but HEAD is on a branch without any; run git switch main", work)
+		}
 	}
 	if head == "" && origin != "" {
 		// An origin that already holds a ledger, such as its GitHub copy added with git remote
@@ -187,6 +195,9 @@ func restoreOrigin(ctx context.Context, work, saved string) {
 // isLedger reports whether url is a local ledger, a repo whose pre-receive hook calls norman. A
 // copy of a ledger's content, such as its mirror, has the same tree and is not one.
 func isLedger(url string) bool {
+	if u, err := neturl.Parse(url); err == nil && u.Scheme == "file" {
+		url = u.Path
+	}
 	b, err := os.ReadFile(filepath.Join(url, "hooks", "pre-receive"))
 	return err == nil && strings.Contains(string(b), " hook pre-receive ")
 }
