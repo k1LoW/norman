@@ -130,7 +130,9 @@ export default function (w: Workflow) {
 func TestEndToEnd(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/flow/main.ts": flow})
+	var gotPrompt, gotDir string
 	e.reply = func(dir, prompt string) any {
+		gotPrompt, gotDir = prompt, dir
 		return map[string]any{"status": "succeeded", "summary": "counted", "outputs": map[string]any{"n": 3}}
 	}
 	id := e.file("flow", "o/r#7")
@@ -150,6 +152,16 @@ func TestEndToEnd(t *testing.T) {
 	}
 	if ok, _ := e.l.Repo.Exists(e.ctx, head, "jobs/"+id+"/steps/1/stdout.log"); ok {
 		t.Fatal("logs must not be committed")
+	}
+	// The files run.sh uses to hand back the exit code are not committed either.
+	for _, f := range []string{"run.sh", "exit_code", ".out.done", ".err.done"} {
+		if ok, _ := e.l.Repo.Exists(e.ctx, head, "jobs/"+id+"/steps/1/"+f); ok {
+			t.Fatalf("%s must not be committed", f)
+		}
+	}
+	// The prompt sends scratch files to the job directory, which is not committed.
+	if jobDir := filepath.Dir(filepath.Dir(gotDir)); !strings.Contains(gotPrompt, "途中のファイルは "+jobDir+"/ に置け") {
+		t.Fatalf("prompt does not name the job directory %s for scratch files:\n%s", jobDir, gotPrompt)
 	}
 	var cmdRes CommandResult
 	b, _, _ := e.l.Repo.ReadFile(e.ctx, head, "jobs/"+id+"/steps/1/result.json")

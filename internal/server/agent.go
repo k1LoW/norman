@@ -380,6 +380,7 @@ func (s *Server) buildPrompt(a *agentCtx) string {
 		fmt.Fprintf(&b, "subject: %s\n", a.v.Issue.Subject)
 	}
 	fmt.Fprintf(&b, "作ったファイル (成果物) は %s/ に置け。\n", a.dir)
+	fmt.Fprintf(&b, "成果物にしない途中のファイルは %s/ に置け。\n", s.Paths.JobDir(a.v.Issue.ID))
 	fmt.Fprintf(&b, "作業が終わったら、最後に %s/result.json を次の JSON Schema に合う形で書け。人間に判断を求めるときは status を needs_human にして questions を書いて止まれ。\n", a.dir)
 	b.Write(job.ResultSchema(a.args.Outputs))
 	b.WriteString("\n")

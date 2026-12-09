@@ -400,6 +400,10 @@ func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, stat
 	return err
 }
 
+// runnerFiles are what the command step's run.sh leaves in the step directory to hand the exit
+// code back. result.json already carries the exit code, so the ledger does not need them.
+var runnerFiles = map[string]bool{"run.sh": true, "exit_code": true, "exit_code.tmp": true, ".out.done": true, ".err.done": true}
+
 func collectArtifacts(dir string) map[string][]byte {
 	out := map[string][]byte{}
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
@@ -407,7 +411,7 @@ func collectArtifacts(dir string) map[string][]byte {
 			return nil
 		}
 		rel, err := filepath.Rel(dir, p)
-		if err != nil {
+		if err != nil || runnerFiles[rel] {
 			return nil
 		}
 		if b, err := os.ReadFile(p); err == nil {
