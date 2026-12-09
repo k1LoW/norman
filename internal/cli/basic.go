@@ -63,7 +63,7 @@ the templates; a repo with commits, such as a clone of that GitHub repo, becomes
 			case res.Mirror != "" && res.MirrorErr == nil:
 				fmt.Fprintf(out, "accepted pushes and norman's records are relayed to %s\n", res.Mirror)
 			case res.Mirror != "":
-				fmt.Fprintf(out, "relaying to %s failed (%v); the server retries, see norman mirror\n", res.Mirror, res.MirrorErr)
+				fmt.Fprintf(out, "relaying to %s failed (%v); %s\n", res.Mirror, res.MirrorErr, retryNote(kick(ctx)))
 			default:
 				fmt.Fprintln(out, "to keep a copy on GitHub, run norman mirror set <url>")
 			}

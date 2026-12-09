@@ -19,7 +19,8 @@ type SetUpResult struct {
 	Ledger   string
 	Imported bool   // the ledger was made from the repo's existing main, not the templates
 	Mirror   string // the old origin, now the URL main is relayed to
-	// MirrorErr is the first relay's failure. The ledger is set up anyway and the server retries.
+	// MirrorErr is the first relay's failure. The ledger is set up anyway and the server retries
+	// once it runs.
 	MirrorErr error
 }
 
@@ -109,7 +110,11 @@ func SetUp(ctx context.Context, dir, ledgerPath, normanExe string, now time.Time
 		}
 		if l, err = ledger.Open(ctx, abs); err != nil {
 			_ = os.RemoveAll(abs)
-			return nil, fmt.Errorf("main of %s is not a norman ledger: %w", work, err)
+			if errors.Is(err, ledger.ErrNotLedger) {
+				// Open's message names the ledger just removed, which would only confuse.
+				return nil, fmt.Errorf("main of %s is not a norman ledger, which has issues/ and workflows/; norman init starts from a repo with no commits, or from the main of an existing ledger such as its GitHub copy", work)
+			}
+			return nil, err
 		}
 		res.Imported = true
 	}

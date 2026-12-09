@@ -375,7 +375,7 @@ func newHookCmd() *cobra.Command {
 				return nil
 			}
 			if err := l.PushMirror(cmd.Context()); err != nil {
-				fmt.Fprintf(os.Stderr, "norman: relaying main to %s failed: %v\nnorman: the server retries when it starts\n", l.Mirror(cmd.Context()), err)
+				fmt.Fprintf(os.Stderr, "norman: relaying main to %s failed: %v\nnorman: it is retried when the server starts (any write command such as norman new starts it)\n", l.Mirror(cmd.Context()), err)
 			}
 			return nil
 		}},

@@ -262,8 +262,12 @@ func TestSetUpRefusesARepoThatIsNotALedger(t *testing.T) {
 	git(t, work, "commit", "--quiet", "-m", "x")
 	lp := filepath.Join(t.TempDir(), "pantry.git")
 
-	if _, err := SetUp(ctx, work, lp, trueExe(t), time.Now()); err == nil {
+	_, err := SetUp(ctx, work, lp, trueExe(t), time.Now())
+	if err == nil {
 		t.Fatal("a repo without issues/ and workflows/ must be refused")
+	}
+	if msg := err.Error(); strings.Contains(msg, lp) || !strings.Contains(msg, "no commits") {
+		t.Fatalf("the message must say where init starts from, not name the removed ledger: %s", msg)
 	}
 	if _, err := os.Stat(lp); !os.IsNotExist(err) {
 		t.Fatal("the half-made ledger must be removed")

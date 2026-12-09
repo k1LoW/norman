@@ -66,10 +66,11 @@ accepted. The mirror is a copy: push to the ledger (origin of your clone), not t
 				}
 				out := cmd.OutOrStdout()
 				fmt.Fprintf(out, "main is relayed to %s\n", url)
-				if err := l.PushMirror(ctx); err != nil {
-					fmt.Fprintf(out, "the first push failed (%v); the server retries\n", err)
+				pushErr := l.PushMirror(ctx)
+				running := kick(ctx)
+				if pushErr != nil {
+					fmt.Fprintf(out, "the first push failed (%v); %s\n", pushErr, retryNote(running))
 				}
-				kick(ctx)
 				return nil
 			},
 		},
@@ -104,8 +105,17 @@ func openLedger(ctx context.Context) (*ledger.Ledger, error) {
 }
 
 // kick wakes a running server so it picks up the change; it does not start one.
-func kick(ctx context.Context) {
-	if app, err := loadApp(ctx); err == nil {
-		app.Kick(ctx)
+// kick tells a running server about the change, without starting one, and reports whether one
+// answered.
+func kick(ctx context.Context) bool {
+	app, err := loadApp(ctx)
+	return err == nil && app.Kick(ctx)
+}
+
+// retryNote says who tries a failed relay again, which depends on whether a server is running.
+func retryNote(running bool) string {
+	if running {
+		return "the server retries every minute; check with norman mirror"
 	}
+	return "no server is running, so it is retried when one starts (any write command such as norman new starts it); check with norman mirror"
 }
