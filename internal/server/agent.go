@@ -49,11 +49,10 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		return false, s.launch(ctx, a, false)
 	}
 	ag, alive := s.paneAlive(ctx, pane)
-	s.mu.Lock()
-	_, exiting := s.exiting[st.Attempt]
-	s.mu.Unlock()
-	if exiting || (alive && ag.Kind == "" && s.starting(st, ag)) {
-		// A claude ended on timeout is gone on purpose, not to be resumed.
+	if over, _ := s.overTime(a); over || (alive && ag.Kind == "" && s.starting(st, ag)) {
+		// A step past its timeout is ended before anything else is judged: a claude gone on
+		// purpose is not resumed, and its exit question is not turned into a human's question,
+		// also after a server restart lost the progress of the ending.
 		return s.checkAgentTimeout(ctx, a, pane)
 	}
 	if !alive || ag.Kind == "" {
@@ -638,12 +637,11 @@ func (s *Server) restartWithMainSettings(ctx context.Context, a *agentCtx, pane 
 // checkAgentTimeout interrupts a step past its timeout (time spent waiting for humans does not
 // count), esc first, then ctrl+c a little later, and the step fails.
 func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string) (bool, error) {
-	now := s.Now()
-	limit := s.timeout(a.args.Timeout, s.Cfg.Timeouts.Agent)
-	elapsed := now.Sub(a.st.Started) - a.v.WaitingDuration(a.st.Started, now)
-	if elapsed <= limit {
+	over, limit := s.overTime(a)
+	if !over {
 		return false, nil
 	}
+	now := s.Now()
 	s.mu.Lock()
 	at, sent := s.interrupted[a.st.Attempt]
 	if !sent {
@@ -660,46 +658,69 @@ func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string
 	if now.Sub(at) < 3*time.Second {
 		return false, nil
 	}
+	// claude is ended, not just interrupted. Work it left running (a background command, a
+	// Monitor, a subagent or a cron) lives in its process and would report into whatever next
+	// uses the session. The background record cannot be trusted to be empty here, because the
+	// Stop hook does not run on an interrupt. A later step resumes the session afresh.
+	gone, err := s.endClaude(ctx, a.st.Attempt, pane)
+	if err != nil || !gone {
+		return false, err // finishing now could hand a live claude to the next step
+	}
+	return true, s.finishAgent(ctx, a, "failed", nil, "timed out after "+limit.String())
+}
+
+// overTime reports whether the agent step has run past its timeout, time spent waiting for a
+// human not counted. It is worked out from the ledger, so it holds across a server restart.
+func (s *Server) overTime(a *agentCtx) (bool, time.Duration) {
+	now := s.Now()
+	limit := s.timeout(a.args.Timeout, s.Cfg.Timeouts.Agent)
+	return now.Sub(a.st.Started)-a.v.WaitingDuration(a.st.Started, now) > limit, limit
+}
+
+// endClaude ends the claude of attempt in pane and everything it started, over several passes:
+// two Ctrl+C, the answer to its exit question, and, if it is still there after claudeExitWait,
+// closing the pane. It reports true once claude is known to be gone, and an error when Herdr
+// could not tell or the pane could not be closed.
+func (s *Server) endClaude(ctx context.Context, attempt, pane string) (bool, error) {
+	now := s.Now()
 	s.mu.Lock()
-	exitAt, exiting := s.exiting[a.st.Attempt]
-	if !exiting {
-		s.exiting[a.st.Attempt] = now
+	at, sent := s.exiting[attempt]
+	if !sent {
+		s.exiting[attempt] = now
 	}
 	s.mu.Unlock()
-	if !exiting {
-		// claude is ended, not just interrupted. Work it left running (a background command, a
-		// Monitor, a subagent or a cron) lives in its process and would report into whatever next
-		// uses the session. The background record cannot be trusted to be empty here, because
-		// the Stop hook does not run on an interrupt. A later step resumes the session afresh.
+	if !sent {
 		_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c", "ctrl+c"})
 		time.AfterFunc(time.Second, s.Wake)
 		return false, nil
 	}
 	ag, alive, err := s.lookupPane(ctx, pane)
 	if err != nil {
-		return false, err // claude may still be running; ask again on the next pass
+		return false, err
 	}
-	if alive && ag.Kind != "" {
-		if now.Sub(exitAt) < claudeExitWait {
-			// With background work running, claude asks before it exits. Its first choice,
-			// already selected, stops the work too; the second would leave it running.
-			if ag.Status == herdr.StatusBlocked {
-				if screen, _ := s.H.ReadAgent(ctx, pane, 40); strings.Contains(screen, exitAndStopTasks) {
-					_ = s.H.SendKeys(ctx, pane, []string{"enter"})
-				}
+	// A claude still launching has no Kind yet but would come up after this.
+	if !alive || (ag.Kind == "" && !ag.LaunchPending) {
+		return true, nil
+	}
+	if now.Sub(at) < claudeExitWait {
+		// With background work running, claude asks before it exits. Its first choice, already
+		// selected, stops the work too; the second would leave it running.
+		if ag.Status == herdr.StatusBlocked {
+			if screen, _ := s.H.ReadAgent(ctx, pane, 40); strings.Contains(screen, exitAndStopTasks) {
+				_ = s.H.SendKeys(ctx, pane, []string{"enter"})
 			}
-			time.AfterFunc(time.Second, s.Wake)
-			return false, nil
 		}
-		// Closing the pane ends claude and everything it started, at the cost of its screen.
-		if err := s.H.ClosePane(ctx, pane); err != nil {
-			return false, err // finishing now could hand the live pane to the next step
-		}
+		time.AfterFunc(time.Second, s.Wake)
+		return false, nil
 	}
-	return true, s.finishAgent(ctx, a, "failed", nil, "timed out after "+limit.String())
+	// Closing the pane ends claude and everything it started, at the cost of its screen.
+	if err := s.H.ClosePane(ctx, pane); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// claudeExitWait is how long a timed-out claude has to exit before its pane is closed.
+// claudeExitWait is how long claude has to exit before its pane is closed.
 const claudeExitWait = 10 * time.Second
 
 // exitAndStopTasks is the choice Claude Code (2.1.334) offers first when it is told to exit with

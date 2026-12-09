@@ -600,6 +600,42 @@ func TestAgentTimeoutStopsBackgroundWorkWhenClaudeAsks(t *testing.T) {
 	}
 }
 
+func TestAgentTimeoutSurvivesARestartAtTheExitQuestion(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		switch strings.Join(keys, " ") {
+		case "ctrl+c ctrl+c":
+			p.Status = herdr.StatusBlocked
+			p.Screen = "❯ 1. Exit and stop tasks\n  2. Move to background and exit\n  3. Stay"
+		case "enter":
+			p.Kind, p.Name, p.Status = "", "", herdr.StatusUnknown
+		}
+	}
+	id := e.file("one", "")
+	e.passes(2)
+	now := time.Now()
+	for _, d := range []time.Duration{2 * time.Hour, 2*time.Hour + 5*time.Second} {
+		e.srv.Now = func() time.Time { return now.Add(d) }
+		e.passes(1)
+	}
+	// The server restarts while claude shows its exit question.
+	e.srv.mu.Lock()
+	clear(e.srv.interrupted)
+	clear(e.srv.exiting)
+	e.srv.mu.Unlock()
+	for _, d := range []time.Duration{2*time.Hour + 10*time.Second, 2*time.Hour + 15*time.Second, 2*time.Hour + 16*time.Second, 2*time.Hour + 17*time.Second} {
+		e.srv.Now = func() time.Time { return now.Add(d) }
+		e.passes(1)
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	if e.state_(id) != ledger.StateFailed || len(v.OpenQuestions()) != 0 {
+		e.dump(id)
+		t.Fatalf("the exit question is answered, not handed to a human: %s", e.state_(id))
+	}
+}
+
 func TestAgentTimeoutClosesThePaneWhenClaudeDoesNotExit(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
@@ -772,12 +808,27 @@ func TestStopRunningJob(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
 	e.reply = func(dir, prompt string) any { return nil }
+	exit := false
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		if exit && strings.Join(keys, " ") == "ctrl+c ctrl+c" {
+			p.Kind, p.Name, p.Status = "", "", herdr.StatusUnknown
+		}
+	}
 	id := e.file("one", "")
 	e.passes(2)
 	if err := ops.Stop(e.ctx, e.l, id, "test"); err != nil {
 		t.Fatal(err)
 	}
-	e.passes(1)
+	e.passes(2)
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha == "" {
+		t.Fatal("a canceled job is not merged while its claude still runs")
+	}
+	// A claude that does exit lets the job be merged.
+	exit = true
+	e.srv.mu.Lock()
+	clear(e.srv.exiting)
+	e.srv.mu.Unlock()
+	e.passes(2)
 	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha != "" {
 		t.Fatal("canceled job branch must be merged")
 	}
@@ -785,12 +836,31 @@ func TestStopRunningJob(t *testing.T) {
 		t.Fatalf("want canceled, got %s", e.state_(id))
 	}
 	calls, _ := e.fake.Snapshot()
-	if !strings.Contains(strings.Join(calls, "\n"), "[ctrl+c]") {
-		t.Fatalf("stop must interrupt the agent: %v", calls)
+	if !strings.Contains(strings.Join(calls, "\n"), "[ctrl+c ctrl+c]") || strings.Contains(strings.Join(calls, "\n"), "pane.close") {
+		t.Fatalf("stop must end the agent without closing its pane: %v", calls)
 	}
 	is, _, _ := e.l.Current(e.ctx, id)
 	if len(is.Panes) != 1 {
 		t.Fatal("panes are kept after stop")
+	}
+}
+
+func TestStopClosesThePaneWhenClaudeDoesNotExit(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	id := e.file("one", "")
+	e.passes(2)
+	if err := ops.Stop(e.ctx, e.l, id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(1)
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(claudeExitWait + time.Second) }
+	e.passes(1)
+	calls, _ := e.fake.Snapshot()
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha != "" || !strings.Contains(strings.Join(calls, "\n"), "pane.close") {
+		t.Fatalf("a claude that does not exit has its pane closed, then the job is merged: %v", calls)
 	}
 }
 
