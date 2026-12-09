@@ -51,8 +51,9 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	ag, alive := s.paneAlive(ctx, pane)
 	over, _ := s.overTime(a)
 	ending := endingStarted(a)
-	if over && !ending && alive && ag.Kind != "" && (ag.Status == herdr.StatusIdle || ag.Status == herdr.StatusDone) {
-		// The step may have finished in time and only been judged late, after a server stop.
+	if over && !ending && v.Issue.State != ledger.StateWaiting && alive && ag.Kind != "" && (ag.Status == herdr.StatusIdle || ag.Status == herdr.StatusDone) {
+		// The step may have finished in time and only been judged late, after a server stop. A
+		// waiting issue is left to the waiting branches below, which already took its result.
 		if res, ok := s.resultInTime(a); ok {
 			return s.handleResult(ctx, a, res)
 		}

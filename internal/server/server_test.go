@@ -646,13 +646,16 @@ func TestNeedsHumanInTimeJudgedLateWaitsForTheHuman(t *testing.T) {
 		}
 		e.srv.Pass(e.ctx)
 	}
+	// The ledger's clock moves with the server's, so the wait starts past the deadline.
 	now := time.Now()
-	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	late := func() time.Time { return now.Add(2 * time.Hour) }
+	e.srv.Now, e.l.Now = late, late
 	e.passes(3)
 	calls, _ := e.fake.Snapshot()
-	if e.state_(id) != ledger.StateWaiting || strings.Contains(strings.Join(calls, "\n"), "[esc]") {
+	v, _ := job.Load(e.ctx, e.l, id)
+	if e.state_(id) != ledger.StateWaiting || strings.Contains(strings.Join(calls, "\n"), "[esc]") || len(v.OpenQuestions()) != 1 {
 		e.dump(id)
-		t.Fatalf("a question asked in time is left to the human: %s %v", e.state_(id), calls)
+		t.Fatalf("a question asked in time is asked once and left to the human: %s %d %v", e.state_(id), len(v.OpenQuestions()), calls)
 	}
 }
 
