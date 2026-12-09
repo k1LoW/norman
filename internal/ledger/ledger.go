@@ -288,11 +288,21 @@ func (l *Ledger) Current(ctx context.Context, id string) (*Issue, string, error)
 
 // ListIssues returns every issue, main's tree overlaid with the issue file at each jobs/* head.
 func (l *Ledger) ListIssues(ctx context.Context) ([]*Issue, error) {
+	return listIssues(ctx, l, true)
+}
+
+// ListUnarchivedIssues is ListIssues without the done archive under issues/done, which only
+// grows, for callers that poll and never need a done issue.
+func (l *Ledger) ListUnarchivedIssues(ctx context.Context) ([]*Issue, error) {
+	return listIssues(ctx, l, false)
+}
+
+func listIssues(ctx context.Context, l *Ledger, archive bool) ([]*Issue, error) {
 	head, err := l.Repo.Resolve(ctx, MainRef)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := l.Repo.ListTree(ctx, head, "issues", true)
+	entries, err := l.Repo.ListTree(ctx, head, "issues", archive)
 	if err != nil {
 		return nil, err
 	}

@@ -23,9 +23,16 @@ type WaitItem struct {
 	Options  []string `json:"options,omitempty"`
 }
 
-// ItemCache keeps each issue's items by the commit they were read at, so a wait that polls
-// every two seconds reads an issue's history again only when the issue has moved.
-type ItemCache map[string]cachedItems
+// ItemCache keeps what a wait has read, so a wait that polls every two seconds reads an
+// issue's history again only when the issue has moved, and a done job's issue file once.
+type ItemCache struct {
+	issues map[string]cachedItems // issue ID -> items read at head
+	done   map[string]WaitItem    // issue.done event ID -> item
+}
+
+func NewItemCache() *ItemCache {
+	return &ItemCache{issues: map[string]cachedItems{}, done: map[string]WaitItem{}}
+}
 
 type cachedItems struct {
 	head  string
@@ -35,28 +42,29 @@ type cachedItems struct {
 // HumanItems lists what needs a human, which is open questions, failed and external jobs, and jobs
 // done at or after since. Each id names one occurrence, so an id the desk already knows never
 // hides what the same job does next, such as failing again after a retry. cache may be nil.
-func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache ItemCache) ([]WaitItem, error) {
-	issues, err := l.ListIssues(ctx)
+func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache *ItemCache) ([]WaitItem, error) {
+	if cache == nil {
+		cache = NewItemCache()
+	}
+	issues, err := l.ListUnarchivedIssues(ctx)
 	if err != nil {
 		return nil, err
 	}
-	byID := map[string]*ledger.Issue{}
 	var items []WaitItem
 	for _, is := range issues {
-		byID[is.ID] = is
 		if is.State != ledger.StateWaiting && is.State != ledger.StateFailed && is.State != ledger.StateExternal {
 			continue
 		}
 		_, head, err := l.Head(ctx, is.ID)
-		if err == nil && cache != nil {
-			if c, ok := cache[is.ID]; ok && c.head == head {
+		if err == nil {
+			if c, ok := cache.issues[is.ID]; ok && c.head == head {
 				items = append(items, c.items...)
 				continue
 			}
 		}
 		its := issueItems(ctx, l, is)
-		if err == nil && cache != nil {
-			cache[is.ID] = cachedItems{head: head, items: its}
+		if err == nil {
+			cache.issues[is.ID] = cachedItems{head: head, items: its}
 		}
 		items = append(items, its...)
 	}
@@ -65,9 +73,14 @@ func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache It
 		return nil, err
 	}
 	for _, e := range dones {
-		it := WaitItem{ID: e.Job + "@" + e.ID, Kind: "done", Issue: e.Job, Short: ledger.ShortID(e.Job)}
-		if is := byID[e.Job]; is != nil {
+		if it, ok := cache.done[e.ID]; ok {
+			items = append(items, it)
+			continue
+		}
+		it := WaitItem{ID: e.Job + "@" + e.ID, Kind: "done", Issue: e.Job, Short: ledger.ShortID(e.Job), Subject: e.Subject}
+		if is, err := l.IssueAt(ctx, e.SHA, e.Job); err == nil {
 			it.Workflow, it.Subject = is.Workflow, is.Subject
+			cache.done[e.ID] = it
 		}
 		items = append(items, it)
 	}

@@ -92,8 +92,8 @@ export default function (w: Workflow) {
 		t.Fatalf("want done, got %s", e.state_(id))
 	}
 	// No wait ran while the job finished, as between two waits or across a server restart.
-	if got := e.waitItems(before, "done", id); len(got) != 1 {
-		t.Fatalf("want the done job from the ledger, got %v", got)
+	if got := e.waitItems(before, "done", id); len(got) != 1 || got[0].Workflow != "ok" {
+		t.Fatalf("want the done job from the ledger, with its workflow, got %v", got)
 	}
 	if got := e.waitItems(time.Now().Add(2*time.Second), "done", id); len(got) != 0 {
 		t.Fatalf("a job done before --since must not be reported, got %v", got)

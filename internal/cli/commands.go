@@ -143,7 +143,7 @@ func newWaitCmd() *cobra.Command {
 			}
 			t := time.NewTicker(2 * time.Second)
 			defer t.Stop()
-			cache := ops.ItemCache{}
+			cache := ops.NewItemCache()
 			for {
 				items, err := ops.HumanItems(ctx, app.Ledger, since, cache)
 				if err != nil && ctx.Err() == nil {
