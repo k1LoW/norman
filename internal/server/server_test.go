@@ -657,6 +657,17 @@ func TestNeedsHumanInTimeJudgedLateWaitsForTheHuman(t *testing.T) {
 		e.dump(id)
 		t.Fatalf("a question asked in time is asked once and left to the human: %s %d %v", e.state_(id), len(v.OpenQuestions()), calls)
 	}
+	if _, err := ops.Answer(e.ctx, e.l, id, v.OpenQuestions()[0].QID, "A"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(1)
+	calls, _ = e.fake.Snapshot()
+	joined := strings.Join(calls, "\n")
+	esc := strings.Index(joined, "[esc]")
+	if strings.Count(joined, "agent.prompt") != 2 || (esc >= 0 && esc < strings.LastIndex(joined, "agent.prompt")) {
+		e.dump(id)
+		t.Fatalf("the answer is delivered before any timeout: %v", calls)
+	}
 }
 
 func TestAgentTimeoutStopsBackgroundWorkWhenClaudeAsks(t *testing.T) {
@@ -1046,6 +1057,67 @@ func TestBlockedScreenDropsTextAboveTheDialogRule(t *testing.T) {
 	}
 }
 
+func TestPermissionRestartAnswersClaudesExitQuestion(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	ctrlc := 0
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		switch strings.Join(keys, " ") {
+		case "ctrl+c":
+			if ctrlc++; ctrlc == 2 { // claude has background work and asks before it exits
+				p.Status = herdr.StatusBlocked
+				p.Screen = "❯ 1. Exit and stop tasks\n  2. Move to background and exit\n  3. Stay"
+			}
+		case "enter":
+			p.Kind, p.Status = "", herdr.StatusUnknown
+		}
+	}
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "needs_human", "summary": "denied", "questions": []any{map[string]any{"question": "allow Bash(python3:*)?"}}}
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	e.push(map[string]string{"settings/factory.json": `{"permissions":{"allow":["Bash(python3:*)"]}}`})
+	if _, err := ops.Answer(e.ctx, e.l, id, "q1", ops.AnswerPermission); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	calls, _ := e.fake.Snapshot()
+	joined := strings.Join(calls, "\n")
+	if e.state_(id) != ledger.StateDone || strings.Index(joined, "[enter]") > strings.LastIndex(joined, "agent.start") {
+		e.dump(id)
+		t.Fatalf("claude's exit question is answered before it is started again: %s %v", e.state_(id), calls)
+	}
+}
+
+func TestPermissionRestartWaitsForAClaudeThatDoesNotExit(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	e.reply = func(dir, prompt string) any {
+		return map[string]any{"status": "needs_human", "summary": "denied", "questions": []any{map[string]any{"question": "allow Bash(python3:*)?"}}}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	e.push(map[string]string{"settings/factory.json": `{"permissions":{"allow":["Bash(python3:*)"]}}`})
+	if _, err := ops.Answer(e.ctx, e.l, id, "q1", ops.AnswerPermission); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.Pass(e.ctx)
+	calls, _ := e.fake.Snapshot()
+	if strings.Count(strings.Join(calls, "\n"), "agent.start") != 1 {
+		t.Fatalf("no claude is started over one that did not exit: %v", calls)
+	}
+}
+
 func TestPermissionAnswerRestartsOnceAndKeepsMainSettings(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": `
@@ -1112,6 +1184,11 @@ func TestResumeAfterPermissionAnswerKeepsMainSettings(t *testing.T) {
 	e.push(map[string]string{"workflows/one/main.ts": `
 import type { Workflow } from "norman";
 export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		if len(keys) == 1 && keys[0] == "ctrl+c" {
+			p.Kind, p.Status = "", herdr.StatusUnknown // claude exits for the restart
+		}
+	}
 	turn := 0
 	e.reply = func(dir, prompt string) any {
 		turn++

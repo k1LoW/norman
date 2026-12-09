@@ -58,8 +58,10 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 			return s.handleResult(ctx, a, res)
 		}
 	}
-	// A wait for a human made from a result taken that way is left to the human.
-	if (over && (ending || v.Issue.State != ledger.StateWaiting)) || (alive && ag.Kind == "" && s.starting(st, ag)) {
+	// A wait for a human made from a result taken that way is left to the human, and the answer
+	// is delivered.
+	leftToHuman := v.Issue.State == ledger.StateWaiting || v.PendingAnswerDelivery(st)
+	if (over && (ending || !leftToHuman)) || (alive && ag.Kind == "" && s.starting(st, ag)) {
 		// A step past its timeout is ended before anything else is judged: a claude gone on
 		// purpose is not resumed, and its exit question is not turned into a human's question,
 		// also after a server restart lost the progress of the ending.
@@ -627,11 +629,24 @@ func (s *Server) restartWithMainSettings(ctx context.Context, a *agentCtx, pane 
 	}()
 	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
 	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
+	exited := false
 	for range 50 {
-		if ag, ok := s.paneAlive(ctx, pane); !ok || ag.Kind == "" {
+		ag, ok, err := s.lookupPane(ctx, pane)
+		if err == nil && (!ok || (ag.Kind == "" && !ag.LaunchPending)) {
+			exited = true
 			break
 		}
+		// With background work running, claude asks before it exits (see endClaude).
+		if err == nil && ag.Status == herdr.StatusBlocked {
+			if screen, _ := s.H.ReadAgent(ctx, pane, 40); strings.Contains(screen, exitAndStopTasks) {
+				_ = s.H.SendKeys(ctx, pane, []string{"enter"})
+			}
+		}
 		sleep(ctx, 200*time.Millisecond)
+	}
+	if !exited {
+		// Starting another claude in the pane would type into the one still there.
+		return errors.New("claude did not exit for the restart with main's settings")
 	}
 	// Herdr keeps the name of the claude that just exited registered for a moment, so the restart
 	// in the same pane waits it out instead of failing over to a new pane.
@@ -644,8 +659,8 @@ func (s *Server) restartWithMainSettings(ctx context.Context, a *agentCtx, pane 
 	return s.deliver(ctx, a.v, a.st, pane, job.DeliverResume, true, nil)
 }
 
-// checkAgentTimeout interrupts a step past its timeout (time spent waiting for humans does not
-// count), esc first, then ctrl+c a little later, and the step fails.
+// checkAgentTimeout ends a step past its timeout (time spent waiting for humans does not count):
+// Esc first, then claude is ended with endClaude, and the step fails.
 func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string) (bool, error) {
 	over, limit := s.overTime(a)
 	if !over {
