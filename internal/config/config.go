@@ -129,6 +129,15 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// goccy/go-yaml zeroes the target for a document without nodes, such as a file of only
+	// comments, which would drop the defaults.
+	var keys map[string]any
+	if err := yaml.Unmarshal(b, &keys); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	if len(keys) == 0 {
+		return c, nil
+	}
 	if err := yaml.Unmarshal(b, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
 	}
