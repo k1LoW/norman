@@ -147,6 +147,7 @@ func TestSetUpRelaysWherePushesWentAndLeavesNoOtherURL(t *testing.T) {
 	git(t, work, "remote", "add", "origin", fetchFrom)
 	git(t, work, "remote", "set-url", "--add", "origin", extra)
 	git(t, work, "remote", "set-url", "--push", "origin", pushTo)
+	git(t, work, "config", "remote.origin.push", "HEAD:refs/heads/master")
 	lp := filepath.Join(t.TempDir(), "pantry.git")
 
 	res, err := SetUp(ctx, work, lp, trueExe(t), time.Now())
@@ -161,6 +162,9 @@ func TestSetUpRelaysWherePushesWentAndLeavesNoOtherURL(t *testing.T) {
 	}
 	if got := git(t, work, "remote", "get-url", "--push", "--all", "origin"); got != lp {
 		t.Fatalf("origin push urls %q, want only the ledger", got)
+	}
+	if out, err := exec.Command("git", "-C", work, "config", "--get-all", "remote.origin.push").Output(); err == nil {
+		t.Fatalf("origin push refspec %q, want none", out)
 	}
 }
 

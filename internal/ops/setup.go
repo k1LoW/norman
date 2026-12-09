@@ -142,6 +142,9 @@ func link(ctx context.Context, l *ledger.Ledger, work, abs string, hadOrigin, im
 		// continues to do even when the ledger rejects them. set-url changes only the first.
 		if _, err = gitOut(ctx, work, "config", "--replace-all", "remote.origin.url", abs); err == nil {
 			_, _ = gitOut(ctx, work, "config", "--unset-all", "remote.origin.pushurl")
+			// A push refspec could send git push origin to a branch other than main, which the
+			// ledger neither checks as workflows nor relays.
+			_, _ = gitOut(ctx, work, "config", "--unset-all", "remote.origin.push")
 			// A narrowed refspec, such as from git remote add -t, may not fetch main.
 			_, err = gitOut(ctx, work, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
 		}
