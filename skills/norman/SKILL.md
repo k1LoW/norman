@@ -20,10 +20,12 @@ This skill builds on the `norman-new` skill, which holds the commands, how to re
 
 ## Wait for the user's turn
 
-1. Run `norman wait --json` in the background (Bash with `run_in_background: true`), with `--known <id>` for each item already shown to the user and still open. Run one wait at a time, and do not poll with `/loop` or `sleep`.
-2. When it exits, read its output. `[]` means nothing came in a while. Otherwise handle each item by its `kind` (below).
-3. Keep the known list. Add an item when it is shown and left open, such as a question the user put off, a failed job they chose to leave or an `external` wait. Drop it once the user has acted on it, so the same issue comes back if it needs them again. When unsure of the list, after a compaction for example, run without `--known`. Everything open comes back once, and nothing is lost.
-4. Start the next wait.
+1. Run `norman wait --json` in the background (Bash with `run_in_background: true`), with `--known <id>` for each entry of the known list (below). Run one wait at a time, and do not poll with `/loop` or `sleep`.
+2. When it exits, add every item it returned to the known list, reconcile the list and start the next wait at once, before handling anything. The server tells only the waits running at that moment that a job is done, so a job that finishes while no wait runs, such as while the user thinks over a question, is not reported by any later wait.
+3. Handle each returned item by its `kind` (below). `[]` means nothing came in a while.
+4. Catch what finished in the gaps. Each time a wait exits, compare `norman ls --all --json` with the listing from the last time, and report as `done` the jobs that have become `done` there without a `done` item reaching you.
+
+**The known list.** Keep each entry with its `id` and `kind`. The `id` of a `failed` or `external` item is the issue ID, the same for both kinds, and `norman wait` leaves out any item whose `id` is known, so an entry kept too long hides what the job does next, such as an `external` wait that later fails. Reconcile it each time a wait exits, `[]` included. Read the issues' states from `norman ls --json`, and drop a `failed` or `external` entry whose issue is no longer in that state, and a `question` entry whose issue is no longer `waiting`. Drop an entry also once the user has acted on it. When unsure of the list, after a compaction for example, run without `--known`. Everything open comes back once, and nothing is lost.
 
 If `norman wait` fails, check `norman server status` and tell the user before waiting again.
 
