@@ -670,14 +670,16 @@ func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string
 	now := s.Now()
 	s.mu.Lock()
 	at, sent := s.interrupted[a.st.Attempt]
-	if !sent {
-		s.interrupted[a.st.Attempt] = now
-	}
 	s.mu.Unlock()
 	if !sent {
+		// The marker comes first: without it, an idle claude's result could still be taken
+		// while the ending runs.
 		if err := startEnding(a); err != nil {
 			return false, err
 		}
+		s.mu.Lock()
+		s.interrupted[a.st.Attempt] = now
+		s.mu.Unlock()
 		_ = s.H.SendKeys(ctx, pane, []string{"esc"})
 		// Nothing else wakes the loop before the next tick (10s); a little over the 3s grace so
 		// the wake does not land just short of it.
@@ -729,6 +731,11 @@ func (s *Server) resultInTime(a *agentCtx) (*job.AgentResult, bool) {
 		return nil, false
 	}
 	at := fi.ModTime()
+	// The Stop hook records the background work on every stop, so that record's time is when
+	// claude last stopped. A stop blocked for leftover work ends the step later than its result.
+	if bi, err := os.Stat(s.Paths.Background(a.st.Session)); err == nil && bi.ModTime().After(at) {
+		at = bi.ModTime()
+	}
 	limit := s.timeout(a.args.Timeout, s.Cfg.Timeouts.Agent)
 	if at.Sub(a.st.Started)-a.v.WaitingDuration(a.st.Started, at) > limit {
 		return nil, false

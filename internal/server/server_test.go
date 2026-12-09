@@ -670,6 +670,63 @@ func TestNeedsHumanInTimeJudgedLateWaitsForTheHuman(t *testing.T) {
 	}
 }
 
+func TestResultInTimeCountsTheLastStop(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }
+	id := e.file("one", "")
+	for range 30 {
+		calls, _ := e.fake.Snapshot()
+		if strings.Contains(strings.Join(calls, "\n"), "agent.prompt") {
+			break
+		}
+		e.srv.Pass(e.ctx)
+	}
+	// The result was written in time, but claude only stopped for good, its background work
+	// cleared, after the deadline.
+	v, _ := job.Load(e.ctx, e.l, id)
+	st := v.Steps[0]
+	if err := job.WriteBackground(e.srv.Paths, st.Session, st.Attempt, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	_ = os.Chtimes(e.srv.Paths.Background(st.Session), now.Add(90*time.Minute), now.Add(90*time.Minute))
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	e.passes(1)
+	calls, _ := e.fake.Snapshot()
+	if e.state_(id) == ledger.StateDone || !strings.Contains(strings.Join(calls, "\n"), "[esc]") {
+		e.dump(id)
+		t.Fatalf("a step that stopped after its deadline timed out: %s %v", e.state_(id), calls)
+	}
+}
+
+func TestTimeoutEndingStartsOnlyOnceItsMarkerIsWritten(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	id := e.file("one", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	dir := e.srv.Paths.StepDir(id, v.Steps[0].Seq)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	e.passes(1)
+	calls, _ := e.fake.Snapshot()
+	if strings.Contains(strings.Join(calls, "\n"), "[esc]") {
+		t.Fatalf("no ending starts without its marker: %v", calls)
+	}
+	_ = os.Chmod(dir, 0o755)
+	e.passes(1)
+	calls, _ = e.fake.Snapshot()
+	if _, err := os.Stat(filepath.Join(dir, "timeout-ending")); err != nil || !strings.Contains(strings.Join(calls, "\n"), "[esc]") {
+		t.Fatalf("the ending starts once its marker is written: %v %v", err, calls)
+	}
+}
+
 func TestAgentTimeoutStopsBackgroundWorkWhenClaudeAsks(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
