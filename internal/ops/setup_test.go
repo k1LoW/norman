@@ -202,6 +202,50 @@ func TestLocalURL(t *testing.T) {
 	}
 }
 
+func TestSetUpFetchesMainThroughANarrowedRefspec(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	git(t, work, "remote", "add", "-t", "master", "origin", bare(t))
+
+	if _, err := SetUp(ctx, work, filepath.Join(t.TempDir(), "pantry.git"), trueExe(t), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := git(t, work, "rev-parse", "--abbrev-ref", "main@{upstream}"); got != "origin/main" {
+		t.Fatalf("upstream %q", got)
+	}
+}
+
+func TestSetUpThatFailsLeavesTheRepoAsItWas(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	gh := bare(t)
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	git(t, work, "remote", "add", "origin", gh)
+	git(t, work, "remote", "set-url", "--push", "origin", gh)
+	before := git(t, work, "config", "--get-regexp", `^remote\.origin\.`)
+	// An untracked file in the way of the templates makes the checkout fail.
+	if err := os.MkdirAll(filepath.Join(work, "workflows", "adhoc"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "workflows", "adhoc", "main.ts"), []byte("mine\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lp := filepath.Join(t.TempDir(), "pantry.git")
+
+	if _, err := SetUp(ctx, work, lp, trueExe(t), time.Now()); err == nil {
+		t.Fatal("setup must fail when the templates cannot be checked out")
+	}
+	if got := git(t, work, "config", "--get-regexp", `^remote\.origin\.`); got != before {
+		t.Fatalf("origin is now\n%s\nwant\n%s", got, before)
+	}
+	if _, err := os.Stat(lp); !os.IsNotExist(err) {
+		t.Fatalf("the ledger must be removed so setup can run again: %v", err)
+	}
+}
+
 func TestSetUpRefusesARepoThatIsNotALedger(t *testing.T) {
 	isolate(t)
 	ctx := context.Background()
@@ -256,6 +300,7 @@ func TestSplitRemoteURL(t *testing.T) {
 		{"https://github.com/you/norman-pantry", "github.com", "you", "norman-pantry", true},
 		{"ssh://git@github.com/you/norman-pantry.git", "github.com", "you", "norman-pantry", true},
 		{"ssh://git@ghe.example.com:2222/org/pantry.git", "ghe.example.com", "org", "pantry", true},
+		{"git@gitlab.com:group-a/team/pantry.git", "gitlab.com", "group-a/team", "pantry", true},
 		{"/tmp/gh.git", "", "", "", false},
 	}
 	for _, tt := range tests {
@@ -277,5 +322,9 @@ func TestDefaultLedgerPathFollowsOrigin(t *testing.T) {
 	git(t, work, "remote", "add", "origin", "git@github.com:you/norman-pantry.git")
 	if got, _ := DefaultLedgerPath(ctx, work, "/base"); got != filepath.Join("/base", "github.com", "you", "norman-pantry.git") {
 		t.Fatalf("with origin: %s", got)
+	}
+	git(t, work, "remote", "set-url", "origin", "git@gitlab.com:group-a/team/pantry.git")
+	if got, _ := DefaultLedgerPath(ctx, work, "/base"); got != filepath.Join("/base", "gitlab.com", "group-a", "team", "pantry.git") {
+		t.Fatalf("with a nested namespace: %s", got)
 	}
 }

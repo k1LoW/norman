@@ -61,6 +61,11 @@ func SetUp(ctx context.Context, dir, ledgerPath, normanExe string, now time.Time
 		}
 	}
 
+	saved, err := gitOut(ctx, work, "config", "--get-regexp", `^remote\.origin\.`)
+	if err != nil {
+		saved = ""
+	}
+
 	head, err := gitOut(ctx, work, "rev-parse", "--verify", "--quiet", "HEAD")
 	if err != nil {
 		head = ""
@@ -109,37 +114,64 @@ func SetUp(ctx context.Context, dir, ledgerPath, normanExe string, now time.Time
 		res.Imported = true
 	}
 
-	if origin == "" {
-		_, err = gitOut(ctx, work, "remote", "add", "origin", abs)
-	} else {
-		// Every other URL of origin would keep sending pushes past the ledger, which git
-		// continues to do even when the ledger rejects them. set-url changes only the first.
-		_, err = gitOut(ctx, work, "config", "--replace-all", "remote.origin.url", abs)
-		_, _ = gitOut(ctx, work, "config", "--unset-all", "remote.origin.pushurl")
-	}
-	if err != nil {
+	if err := link(ctx, l, work, abs, origin != "", res.Imported, pushTo); err != nil {
+		// Leave the repo as it was, so the old origin is not lost and init can be run again.
+		restoreOrigin(ctx, work, saved)
+		_ = os.RemoveAll(abs)
 		return nil, err
 	}
-	if out, err := gitOut(ctx, work, "fetch", "--quiet", "origin"); err != nil {
-		return nil, fmt.Errorf("fetch from the ledger: %s", out)
-	}
-	if res.Imported {
-		_, err = gitOut(ctx, work, "branch", "--quiet", "--set-upstream-to=origin/main", "main")
-	} else {
-		_, err = gitOut(ctx, work, "checkout", "--quiet", "-B", "main", "--track", "origin/main")
-	}
-	if err != nil {
-		return nil, err
-	}
-
 	if pushTo != "" {
-		if err := l.SetMirror(ctx, pushTo); err != nil {
-			return nil, err
-		}
 		res.Mirror = pushTo
 		res.MirrorErr = l.PushMirror(ctx)
 	}
 	return res, nil
+}
+
+// link records the mirror in the new ledger and points the work repo's origin at the ledger.
+func link(ctx context.Context, l *ledger.Ledger, work, abs string, hadOrigin, imported bool, pushTo string) error {
+	if pushTo != "" {
+		if err := l.SetMirror(ctx, pushTo); err != nil {
+			return err
+		}
+	}
+	var err error
+	if !hadOrigin {
+		_, err = gitOut(ctx, work, "remote", "add", "origin", abs)
+	} else {
+		// Every other URL of origin would keep sending pushes past the ledger, which git
+		// continues to do even when the ledger rejects them. set-url changes only the first.
+		if _, err = gitOut(ctx, work, "config", "--replace-all", "remote.origin.url", abs); err == nil {
+			_, _ = gitOut(ctx, work, "config", "--unset-all", "remote.origin.pushurl")
+			// A narrowed refspec, such as from git remote add -t, may not fetch main.
+			_, err = gitOut(ctx, work, "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if out, err := gitOut(ctx, work, "fetch", "--quiet", "origin"); err != nil {
+		return fmt.Errorf("fetch from the ledger: %s", out)
+	}
+	if imported {
+		_, err = gitOut(ctx, work, "branch", "--quiet", "--set-upstream-to=origin/main", "main")
+	} else {
+		var out string
+		if out, err = gitOut(ctx, work, "checkout", "--quiet", "-B", "main", "--track", "origin/main"); err != nil {
+			err = fmt.Errorf("check out the ledger's main: %s", out)
+		}
+	}
+	return err
+}
+
+// restoreOrigin puts back origin's settings as git config --get-regexp printed them, or removes
+// origin when there were none.
+func restoreOrigin(ctx context.Context, work, saved string) {
+	_, _ = gitOut(ctx, work, "config", "--remove-section", "remote.origin")
+	for line := range strings.SplitSeq(saved, "\n") {
+		if key, value, ok := strings.Cut(line, " "); ok {
+			_, _ = gitOut(ctx, work, "config", "--add", key, value)
+		}
+	}
 }
 
 // isLedger reports whether url is a local ledger, a repo whose pre-receive hook calls norman. A
@@ -159,7 +191,7 @@ func DefaultLedgerPath(ctx context.Context, dir, base string) (string, error) {
 	}
 	if origin, err := gitOut(ctx, top, "remote", "get-url", "origin"); err == nil {
 		if host, owner, repo, ok := splitRemoteURL(origin); ok {
-			return filepath.Join(base, host, owner, repo+".git"), nil
+			return filepath.Join(base, host, filepath.FromSlash(owner), repo+".git"), nil
 		}
 	}
 	return filepath.Join(base, "local", filepath.Base(top)+".git"), nil
@@ -186,7 +218,8 @@ func splitRemoteURL(url string) (host, owner, repo string, ok bool) {
 	if host == "" || len(parts) < 2 {
 		return "", "", "", false
 	}
-	return host, parts[len(parts)-2], parts[len(parts)-1], true
+	// owner keeps every namespace above the repo, such as a GitLab group and its subgroups.
+	return host, strings.Join(parts[:len(parts)-1], "/"), parts[len(parts)-1], true
 }
 
 // LocalURL makes a relative local path absolute against base, because the ledger uses the URL
