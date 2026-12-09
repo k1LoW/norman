@@ -42,15 +42,27 @@ $ norman init
 
 `norman init` creates the ledger, norman's own git repo, at `~/.local/share/norman/github.com/you/norman-pantry.git` (after `origin`, or under `local/` without one), and points `origin` at it. From then on you edit workflows here and `git push origin` as usual. norman checks every push, and when it accepts one, relays `main` to the URL `origin` had before, here the GitHub repo. norman's own records (issues and step results) are relayed there too. A push that fails the checks is rejected and reaches neither the ledger nor GitHub. Do not push to the GitHub repo directly.
 
+```mermaid
+flowchart LR
+  W["working repo<br/>norman-pantry/<br/>(you edit workflows here)"]
+  L[("ledger (bare repo)<br/>~/.local/share/norman/.../norman-pantry.git")]
+  G[("GitHub repo<br/>you/norman-pantry")]
+  S["norman server"]
+  W -- "git push origin<br/>(checked by norman)" --> L
+  L -- "relays main and norman's records" --> G
+  S -- "reads workflows,<br/>commits issues, events and step results" --> L
+  G -. "git clone + norman init<br/>on another machine" .-> W
+```
+
 On another machine, clone the GitHub repo and run `norman init` in it. The ledger starts from what is on GitHub. To add or change the GitHub copy later, use `norman mirror set <url>`, and check it with `norman mirror`.
 
-Point norman at your Herdr session (the default is `default`).
+`norman init` also records the ledger path in `~/.config/norman/config.yaml`, but only when no ledger is set there yet. If the config already points to another ledger, it is left unchanged and the other commands keep using that one. To use the new ledger, pass `--ledger`, set `NORMAN_LEDGER`, or edit `ledger:` yourself. If your Herdr session is not named `default`, set it there too.
 
 ```yaml
 # ~/.config/norman/config.yaml
-ledger: /Users/you/ledger.git
+ledger: /Users/you/.local/share/norman/github.com/you/norman-pantry.git   # written by norman init
 herdr:
-  session: default
+  session: work
 ```
 
 Trust norman's state directory in Claude Code once, so workers do not stop at the workspace trust prompt. Start `claude` in `~/.local/state/norman/<hash>/` (created by the first run) and choose "Yes, I trust this folder". Do the same once for each target repo. If a worker still stops at a trust prompt, norman turns it into a question that tells you what to choose.
@@ -70,8 +82,8 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 | `norman init` | Set up the current git repo as the place to edit a new ledger |
 | `norman mirror` / `norman mirror set <url>` / `norman mirror unset` | Show, set or remove where `main` is relayed to, such as a GitHub repo |
 | `norman new <workflow> [subject] [body]` | File an issue (`--param k=v` to pass parameters) |
-| `norman ls` / `norman show <id>` | List issues, or show an issue and its history (`--json`) |
-| `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes |
+| `norman ls` / `norman show <id>` | List issues (`--all` to include done and canceled ones), or show an issue and its history (`--json`) |
+| `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes, and print it. Returns with nothing after `wait.idle_return`. Does not start the server (`--json`, `--known <id>` to skip items already shown) |
 | `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question |
 | `norman stop <id>` | Cancel a job. Its panes and worktrees are kept |
@@ -165,6 +177,16 @@ $ norman new until "Fix the flaky tests" --param until=2026-12-10T18:00:00+09:00
 
 The workflow's clock reads the commit time of the last step it has passed, so `new Date()` after a step is close to the real time and stays the same on every replay. The deadline is checked between steps, so a step that starts before it runs to its end. Keep `timeout` short to limit the overrun, and mind `limits.steps_per_job` (100 by default) for long loops.
 
+To work on a repo, give the worker a worktree of its own.
+
+```ts
+const wt = w.worktree({ branch: "fix-flaky-tests" });
+if (!wt.claimed) return;
+w.agent({ label: "fix", cwd: wt.path, prompt: w.request });
+```
+
+`w.worktree()` adds a git worktree at `.worktrees/<branch>` of the repo in the subject (or `repo`), which ghq finds or clones. Pass `existing: true` to check out a branch that already exists. A branch is held by one job at a time: when another job holds it, `claimed` is false and `path` is empty. The worktree is removed when the job is done, and kept when it is stopped or fails.
+
 The workflow's JavaScript has no access to the outside world (no `fetch`, timers, files or environment). Everything that touches the world goes through a step, and every step is recorded in the ledger, so a job can be replayed after a restart. Run `norman types` to get `norman.d.ts`, the typed SDK, in the ledger.
 
 ## Skills for Claude Code
@@ -185,7 +207,26 @@ $ gh skill install k1LoW/norman --all
 
 ## Configuration
 
-`~/.config/norman/config.yaml` holds the ledger path, the Herdr session, limits and default timeouts. The ledger is chosen from `--ledger`, then `NORMAN_LEDGER`, then the config file. Set `NORMAN_DEBUG` to log Herdr events. If you want notifications to show, enable toast delivery under `[ui.toast]` in your Herdr config. norman warns once in its log when Herdr does not show them.
+`~/.config/norman/config.yaml` holds the ledger path, the Herdr session, limits and default timeouts. Every key is optional. These are the defaults.
+
+```yaml
+ledger: ""             # written by norman init
+herdr:
+  session: default
+limits:
+  concurrency: 2       # workers running at once
+  steps_per_job: 100
+  issue_depth: 3       # limit on an issue's parent chain; norman new does not set a parent yet, so it has no effect today
+timeouts:
+  agent: 60m           # w.agent() without timeout
+  command: 30m         # w.command() without timeout
+  poll: 7d             # server-side fallback only; w.poll() requires timeout
+  no_result: 10m       # how long a worker may sit idle without a valid result before you are asked
+wait:
+  idle_return: 10m     # how long norman wait blocks before returning with nothing
+```
+
+Durations take Go units plus `d` for days. The ledger is chosen from `--ledger`, then `NORMAN_LEDGER`, then the config file. Set `NORMAN_DEBUG` to log Herdr events. If you want notifications to show, enable toast delivery under `[ui.toast]` in your Herdr config. norman warns once in its log when Herdr does not show them.
 
 ## License
 
