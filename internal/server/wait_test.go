@@ -11,7 +11,7 @@ import (
 
 func (e *env) waitItems(since time.Time, kind, issue string) []ops.WaitItem {
 	e.t.Helper()
-	items, err := ops.HumanItems(e.ctx, e.l, since)
+	items, err := ops.HumanItems(e.ctx, e.l, since, nil)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -38,8 +38,8 @@ export default function (w: Workflow) {
 	}
 	e.passes(4)
 	first := e.waitItems(time.Now(), "failed", is.ID)
-	if len(first) != 1 {
-		t.Fatalf("want one failed item, got %v", first)
+	if len(first) != 1 || first[0].ID == is.ID {
+		t.Fatalf("want one failed item named by its event, got %v", first)
 	}
 	known := []string{first[0].ID}
 	if err := ops.Retry(e.ctx, e.l, is.ID); err != nil {
@@ -72,6 +72,9 @@ export default function (w: Workflow) {
 	later := e.waitItems(time.Now(), "external", id)
 	if len(first) != 1 || len(later) != 1 || first[0].ID != later[0].ID {
 		t.Fatalf("an external wait must keep its id while it polls: %v then %v", first, later)
+	}
+	if first[0].ID == id {
+		t.Fatalf("an external item's id must name the step that started the wait, not the issue: %s", first[0].ID)
 	}
 }
 

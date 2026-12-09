@@ -23,10 +23,19 @@ type WaitItem struct {
 	Options  []string `json:"options,omitempty"`
 }
 
+// ItemCache keeps each issue's items by the commit they were read at, so a wait that polls
+// every two seconds reads an issue's history again only when the issue has moved.
+type ItemCache map[string]cachedItems
+
+type cachedItems struct {
+	head  string
+	items []WaitItem
+}
+
 // HumanItems lists what needs a human, which is open questions, failed and external jobs, and jobs
 // done at or after since. Each id names one occurrence, so an id the desk already knows never
-// hides what the same job does next, such as failing again after a retry.
-func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time) ([]WaitItem, error) {
+// hides what the same job does next, such as failing again after a retry. cache may be nil.
+func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time, cache ItemCache) ([]WaitItem, error) {
 	issues, err := l.ListIssues(ctx)
 	if err != nil {
 		return nil, err
@@ -35,32 +44,21 @@ func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time) ([]WaitI
 	var items []WaitItem
 	for _, is := range issues {
 		byID[is.ID] = is
-		base := WaitItem{Issue: is.ID, Short: ledger.ShortID(is.ID), Workflow: is.Workflow, Subject: is.Subject}
-		switch is.State {
-		case ledger.StateWaiting:
-			v, err := job.Load(ctx, l, is.ID)
-			if err != nil {
-				continue
-			}
-			for _, q := range v.OpenQuestions() {
-				it := base
-				it.ID, it.Kind, it.QID, it.Question, it.Options = is.ID+"/"+q.QID, "question", q.QID, q.Question.Question, q.Options
-				items = append(items, it)
-			}
-		case ledger.StateFailed, ledger.StateExternal:
-			v, err := job.Load(ctx, l, is.ID)
-			if err != nil {
-				continue
-			}
-			it := base
-			it.ID, it.Kind = is.ID, is.State
-			// Without the event the item still has to reach the human, so it falls back to the
-			// issue ID rather than being dropped.
-			if ev := enteringEvent(v); ev != "" {
-				it.ID = is.ID + "@" + ev
-			}
-			items = append(items, it)
+		if is.State != ledger.StateWaiting && is.State != ledger.StateFailed && is.State != ledger.StateExternal {
+			continue
 		}
+		_, head, err := l.Head(ctx, is.ID)
+		if err == nil && cache != nil {
+			if c, ok := cache[is.ID]; ok && c.head == head {
+				items = append(items, c.items...)
+				continue
+			}
+		}
+		its := issueItems(ctx, l, is)
+		if err == nil && cache != nil {
+			cache[is.ID] = cachedItems{head: head, items: its}
+		}
+		items = append(items, its...)
 	}
 	dones, err := l.EventsSince(ctx, ledger.EvIssueDone, since)
 	if err != nil {
@@ -74,6 +72,33 @@ func HumanItems(ctx context.Context, l *ledger.Ledger, since time.Time) ([]WaitI
 		items = append(items, it)
 	}
 	return items, nil
+}
+
+func issueItems(ctx context.Context, l *ledger.Ledger, is *ledger.Issue) []WaitItem {
+	base := WaitItem{Issue: is.ID, Short: ledger.ShortID(is.ID), Workflow: is.Workflow, Subject: is.Subject}
+	v, err := job.Load(ctx, l, is.ID)
+	if is.State == ledger.StateWaiting {
+		if err != nil {
+			return nil
+		}
+		var out []WaitItem
+		for _, q := range v.OpenQuestions() {
+			it := base
+			it.ID, it.Kind, it.QID, it.Question, it.Options = is.ID+"/"+q.QID, "question", q.QID, q.Question.Question, q.Options
+			out = append(out, it)
+		}
+		return out
+	}
+	it := base
+	it.ID, it.Kind = is.ID, is.State
+	// Without the event the item still has to reach the human, so it falls back to the issue ID
+	// rather than being dropped.
+	if err == nil {
+		if ev := enteringEvent(v); ev != "" {
+			it.ID = is.ID + "@" + ev
+		}
+	}
+	return []WaitItem{it}
 }
 
 // enteringEvent returns the id of the event that put the job in its current failed or external

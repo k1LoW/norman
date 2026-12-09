@@ -143,8 +143,9 @@ func newWaitCmd() *cobra.Command {
 			}
 			t := time.NewTicker(2 * time.Second)
 			defer t.Stop()
+			cache := ops.ItemCache{}
 			for {
-				items, err := ops.HumanItems(ctx, app.Ledger, since)
+				items, err := ops.HumanItems(ctx, app.Ledger, since, cache)
 				if err != nil && ctx.Err() == nil {
 					return err
 				}
@@ -170,7 +171,7 @@ func newWaitCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "output JSON")
 	cmd.Flags().StringSliceVar(&known, "known", nil, "item ids already shown (repeatable)")
-	cmd.Flags().StringVar(&sinceFlag, "since", "", "report jobs done at or after this time (RFC 3339, default: now)")
+	cmd.Flags().StringVar(&sinceFlag, "since", "", "report jobs done at or after this time (RFC 3339, now by default)")
 	return cmd
 }
 

@@ -32,6 +32,8 @@ This skill builds on the `norman-new` skill, which holds the commands, how to re
 
 If `norman wait` fails, check `norman server status` and tell the user before waiting again.
 
+In the commands below, `<id>` is the item's `issue` or `short`, not its `id`.
+
 | `kind` | What to do |
 |---|---|
 | `question` | Read the question, its options, the recommended option and the reason from `norman show <id> --json`. Ask the user with `AskUserQuestion`, keeping the options in order and marking the recommended one. When there are fewer than 2 options or more than 4, ask in plain text instead. Record the answer with `norman answer <id> <qid> <option number or text>`. The user's choice is the approval. The job resumes once its last open question is answered |
