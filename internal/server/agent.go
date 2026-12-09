@@ -51,16 +51,17 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	ag, alive := s.paneAlive(ctx, pane)
 	over, _ := s.overTime(a)
 	ending := endingStarted(a)
-	if over && !ending && v.Issue.State != ledger.StateWaiting && alive && ag.Kind != "" && (ag.Status == herdr.StatusIdle || ag.Status == herdr.StatusDone) {
+	leftToHuman := v.Issue.State == ledger.StateWaiting || v.PendingAnswerDelivery(st)
+	if over && !ending && !leftToHuman && alive && ag.Kind != "" && (ag.Status == herdr.StatusIdle || ag.Status == herdr.StatusDone) {
 		// The step may have finished in time and only been judged late, after a server stop. A
-		// waiting issue is left to the waiting branches below, which already took its result.
+		// waiting issue or an answer not yet delivered is left to the branches below: the result
+		// was already taken, and the answer (also "stop") must reach claude first.
 		if res, ok := s.resultInTime(a); ok {
 			return s.handleResult(ctx, a, res)
 		}
 	}
 	// A wait for a human made from a result taken that way is left to the human, and the answer
 	// is delivered.
-	leftToHuman := v.Issue.State == ledger.StateWaiting || v.PendingAnswerDelivery(st)
 	if (over && (ending || !leftToHuman)) || (alive && ag.Kind == "" && s.starting(st, ag)) {
 		// A step past its timeout is ended before anything else is judged: a claude gone on
 		// purpose is not resumed, and its exit question is not turned into a human's question,
