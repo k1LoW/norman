@@ -138,6 +138,70 @@ func TestSetUpEmptyRepoStartsFromALedgerOnOrigin(t *testing.T) {
 	}
 }
 
+func TestSetUpRelaysWherePushesWentAndLeavesNoOtherURL(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	fetchFrom, pushTo, extra := bare(t), bare(t), bare(t)
+	work := t.TempDir()
+	git(t, work, "init", "--quiet")
+	git(t, work, "remote", "add", "origin", fetchFrom)
+	git(t, work, "remote", "set-url", "--add", "origin", extra)
+	git(t, work, "remote", "set-url", "--push", "origin", pushTo)
+	lp := filepath.Join(t.TempDir(), "pantry.git")
+
+	res, err := SetUp(ctx, work, lp, trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Mirror != pushTo || res.MirrorErr != nil {
+		t.Fatalf("mirror %q (%v), want the push URL %q", res.Mirror, res.MirrorErr, pushTo)
+	}
+	if got := git(t, work, "config", "--get-all", "remote.origin.url"); got != lp {
+		t.Fatalf("origin urls %q, want only the ledger", got)
+	}
+	if got := git(t, work, "remote", "get-url", "--push", "--all", "origin"); got != lp {
+		t.Fatalf("origin push urls %q, want only the ledger", got)
+	}
+}
+
+func TestSetUpStoresARelativeOriginAsAnAbsolutePath(t *testing.T) {
+	isolate(t)
+	ctx := context.Background()
+	root, err := filepath.EvalSymlinks(t.TempDir()) // git reports the work tree with symlinks resolved
+	if err != nil {
+		t.Fatal(err)
+	}
+	git(t, root, "init", "--quiet", "--bare", "backup.git")
+	work := filepath.Join(root, "pantry")
+	git(t, root, "init", "--quiet", work)
+	git(t, work, "remote", "add", "origin", "../backup.git")
+
+	res, err := SetUp(ctx, work, filepath.Join(t.TempDir(), "pantry.git"), trueExe(t), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(root, "backup.git")
+	if res.Mirror != want || res.MirrorErr != nil {
+		t.Fatalf("mirror %q (%v), want %q", res.Mirror, res.MirrorErr, want)
+	}
+}
+
+func TestLocalURL(t *testing.T) {
+	for url, want := range map[string]string{
+		"../backup.git":                 "/work/backup.git",
+		"backup.git":                    "/work/pantry/backup.git",
+		"/srv/backup.git":               "/srv/backup.git",
+		"git@github.com:you/pantry.git": "git@github.com:you/pantry.git",
+		"https://github.com/you/pantry": "https://github.com/you/pantry",
+		"file:///srv/backup.git":        "file:///srv/backup.git",
+		"":                              "",
+	} {
+		if got := LocalURL(url, "/work/pantry"); got != want {
+			t.Errorf("%q: got %q, want %q", url, got, want)
+		}
+	}
+}
+
 func TestSetUpRefusesARepoThatIsNotALedger(t *testing.T) {
 	isolate(t)
 	ctx := context.Background()

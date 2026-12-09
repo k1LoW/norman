@@ -45,8 +45,20 @@ func SetUp(ctx context.Context, dir, ledgerPath, normanExe string, now time.Time
 	if err != nil {
 		origin = ""
 	}
-	if origin != "" && isLedger(origin) {
-		return nil, fmt.Errorf("origin of %s is already the ledger %s", work, origin)
+	// The relay takes over pushing, so it goes where pushes went, which is the push URL when
+	// fetch and push differ (such as fetching over HTTPS and pushing over SSH).
+	pushTo := ""
+	if origin != "" {
+		origin = LocalURL(origin, work)
+		if pushTo, err = gitOut(ctx, work, "remote", "get-url", "--push", "origin"); err != nil {
+			pushTo = origin
+		}
+		pushTo = LocalURL(pushTo, work)
+	}
+	for _, u := range []string{origin, pushTo} {
+		if u != "" && isLedger(u) {
+			return nil, fmt.Errorf("origin of %s is already the ledger %s", work, u)
+		}
 	}
 
 	head, err := gitOut(ctx, work, "rev-parse", "--verify", "--quiet", "HEAD")
@@ -100,9 +112,9 @@ func SetUp(ctx context.Context, dir, ledgerPath, normanExe string, now time.Time
 	if origin == "" {
 		_, err = gitOut(ctx, work, "remote", "add", "origin", abs)
 	} else {
-		_, err = gitOut(ctx, work, "remote", "set-url", "origin", abs)
-		// Push URLs would keep sending pushes past the ledger, which git continues to do even
-		// when the ledger rejects them.
+		// Every other URL of origin would keep sending pushes past the ledger, which git
+		// continues to do even when the ledger rejects them. set-url changes only the first.
+		_, err = gitOut(ctx, work, "config", "--replace-all", "remote.origin.url", abs)
 		_, _ = gitOut(ctx, work, "config", "--unset-all", "remote.origin.pushurl")
 	}
 	if err != nil {
@@ -120,11 +132,11 @@ func SetUp(ctx context.Context, dir, ledgerPath, normanExe string, now time.Time
 		return nil, err
 	}
 
-	if origin != "" {
-		if err := l.SetMirror(ctx, origin); err != nil {
+	if pushTo != "" {
+		if err := l.SetMirror(ctx, pushTo); err != nil {
 			return nil, err
 		}
-		res.Mirror = origin
+		res.Mirror = pushTo
 		res.MirrorErr = l.PushMirror(ctx)
 	}
 	return res, nil
@@ -175,6 +187,19 @@ func splitRemoteURL(url string) (host, owner, repo string, ok bool) {
 		return "", "", "", false
 	}
 	return host, parts[len(parts)-2], parts[len(parts)-1], true
+}
+
+// LocalURL makes a relative local path absolute against base, because the ledger uses the URL
+// from its own directory and the server from wherever it started. URLs with a scheme, scp-like
+// host:path URLs and absolute paths are returned as they are.
+func LocalURL(url, base string) string {
+	if url == "" || filepath.IsAbs(url) || strings.Contains(url, "://") {
+		return url
+	}
+	if i := strings.Index(url, ":"); i > 0 && !strings.Contains(url[:i], "/") {
+		return url
+	}
+	return filepath.Join(base, url)
 }
 
 // TopLevel returns the top directory of the git working tree that contains dir.

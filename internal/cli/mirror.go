@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/k1LoW/norman/internal/ledger"
+	"github.com/k1LoW/norman/internal/ops"
 	"github.com/spf13/cobra"
 )
 
@@ -54,11 +56,16 @@ accepted. The mirror is a copy: push to the ledger (origin of your clone), not t
 				if err != nil {
 					return err
 				}
-				if err := l.SetMirror(ctx, args[0]); err != nil {
+				wd, err := os.Getwd()
+				if err != nil {
+					return err
+				}
+				url := ops.LocalURL(args[0], wd)
+				if err := l.SetMirror(ctx, url); err != nil {
 					return err
 				}
 				out := cmd.OutOrStdout()
-				fmt.Fprintf(out, "main is relayed to %s\n", args[0])
+				fmt.Fprintf(out, "main is relayed to %s\n", url)
 				if err := l.PushMirror(ctx); err != nil {
 					fmt.Fprintf(out, "the first push failed (%v); the server retries\n", err)
 				}
