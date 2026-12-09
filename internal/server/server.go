@@ -51,6 +51,7 @@ type Server struct {
 	seenWorking    map[string]bool      // attempt -> observed working after delivery
 	interrupted    map[string]time.Time // attempt -> when esc was sent on timeout
 	background     map[string]string    // attempt -> the background work last logged as awaited
+	exiting        map[string]time.Time // attempt -> when claude was told to exit on timeout
 	restarting     map[string]bool      // pane -> norman is restarting claude in it
 	subscribed     map[string]bool      // pane -> status subscription running
 	notified       map[string]bool
@@ -71,6 +72,7 @@ func New(l *ledger.Ledger, cfg *config.Config, stateDir, exe string, h herdr.Her
 		Tick: 10 * time.Second, Grace: 20 * time.Second, NoResult: time.Duration(cfg.Timeouts.NoResult),
 		idleSince:  map[string]time.Time{},
 		background: map[string]string{},
+		exiting:    map[string]time.Time{},
 		wake:       make(chan struct{}, 1),
 		pollLast:   map[string]time.Time{}, seenWorking: map[string]bool{}, interrupted: map[string]time.Time{},
 		restarting: map[string]bool{}, subscribed: map[string]bool{}, notified: map[string]bool{},

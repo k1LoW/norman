@@ -49,7 +49,11 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		return false, s.launch(ctx, a, false)
 	}
 	ag, alive := s.paneAlive(ctx, pane)
-	if alive && ag.Kind == "" && s.starting(st, ag) {
+	s.mu.Lock()
+	_, exiting := s.exiting[st.Attempt]
+	s.mu.Unlock()
+	if exiting || (alive && ag.Kind == "" && s.starting(st, ag)) {
+		// A claude ended on timeout is gone on purpose, not to be resumed.
 		return s.checkAgentTimeout(ctx, a, pane)
 	}
 	if !alive || ag.Kind == "" {
@@ -656,9 +660,45 @@ func (s *Server) checkAgentTimeout(ctx context.Context, a *agentCtx, pane string
 	if now.Sub(at) < 3*time.Second {
 		return false, nil
 	}
-	_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c"})
+	s.mu.Lock()
+	exitAt, exiting := s.exiting[a.st.Attempt]
+	if !exiting {
+		s.exiting[a.st.Attempt] = now
+	}
+	s.mu.Unlock()
+	if !exiting {
+		// claude is ended, not just interrupted. Work it left running (a background command, a
+		// Monitor, a subagent or a cron) lives in its process and would report into whatever next
+		// uses the session. The background record cannot be trusted to be empty here, because
+		// the Stop hook does not run on an interrupt. A later step resumes the session afresh.
+		_ = s.H.SendKeys(ctx, pane, []string{"ctrl+c", "ctrl+c"})
+		time.AfterFunc(time.Second, s.Wake)
+		return false, nil
+	}
+	if ag, alive := s.paneAlive(ctx, pane); alive && ag.Kind != "" {
+		if now.Sub(exitAt) < claudeExitWait {
+			// With background work running, claude asks before it exits. Its first choice,
+			// already selected, stops the work too; the second would leave it running.
+			if ag.Status == herdr.StatusBlocked {
+				if screen, _ := s.H.ReadAgent(ctx, pane, 40); strings.Contains(screen, exitAndStopTasks) {
+					_ = s.H.SendKeys(ctx, pane, []string{"enter"})
+				}
+			}
+			time.AfterFunc(time.Second, s.Wake)
+			return false, nil
+		}
+		// Closing the pane ends claude and everything it started, at the cost of its screen.
+		_ = s.H.ClosePane(ctx, pane)
+	}
 	return true, s.finishAgent(ctx, a, "failed", nil, "timed out after "+limit.String())
 }
+
+// claudeExitWait is how long a timed-out claude has to exit before its pane is closed.
+const claudeExitWait = 10 * time.Second
+
+// exitAndStopTasks is the choice Claude Code (2.1.334) offers first when it is told to exit with
+// background work running.
+const exitAndStopTasks = "Exit and stop tasks"
 
 // writeSettings generates the session's settings, factory.json at rev plus the hooks and the
 // Edit/Read permissions for this job's directories.
