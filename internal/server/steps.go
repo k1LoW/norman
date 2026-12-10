@@ -724,7 +724,7 @@ func largestPane(layout []herdr.PaneRect, live []string) (string, herdr.SplitDir
 	}
 	ps, pl := balance(pref)
 	as, al := balance(alt)
-	if 2*ps < pl && as*pl > ps*al {
+	if 2*ps < pl && 2*as >= al {
 		return target.PaneID, alt
 	}
 	return target.PaneID, pref
