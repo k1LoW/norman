@@ -1553,6 +1553,21 @@ func TestSlashCommandIsTypedOnceWhenThePromptIsRejected(t *testing.T) {
 	}
 }
 
+func TestSlashCommandLeftInTheInputIsNotDoubled(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": slashAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }
+	// norman stopped after typing the command line and before submitting the rest.
+	e.fake.OnStart = func(p *herdr.FakePane, _ []string) { p.Typed = "/probe:run go " }
+	ps := e.recordPrompts()
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateDone || len(*ps) != 1 || strings.Count((*ps)[0], "/probe:run") != 1 {
+		e.dump(id)
+		t.Fatalf("the command reaches claude once: %s %q", e.state_(id), *ps)
+	}
+}
+
 func TestSplitCommand(t *testing.T) {
 	tests := []struct {
 		text, cmd, rest string

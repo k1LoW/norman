@@ -449,16 +449,17 @@ func (s *Server) sendPrompt(ctx context.Context, a *agentCtx, pane, text, kind s
 		if !ok || !ag.InteractiveReady {
 			return nil // judged on the next pass from the agent state
 		}
+		// A command line typed by an earlier pass whose prompt was rejected, or before norman
+		// stopped, is still in the input, and typing again would double it.
+		if err := s.H.SendKeys(ctx, pane, []string{"ctrl+u"}); err != nil {
+			return err
+		}
 		if err := s.H.SendText(ctx, pane, cmd+" "); err != nil {
 			return err
 		}
 		text = rest
 	}
 	if err := s.H.Prompt(ctx, pane, text); err != nil {
-		if typed {
-			// A rejected prompt leaves the command line in the input, and the next pass types it again.
-			_ = s.H.SendKeys(ctx, pane, []string{"ctrl+u"})
-		}
 		var ae *herdr.APIError
 		if errors.As(err, &ae) && (ae.Code == "agent_blocked" || ae.Code == "agent_not_ready") {
 			return nil // judged on the next pass from the agent state
