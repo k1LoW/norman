@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -2882,5 +2883,130 @@ func TestCleanPrunesAWorktreeDeletedByHand(t *testing.T) {
 	}
 	if out, err := exec.Command("git", "-C", repo, "worktree", "add", wt.Path, "b").CombinedOutput(); err != nil {
 		t.Fatalf("the branch must be free to check out at the same path again: %v %s", err, out)
+	}
+}
+
+func TestLargestPane(t *testing.T) {
+	tests := []struct {
+		name     string
+		layout   []herdr.PaneRect
+		live     []string
+		wantPane string
+		wantDir  herdr.SplitDirection
+	}{
+		{
+			name:     "a wide tab is split side by side",
+			layout:   []herdr.PaneRect{{PaneID: "a", Width: 161, Height: 52}},
+			live:     []string{"a"},
+			wantPane: "a",
+			wantDir:  herdr.SplitRight,
+		},
+		{
+			name:     "a tall pane is split top and bottom",
+			layout:   []herdr.PaneRect{{PaneID: "a", Width: 81, Height: 52}, {PaneID: "b", X: 81, Width: 80, Height: 52}},
+			live:     []string{"a", "b"},
+			wantPane: "a",
+			wantDir:  herdr.SplitDown,
+		},
+		{
+			name: "the largest pane is split",
+			layout: []herdr.PaneRect{
+				{PaneID: "a", Width: 81, Height: 26}, {PaneID: "c", Y: 26, Width: 81, Height: 26},
+				{PaneID: "b", X: 81, Width: 80, Height: 52},
+			},
+			live:     []string{"a", "b", "c"},
+			wantPane: "b",
+			wantDir:  herdr.SplitDown,
+		},
+		{
+			name:     "a pane of another job is never split",
+			layout:   []herdr.PaneRect{{PaneID: "a", Width: 40, Height: 52}, {PaneID: "x", X: 40, Width: 121, Height: 52}},
+			live:     []string{"a"},
+			wantPane: "a",
+			wantDir:  herdr.SplitDown,
+		},
+		{
+			name:     "a layout without the job's panes falls back to the first one",
+			layout:   []herdr.PaneRect{{PaneID: "x", Width: 161, Height: 52}},
+			live:     []string{"a", "b"},
+			wantPane: "a",
+			wantDir:  herdr.SplitRight,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pane, dir := largestPane(tt.layout, tt.live)
+			if pane != tt.wantPane || dir != tt.wantDir {
+				t.Errorf("largestPane() = %s %s, want %s %s", pane, dir, tt.wantPane, tt.wantDir)
+			}
+		})
+	}
+}
+
+func TestJobPanesStayBalanced(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.agent({ label: "a", prompt: "a" });
+  w.agent({ label: "b", prompt: "b" });
+  w.agent({ label: "c", prompt: "c" });
+  w.agent({ label: "d", prompt: "d" });
+}`})
+	var sizes []string
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 4 {
+			// The job's tab is closed once the job is done, so the layout is taken while the
+			// last pane works.
+			var rects []herdr.PaneRect
+			for _, p := range e.fake.Panes {
+				rects = append(rects, p.Rect)
+			}
+			slices.SortFunc(rects, func(a, b herdr.PaneRect) int {
+				if a.X != b.X {
+					return a.X - b.X
+				}
+				return a.Y - b.Y
+			})
+			for _, r := range rects {
+				sizes = append(sizes, fmt.Sprintf("%d,%d %dx%d", r.X, r.Y, r.Width, r.Height))
+			}
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("one", "")
+	e.passes(20)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	want := []string{"0,0 81x26", "0,26 81x26", "81,0 80x26", "81,26 80x26"}
+	if !slices.Equal(sizes, want) {
+		t.Fatalf("want a 2x2 grid %v, got %v (calls %v)", want, sizes, e.fake.Calls)
+	}
+}
+
+func TestJobPaneSplitsWithoutALayout(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.agent({ label: "a", prompt: "a" });
+  w.agent({ label: "b", prompt: "b" });
+}`})
+	e.reply = func(dir, prompt string) any {
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	e.fake.LayoutErr = errors.New("layout unavailable")
+	id := e.file("one", "")
+	e.passes(10)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if !slices.ContainsFunc(e.fake.Calls, func(c string) bool { return strings.HasPrefix(c, "pane.split ") && strings.HasSuffix(c, " right") }) {
+		t.Fatalf("want a split to the right, got %v", e.fake.Calls)
 	}
 }

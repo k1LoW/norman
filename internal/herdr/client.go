@@ -91,17 +91,41 @@ func (c *Client) CreateTab(ctx context.Context, workspaceID, label, cwd string, 
 	return r.Tab.TabID, r.RootPane.PaneID, err
 }
 
-func (c *Client) SplitPane(ctx context.Context, target, cwd string, env map[string]string) (string, error) {
-	c.logCLI(fmt.Sprintf("herdr pane split %s --direction right --cwd %q --no-focus", target, cwd))
+func (c *Client) SplitPane(ctx context.Context, target string, dir SplitDirection, cwd string, env map[string]string) (string, error) {
+	c.logCLI(fmt.Sprintf("herdr pane split %s --direction %s --ratio 0.5 --cwd %q --no-focus", target, dir, cwd))
 	var r struct {
 		Pane paneInfo `json:"pane"`
 	}
-	p := map[string]any{"target_pane_id": target, "direction": "right", "cwd": cwd, "focus": false}
+	p := map[string]any{"target_pane_id": target, "direction": string(dir), "ratio": 0.5, "cwd": cwd, "focus": false}
 	if len(env) > 0 {
 		p["env"] = env
 	}
 	err := c.call(ctx, "pane.split", p, &r)
 	return r.Pane.PaneID, err
+}
+
+func (c *Client) PaneLayout(ctx context.Context, paneID string) ([]PaneRect, error) {
+	var r struct {
+		Layout struct {
+			Panes []struct {
+				PaneID string `json:"pane_id"`
+				Rect   struct {
+					X      int `json:"x"`
+					Y      int `json:"y"`
+					Width  int `json:"width"`
+					Height int `json:"height"`
+				} `json:"rect"`
+			} `json:"panes"`
+		} `json:"layout"`
+	}
+	if err := c.call(ctx, "pane.layout", map[string]any{"pane_id": paneID}, &r); err != nil {
+		return nil, err
+	}
+	out := make([]PaneRect, 0, len(r.Layout.Panes))
+	for _, x := range r.Layout.Panes {
+		out = append(out, PaneRect{PaneID: x.PaneID, X: x.Rect.X, Y: x.Rect.Y, Width: x.Rect.Width, Height: x.Rect.Height})
+	}
+	return out, nil
 }
 
 func isNotFound(err error) bool {

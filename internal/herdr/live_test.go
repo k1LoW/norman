@@ -52,10 +52,15 @@ func TestLiveProbe(t *testing.T) {
 		t.Logf("missing tab ok=%v err=%v", ok, err)
 	}
 
-	p2, err := c.SplitPane(ctx, root, os.TempDir(), nil)
+	p2, err := c.SplitPane(ctx, root, SplitRight, os.TempDir(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	layout, err := c.PaneLayout(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("layout=%+v", layout)
 	panes, err := c.ListPanes(ctx, ws)
 	if err != nil {
 		t.Fatal(err)

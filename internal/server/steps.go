@@ -619,15 +619,20 @@ func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pa
 	_ = os.MkdirAll(cwd, 0o755)
 	if is.Tab != "" {
 		if _, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
+			var live []string
 			for _, p := range is.Panes {
 				if a, ok := s.paneAlive(ctx, p); ok && a.TabID == is.Tab {
-					pane, err = s.H.SplitPane(ctx, p, cwd, nil)
-					if err == nil {
-						_ = s.H.RenamePane(ctx, pane, name)
-						s.subscribePane(ctx, pane)
-					}
-					return pane, "", err
+					live = append(live, p)
 				}
+			}
+			if len(live) > 0 {
+				target, dir := s.splitTarget(ctx, live)
+				pane, err = s.H.SplitPane(ctx, target, dir, cwd, nil)
+				if err == nil {
+					_ = s.H.RenamePane(ctx, pane, name)
+					s.subscribePane(ctx, pane)
+				}
+				return pane, "", err
 			}
 		}
 	}
@@ -650,6 +655,38 @@ func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pa
 	_ = s.H.RenamePane(ctx, pane, name)
 	s.subscribePane(ctx, pane)
 	return pane, tab, nil
+}
+
+// splitTarget picks which of the job's live panes to split, and how, so that the panes of a tab
+// stay about the same size. Without a layout it splits the first one to the right, which is
+// still a working pane, only an unbalanced one.
+func (s *Server) splitTarget(ctx context.Context, live []string) (string, herdr.SplitDirection) {
+	layout, err := s.H.PaneLayout(ctx, live[0])
+	if err != nil {
+		s.Log.Warn("pane layout", "pane", live[0], "err", err)
+		return live[0], herdr.SplitRight
+	}
+	return largestPane(layout, live)
+}
+
+// largestPane returns the live pane with the largest area, the earliest of live on a tie, and
+// the direction that splits it into two halves closest to square. A terminal cell is about twice
+// as tall as it is wide, so a pane is wide when its width is more than twice its height.
+func largestPane(layout []herdr.PaneRect, live []string) (string, herdr.SplitDirection) {
+	target, dir, best := live[0], herdr.SplitRight, -1
+	for _, p := range live {
+		for _, r := range layout {
+			if r.PaneID != p || r.Width*r.Height <= best {
+				continue
+			}
+			target, best = p, r.Width*r.Height
+			dir = herdr.SplitDown
+			if r.Width > 2*r.Height {
+				dir = herdr.SplitRight
+			}
+		}
+	}
+	return target, dir
 }
 
 func (s *Server) factoryWorkspace(ctx context.Context, except string) string {
