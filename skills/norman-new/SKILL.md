@@ -18,7 +18,7 @@ Hand one piece of work to [norman](https://github.com/k1LoW/norman). norman runs
 
    Read the `main.ts` of the workflow that fits (`git --git-dir "$LEDGER" show main:workflows/<name>/main.ts`) to see what it takes from `w.subject`, `w.params` and `w.request`. `adhoc` hands the body to a worker as its prompt, for a request no other workflow covers. If none fits, say so. Writing a workflow is the `norman-workflow-new` skill's job.
 2. **Draft the issue.**
-   - **Subject.** What the job is about, or nothing. A pull request, issue or Discussion as `owner/repo#123` or its URL, a comment as its URL, or any other text such as `ENG-123`. Only one unfinished job may exist per workflow and subject.
+   - **Subject.** What the job is about, or nothing. A pull request, issue or repository Discussion as `owner/repo#123` or its URL, a comment as its URL, or any other text such as `ENG-123` (an organization Discussion URL is kept as given). Only one unfinished job may exist per workflow and subject.
    - **Body.** The request. The worker does not see this conversation, so write it to stand alone. Name the repo, paths and what done looks like.
    - **Params.** `--param k=v`, as the workflow reads them from `w.params`. Values are strings.
 3. **Show the draft and wait for approval.** Show the exact `norman new` command. File it only after the user says yes. Approving one draft does not cover another.

@@ -136,7 +136,7 @@ $ norman new review you/repo#123
 
 The job is in `external` state while it waits for a push, which means it waits on the world outside norman. When the PR is merged or closed, the workflow returns, the job is `done`, and its branch is merged into the ledger's `main`.
 
-A subject is any text. A PR, issue or Discussion URL becomes `owner/repo#123`, and a comment URL keeps its anchor, as in `owner/repo#123/pullrequestreview-456`. Other text such as `ENG-123` is kept as given. Only one unfinished job may exist per workflow and subject. `w.subject` is the normalized subject, `w.subjectRaw` the subject as given, and `w.repo` the `owner/repo` of a GitHub subject.
+A subject is any text. A PR, issue or Discussion URL becomes `owner/repo#123`, and a comment URL keeps its anchor, as in `owner/repo#123/pullrequestreview-456`. Other text such as `ENG-123` is kept as given, and so is an organization Discussion URL, since it names no repository. Only one unfinished job may exist per workflow and subject. `w.subject` is the normalized subject, `w.subjectRaw` the subject as given, and `w.repo` the `owner/repo` of a GitHub subject.
 
 Use `s` from `norman` to declare the outputs a worker must return, and `w.ask()` to ask a human.
 

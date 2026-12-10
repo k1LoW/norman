@@ -239,7 +239,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	}
 	switch req.Op {
 	case "ping":
-		reply(Response{OK: true, Ledger: s.L.Path, PID: os.Getpid()})
+		reply(Response{OK: true, Ledger: s.L.Path, PID: os.Getpid(), IssueFormat: IssueFormat})
 	case "kick":
 		s.Wake()
 		reply(Response{OK: true})

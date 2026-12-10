@@ -23,13 +23,20 @@ type Request struct {
 	Before *time.Time `json:"before,omitempty"`
 }
 
+// IssueFormat counts changes to the issue frontmatter that a server built before them would reject.
+// A ping reports the server's, and Ensure refuses a server whose IssueFormat is older than its own,
+// since that server would skip the issues this binary files.
+const IssueFormat = 1
+
 // Response is the server's one-line JSON reply.
 type Response struct {
-	OK     bool            `json:"ok"`
-	Error  string          `json:"error,omitempty"`
-	Ledger string          `json:"ledger,omitempty"`
-	PID    int             `json:"pid,omitempty"`
-	Data   json.RawMessage `json:"data,omitempty"`
+	OK     bool   `json:"ok"`
+	Error  string `json:"error,omitempty"`
+	Ledger string `json:"ledger,omitempty"`
+	PID    int    `json:"pid,omitempty"`
+	// IssueFormat is set by ping; servers from before it existed leave it 0.
+	IssueFormat int             `json:"issue_format,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
 }
 
 func SocketPath(stateDir string) string { return filepath.Join(stateDir, "norman.sock") }
@@ -93,6 +100,9 @@ func Ensure(ctx context.Context, exe, ledger, stateDir string) error {
 	if resp, err := Ping(ctx, sock); err == nil {
 		if resp.Ledger != ledger {
 			return fmt.Errorf("the server on %s serves %s, not %s", sock, resp.Ledger, ledger)
+		}
+		if resp.IssueFormat < IssueFormat {
+			return fmt.Errorf("the server on %s (pid %d) runs an older norman that cannot read the issues this one files; run `norman server restart`", sock, resp.PID)
 		}
 		return nil
 	}

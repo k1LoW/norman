@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/k1LoW/norman/internal/config"
 	"github.com/k1LoW/norman/internal/gitx"
 	"github.com/k1LoW/norman/internal/herdr"
@@ -330,6 +331,75 @@ func TestCommentSubjectIsItsOwnSubject(t *testing.T) {
 	for id, ref := range refs {
 		if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != "" {
 			t.Fatalf("%s: the subject claim must be released: %q", id, owner)
+		}
+	}
+}
+
+func TestOrgDiscussionIsNotARepository(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/subj/main.ts": subjectEcho})
+	url := "https://github.com/orgs/community/discussions/5#discussioncomment-9"
+	id := e.file("subj", url)
+	e.passes(3)
+	if got := e.state_(id); got != ledger.StateWaiting {
+		e.dump(id)
+		t.Fatalf("want waiting on ask, got %s", got)
+	}
+	if s, raw, repo := e.seenSubject(id); s != url || raw != url || repo != "(undefined)" {
+		t.Fatalf("w.subject %q, w.subjectRaw %q, w.repo %q", s, raw, repo)
+	}
+}
+
+func TestPlainSubjectLeavesSubjectRawOut(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/subj/main.ts": subjectEcho})
+	id := e.file("subj", "o/r#12")
+	is, _, err := e.l.Current(e.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if is.SubjectRaw != "" {
+		t.Fatalf("subject_raw %q must be left out for a subject given normalized", is.SubjectRaw)
+	}
+	e.passes(3)
+	if s, raw, repo := e.seenSubject(id); s != "o/r#12" || raw != "o/r#12" || repo != "o/r" {
+		t.Fatalf("w.subject %q, w.subjectRaw %q, w.repo %q", s, raw, repo)
+	}
+}
+
+func TestPreReceiveRejectsSubjectRawThatIsNotTheSubject(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/subj/main.ts": subjectEcho})
+	for _, tt := range []struct{ subject, raw string }{
+		{"", "https://github.com/o/r/pull/12"},
+		{"o/r#12", "https://github.com/evil/other/pull/9"},
+	} {
+		is := &ledger.Issue{ID: uuid.NewString(), Workflow: "subj", Subject: tt.subject, SubjectRaw: tt.raw, State: ledger.StateQueued, Body: "x\n"}
+		b, err := is.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		old, _ := e.l.Repo.Resolve(e.ctx, ledger.MainRef)
+		head, err := e.l.Commit(e.ctx, ledger.MainRef, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+			tx.Put(ledger.IssuePath(is.ID), b)
+			ev, err := ledger.NewEvent(ledger.EvIssueCreated, is.ID, tt.subject, map[string]any{
+				"request": "x", "workflow": "subj", "subject": tt.subject, "created_by": "human",
+			})
+			if err != nil {
+				return err
+			}
+			tx.SetEvent(ev)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = hooks.PreReceive(e.ctx, e.l.Repo, []hooks.RefUpdate{{Old: old, New: head, Ref: ledger.MainRef}}, func(string) {})
+		if err == nil || !strings.Contains(err.Error(), "subject_raw") {
+			t.Errorf("subject %q, subject_raw %q: want the push rejected, got %v", tt.subject, tt.raw, err)
+		}
+		if err := e.l.Repo.UpdateRef(e.ctx, ledger.MainRef, old, head); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

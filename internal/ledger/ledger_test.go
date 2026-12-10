@@ -306,7 +306,7 @@ func TestFreeFormSubjectRoundTrip(t *testing.T) {
 		"o/r#12/issuecomment-45",
 	} {
 		is := newIssue(t)
-		is.Subject, is.SubjectRaw = s, "raw "+s
+		is.Subject, is.SubjectRaw = s, s
 		if err := is.Validate(); err != nil {
 			t.Errorf("%q: %v", s, err)
 			continue
@@ -339,9 +339,74 @@ func TestSubjectMustBeNormalizedInTheIssueFile(t *testing.T) {
 	// Issues filed before subject_raw existed have none.
 	is.Subject, is.SubjectRaw = "o/r#12", ""
 	b, _ = is.Marshal()
-	b = []byte(strings.Replace(string(b), "subject_raw: null\n", "", 1))
+	if strings.Contains(string(b), "subject_raw") {
+		t.Fatalf("an empty subject_raw must be left out of the file, which older schemas reject:\n%s", b)
+	}
 	if got, err := ParseIssue(b); err != nil || got.Subject != "o/r#12" || got.SubjectRaw != "" {
 		t.Fatalf("%+v %v from\n%s", got, err, b)
+	}
+}
+
+func TestSubjectRawMustNameTheSubject(t *testing.T) {
+	tests := []struct {
+		subject, raw string
+		ok           bool
+	}{
+		{"o/r#12", "https://github.com/o/r/pull/12", true},
+		{"o/r#12/issuecomment-45", "https://github.com/o/r/pull/12#issuecomment-45", true},
+		{"o/r#12", " https://github.com/o/r/pull/12 ", true},
+		{"o/r#12", "", true},
+		{"", "https://github.com/o/r/pull/12", false},
+		{"o/r#12", "https://github.com/evil/other/pull/9", false},
+		{"o/r#12", "https://github.com/o/r/pull/12#issuecomment-45", false},
+		{"o/r#12", "a\nb", false},
+		{"ENG-123", "ENG-124", false},
+	}
+	for _, tt := range tests {
+		is := newIssue(t)
+		is.Subject, is.SubjectRaw = tt.subject, tt.raw
+		b, err := is.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParseIssue(b); (err == nil) != tt.ok {
+			t.Errorf("subject %q, subject_raw %q: got %v, want ok=%v", tt.subject, tt.raw, err, tt.ok)
+		}
+	}
+}
+
+func TestOrgDiscussionIsNotARepoSubject(t *testing.T) {
+	for _, in := range []string{
+		"https://github.com/orgs/acme/discussions/5",
+		"https://github.com/orgs/acme/discussions/5#discussioncomment-67",
+		"https://github.com/ORGS/acme/discussions/5",
+	} {
+		got, err := NormalizeSubject(in)
+		if err != nil || got != in {
+			t.Errorf("%q: got %q %v, want it kept as given", in, got, err)
+		}
+		if _, _, _, ok := SubjectParts(got); ok {
+			t.Errorf("%q: %q must not be a GitHub subject", in, got)
+		}
+	}
+	if _, _, _, ok := SubjectParts("orgs/acme#5"); ok {
+		t.Error("orgs/acme#5 must not be a GitHub subject")
+	}
+}
+
+func TestSubjectClaimRefsDoNotCollide(t *testing.T) {
+	l := newLedger(t)
+	ctx := context.Background()
+	hashed, _ := SubjectClaimRef("review", "ENG-123")
+	shadow := strings.TrimPrefix(hashed, ClaimsPrefix+"subjects/review/") + "#1"
+	for i, s := range []string{"ENG-123", shadow, "_x/r#1", ".o/r#1", "o/r.lock#1", "o/..#1", "o/r.#1", "release/v1.lock#2"} {
+		ref, ok := SubjectClaimRef("review", s)
+		if !ok {
+			t.Fatalf("%q: no claim ref", s)
+		}
+		if ok, err := l.Claim(ctx, ref, fmt.Sprintf("job-%d", i)); !ok || err != nil {
+			t.Errorf("%q: claiming %s: %v %v", s, ref, ok, err)
+		}
 	}
 }
 

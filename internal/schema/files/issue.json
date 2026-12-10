@@ -9,7 +9,7 @@
     "workflow": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
     "workflow_rev": {"type": ["string", "null"]},
     "subject": {"type": ["string", "null"], "pattern": "^\\P{Cc}*$"},
-    "subject_raw": {"type": ["string", "null"]},
+    "subject_raw": {"type": ["string", "null"], "pattern": "^\\P{Cc}*$"},
     "params": {"type": ["object", "null"]},
     "state": {"enum": ["proposed", "queued", "running", "waiting", "external", "done", "failed", "canceled"]},
     "parent": {"type": ["string", "null"]},

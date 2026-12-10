@@ -75,6 +75,11 @@ func (is *Issue) Marshal() ([]byte, error) {
 	fm := make(yaml.MapSlice, 0, len(keyOrder))
 	for _, k := range keyOrder {
 		v := m[k]
+		// The schema of a norman built before subject_raw rejects the key even as null, and such
+		// a server may still be reading the ledger.
+		if k == "subject_raw" && is.SubjectRaw == "" {
+			continue
+		}
 		switch k {
 		case "subject", "subject_raw":
 			// A subject is free text, and go-yaml writes some text plain that it cannot read
@@ -195,6 +200,16 @@ func ParseIssue(b []byte) (*Issue, error) {
 	if n != is.Subject {
 		return nil, fmt.Errorf("subject %q is not normalized; write %q", is.Subject, n)
 	}
+	// Workflows hand subject_raw to agents, so it must name the target the claim covers.
+	if is.SubjectRaw != "" {
+		n, err := NormalizeSubject(is.SubjectRaw)
+		if err != nil {
+			return nil, fmt.Errorf("subject_raw: %w", err)
+		}
+		if n != is.Subject {
+			return nil, fmt.Errorf("subject_raw %q normalizes to %q, not to the subject %q", is.SubjectRaw, n, is.Subject)
+		}
+	}
 	is.Body = body
 	return &is, nil
 }
@@ -218,11 +233,19 @@ func DonePath(id string, t time.Time) string {
 // a Discussion comment, so that each comment is a subject of its own.
 const commentAnchor = `(?:pullrequestreview-|discussion_r|issuecomment-|discussioncomment-)[0-9]+`
 
+// ownerPart starts with a letter or digit as GitHub owners do, which leaves names such as _hash
+// free for refs of other subjects.
+const ownerPart = `([A-Za-z0-9][A-Za-z0-9_.-]*)`
+
 var (
-	subjectRe       = regexp.MustCompile(`^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)(?:/` + commentAnchor + `)?$`)
-	subjectURLRe    = regexp.MustCompile(`^https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues|discussions)/([0-9]+)(?:/[^?#]*)?(?:\?[^#]*)?(?:#(.*))?$`)
+	subjectRe       = regexp.MustCompile(`^` + ownerPart + `/([A-Za-z0-9_.-]+)#([0-9]+)(?:/` + commentAnchor + `)?$`)
+	subjectURLRe    = regexp.MustCompile(`^https?://[^/]+/` + ownerPart + `/([A-Za-z0-9_.-]+)/(?:pull|issues|discussions)/([0-9]+)(?:/[^?#]*)?(?:\?[^#]*)?(?:#(.*))?$`)
 	commentAnchorRe = regexp.MustCompile(`^` + commentAnchor + `$`)
 )
+
+// isRepoOwner rejects "orgs", which GitHub reserves for organization pages such as
+// /orgs/<org>/discussions/N, where the second part is an organization and not a repository.
+func isRepoOwner(owner string) bool { return !strings.EqualFold(owner, "orgs") }
 
 // NormalizeSubject turns a PR, issue or Discussion URL into owner/repo#N, keeping a comment anchor
 // as owner/repo#N/<anchor>. Any other subject is kept as given.
@@ -236,10 +259,10 @@ func NormalizeSubject(s string) (string, error) {
 	if !utf8.ValidString(s) || strings.IndexFunc(s, unicode.IsControl) >= 0 {
 		return "", fmt.Errorf("subject %q contains a control character or is not UTF-8", s)
 	}
-	if subjectRe.MatchString(s) {
+	if _, _, _, ok := SubjectParts(s); ok {
 		return s, nil
 	}
-	if m := subjectURLRe.FindStringSubmatch(s); m != nil {
+	if m := subjectURLRe.FindStringSubmatch(s); m != nil && isRepoOwner(m[1]) {
 		n := fmt.Sprintf("%s/%s#%s", m[1], m[2], m[3])
 		if commentAnchorRe.MatchString(m[4]) {
 			n += "/" + m[4]
@@ -252,7 +275,7 @@ func NormalizeSubject(s string) (string, error) {
 // SubjectParts splits a GitHub subject, owner/repo#N with an optional comment anchor.
 func SubjectParts(s string) (owner, repo, num string, ok bool) {
 	m := subjectRe.FindStringSubmatch(s)
-	if m == nil {
+	if m == nil || !isRepoOwner(m[1]) {
 		return "", "", "", false
 	}
 	return m[1], m[2], m[3], true

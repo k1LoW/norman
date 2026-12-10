@@ -33,13 +33,19 @@ func SubjectClaimRef(workflow, subject string) (string, bool) {
 		return "", false
 	}
 	base := ClaimsPrefix + "subjects/" + workflow + "/"
-	if owner, repo, num, ok := SubjectParts(subject); ok && subject == owner+"/"+repo+"#"+num {
+	if owner, repo, num, ok := SubjectParts(subject); ok && subject == owner+"/"+repo+"#"+num && refComponentOK(repo) && refComponentOK(owner) {
 		return base + owner + "/" + repo + "/" + num, true
 	}
 	// Other subjects may hold anything a ref name cannot, and a comment of a PR nested under the
-	// PR's ref would conflict with it as a directory. GitHub owners cannot contain "_", so _hash
-	// is never an owner.
+	// PR's ref would conflict with it as a directory. SubjectParts takes only owners that start
+	// with a letter or digit, so _hash is never an owner.
 	return fmt.Sprintf("%s_hash/%x", base, sha256.Sum256([]byte(subject))), true
+}
+
+// refComponentOK reports whether git takes a part of a GitHub subject, whose characters are
+// already limited to letters, digits, "_", "." and "-", as a ref path component.
+func refComponentOK(c string) bool {
+	return !strings.HasPrefix(c, ".") && !strings.HasSuffix(c, ".") && !strings.HasSuffix(c, ".lock") && !strings.Contains(c, "..")
 }
 
 func WorktreeClaimRef(repo, branch string) string {
