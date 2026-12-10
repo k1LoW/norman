@@ -1633,3 +1633,131 @@ export default function (w: Workflow) { w.agent({ label: "work", prompt: "work" 
 		t.Fatalf("the retried step must open its pane in the job's tab: %v", e.fake.Calls)
 	}
 }
+
+const oneLabeledAgent = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ label: "work", prompt: "work" }); }`
+
+// tabPanes lists the live panes of the job's tab as "id:agent name".
+func (e *env) tabPanes(id string) []string {
+	v, _ := job.Load(e.ctx, e.l, id)
+	var out []string
+	for pid, p := range e.fake.Panes {
+		if p.TabID == v.Issue.Tab {
+			out = append(out, pid+":"+p.Name)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (e *env) retry(id string) {
+	e.t.Helper()
+	if err := ops.Retry(e.ctx, e.l, id); err != nil {
+		e.t.Fatal(err)
+	}
+	e.passes(4)
+}
+
+type flakyListAgents struct {
+	*herdr.Fake
+	fails int
+}
+
+func (f *flakyListAgents) ListAgents(ctx context.Context) ([]herdr.Agent, error) {
+	if f.fails > 0 {
+		f.fails--
+		return nil, errors.New("connection reset")
+	}
+	return f.Fake.ListAgents(ctx)
+}
+
+func TestLaunchSurvivesAFailedAgentList(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneLabeledAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "done"} }
+	e.srv.H = &flakyListAgents{Fake: e.fake, fails: 1}
+	id := e.file("one", "")
+	e.passes(4)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+}
+
+func TestRetryWhoseStartFailsKeepsTheEarlierClaudeAlone(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneLabeledAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "failed", "summary": "broken"} }
+	id := e.file("one", "")
+	e.passes(4)
+	before := e.tabPanes(id)
+	if len(before) != 1 {
+		t.Fatalf("want the failed step's claude in one pane, got %v", before)
+	}
+	e.fake.StartErr = &herdr.APIError{Method: "agent.start", Code: "spawn_failed", Message: "boom"}
+	for range 3 {
+		e.retry(id)
+		if e.state_(id) != ledger.StateFailed {
+			t.Fatalf("want failed, got %s", e.state_(id))
+		}
+	}
+	if after := e.tabPanes(id); !slices.Equal(after, before) {
+		t.Fatalf("failed retries must leave only the earlier claude: before %v, after %v", before, after)
+	}
+}
+
+func TestFailedStartsReuseTheStepsPane(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneLabeledAgent})
+	e.fake.StartErr = &herdr.APIError{Method: "agent.start", Code: "spawn_failed", Message: "boom"}
+	id := e.file("one", "")
+	e.passes(4)
+	for range 3 {
+		e.retry(id)
+	}
+	if got := e.tabPanes(id); len(got) != 1 {
+		t.Fatalf("failed starts must reuse the step's pane, got %v", got)
+	}
+}
+
+type stopAfterStart struct {
+	*herdr.Fake
+	stop context.CancelFunc
+}
+
+func (s *stopAfterStart) StartAgent(ctx context.Context, pane, name string, args []string) error {
+	err := s.Fake.StartAgent(ctx, pane, name, args)
+	if s.stop != nil {
+		s.stop()
+		s.stop = nil
+	}
+	return err
+}
+
+func TestLaunchClosesAnEarlierClaudeWhosePaneWasNotRecorded(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneLabeledAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "done"} }
+	ctx, cancel := context.WithCancel(e.ctx)
+	// The server stops between agent.start and the commit that records the pane.
+	e.srv.H = &stopAfterStart{Fake: e.fake, stop: cancel}
+	id := e.file("one", "")
+	for range 3 {
+		e.srv.Pass(ctx)
+	}
+	cancel()
+	v, _ := job.Load(e.ctx, e.l, id)
+	if len(v.Issue.Panes) != 0 || len(e.fake.Panes) != 1 {
+		t.Fatalf("want one claude whose pane is not on the issue: issue %v, panes %d", v.Issue.Panes, len(e.fake.Panes))
+	}
+	e.srv.H = e.fake
+	e.passes(4)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if len(e.fake.Panes) != 0 {
+		t.Fatalf("the earlier claude's pane must be closed: %d left", len(e.fake.Panes))
+	}
+}
