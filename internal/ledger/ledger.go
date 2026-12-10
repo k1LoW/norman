@@ -257,6 +257,19 @@ func (l *Ledger) Release(ctx context.Context, ref string) error {
 	return l.Repo.DeleteRef(ctx, ref, sha)
 }
 
+// ReleaseOwned deletes a claim ref only while it still names jobID. The delete is checked against
+// the commit that was read, so a claim another job takes in between is kept.
+func (l *Ledger) ReleaseOwned(ctx context.Context, ref, jobID string) error {
+	owner, sha, err := l.ClaimOwner(ctx, ref)
+	if err != nil || owner != jobID {
+		return err
+	}
+	if err := l.Repo.DeleteRef(ctx, ref, sha); err != nil && !errors.Is(err, gitx.ErrRefConflict) {
+		return err
+	}
+	return nil
+}
+
 // IssueAt reads issue id at commit.
 func (l *Ledger) IssueAt(ctx context.Context, commit, id string) (*Issue, error) {
 	return l.issueAt(ctx, commit, id, nil)

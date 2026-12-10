@@ -235,3 +235,27 @@ func TestWorktreesRoundTrip(t *testing.T) {
 		t.Fatalf("%+v %v", got, err)
 	}
 }
+
+func TestReleaseOwned(t *testing.T) {
+	l := newLedger(t)
+	ctx := context.Background()
+	ref := ClaimsPrefix + "worktrees/o/r/b"
+	if ok, err := l.Claim(ctx, ref, "job-a"); !ok || err != nil {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if err := l.ReleaseOwned(ctx, ref, "job-b"); err != nil {
+		t.Fatal(err)
+	}
+	if owner, _, _ := l.ClaimOwner(ctx, ref); owner != "job-a" {
+		t.Fatalf("a claim held by another job must be kept: %q", owner)
+	}
+	if err := l.ReleaseOwned(ctx, ref, "job-a"); err != nil {
+		t.Fatal(err)
+	}
+	if owner, _, _ := l.ClaimOwner(ctx, ref); owner != "" {
+		t.Fatalf("the owner's claim must be released: %q", owner)
+	}
+	if err := l.ReleaseOwned(ctx, ref, "job-a"); err != nil {
+		t.Fatalf("releasing a missing claim is harmless: %v", err)
+	}
+}

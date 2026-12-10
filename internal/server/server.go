@@ -254,7 +254,11 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		b, _ := json.Marshal(s.Board(ctx))
 		reply(Response{OK: true, Data: b})
 	case "clean":
-		if err := s.Clean(ctx, req.ID); err != nil {
+		var before time.Time
+		if req.Before != nil {
+			before = *req.Before
+		}
+		if err := s.Clean(ctx, req.ID, before); err != nil {
 			reply(Response{Error: err.Error()})
 			return
 		}

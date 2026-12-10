@@ -435,10 +435,7 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	}
 	// Done drops the worktrees from the record, so a claim kept here would be held by no one.
 	for _, w := range left.Worktrees {
-		ref := ledger.WorktreeClaimRef(w.Repo, w.Branch)
-		if owner, _, _ := s.L.ClaimOwner(ctx, ref); owner == is.ID {
-			_ = s.L.Release(ctx, ref)
-		}
+		_ = s.L.ReleaseOwned(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch), is.ID)
 	}
 	_, err = ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
@@ -486,7 +483,12 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 			left.Panes = append(left.Panes, p)
 		}
 	}
-	if ws != "" {
+	switch {
+	case len(left.Panes) > 0:
+		// Closing the tab would close the panes left open too, and the record would then list panes
+		// that are gone, so the tab waits for the next clean.
+		left.Tab = is.Tab
+	case ws != "":
 		if err := s.H.CloseTab(ctx, is.Tab); err != nil {
 			errs = append(errs, fmt.Errorf("close tab %s: %w", is.Tab, err))
 			left.Tab = is.Tab
@@ -516,20 +518,22 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 			left.Worktrees = append(left.Worktrees, w)
 			continue
 		}
-		if owner == is.ID {
-			_ = s.L.Release(ctx, ref)
+		if err := s.L.ReleaseOwned(ctx, ref, is.ID); err != nil {
+			errs = append(errs, fmt.Errorf("release claim %s: %w", ref, err))
+			left.Worktrees = append(left.Worktrees, w)
 		}
 	}
 	return left, errors.Join(errs...)
 }
 
-// Clean tears down a failed or canceled job and records issue.cleaned. It runs in the server,
+// Clean tears down a failed or canceled job and records issue.cleaned. A non-zero before is the
+// --older-than cutoff, checked again when the job is retired. It runs in the server,
 // which owns the Herdr connection, under the pass lock so that a pass never acts on the job while
 // its panes are being closed.
-func (s *Server) Clean(ctx context.Context, id string) error {
+func (s *Server) Clean(ctx context.Context, id string, before time.Time) error {
 	s.passMu.Lock()
 	defer s.passMu.Unlock()
-	err := ops.Clean(ctx, s.L, id, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
+	err := ops.Clean(ctx, s.L, id, before, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
 	if err == nil {
 		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
 	}

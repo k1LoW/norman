@@ -285,9 +285,7 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 		// The claim was taken above for a job that will never run again. On other errors it is
 		// kept, since a retry that won concurrently holds it under the same job ID.
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
-		if owner, _, _ := l.ClaimOwner(ctx, ref); owner == id {
-			_ = l.Release(ctx, ref)
-		}
+		_ = l.ReleaseOwned(ctx, ref, id)
 	}
 	return err
 }

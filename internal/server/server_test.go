@@ -2083,7 +2083,7 @@ func TestCleanCanceledJob(t *testing.T) {
 		t.Fatalf("a canceled job keeps its pane and tab: %+v", before)
 	}
 
-	if err := e.srv.Clean(e.ctx, id); err != nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	calls, _ := e.fake.Snapshot()
@@ -2102,7 +2102,7 @@ func TestCleanCanceledJob(t *testing.T) {
 	if last := evs[len(evs)-1]; last.Type != ledger.EvIssueCleaned {
 		t.Fatalf("last event: %s", last.Type)
 	}
-	if err := e.srv.Clean(e.ctx, id); err == nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
 		t.Fatal("a cleaned job must not be cleaned again")
 	}
 	if err := ops.Retry(e.ctx, e.l, id); err == nil {
@@ -2136,7 +2136,7 @@ export default function (w: Workflow) {
 	if items, _ := ops.HumanItems(e.ctx, e.l, time.Now(), nil, nil); len(items) != 1 {
 		t.Fatalf("a failed job needs a human: %v", items)
 	}
-	if err := e.srv.Clean(e.ctx, failed); err != nil {
+	if err := e.srv.Clean(e.ctx, failed, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if ids, _ := ops.CleanableBefore(e.ctx, e.l, time.Now().Add(time.Hour)); len(ids) != 0 {
@@ -2175,7 +2175,7 @@ func TestCleanRefusesARunningJob(t *testing.T) {
 	e.reply = func(dir, prompt string) any { return nil }
 	id := e.file("one", "")
 	e.passes(2)
-	if err := e.srv.Clean(e.ctx, id); err == nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
 		t.Fatal("a running job must not be cleaned")
 	}
 }
@@ -2184,14 +2184,18 @@ func TestCleanKeepsTheRecordWhenHerdrFails(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
 	e.fake.CloseErr = errors.New("herdr is down")
-	if err := e.srv.Clean(e.ctx, id); err == nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
 		t.Fatal("clean must fail when the pane cannot be closed")
 	}
-	if is, _, _ := e.l.Current(e.ctx, id); len(is.Panes) != 1 {
-		t.Fatalf("the pane that could not be closed stays recorded: %+v", is)
+	is, _, _ := e.l.Current(e.ctx, id)
+	if len(is.Panes) != 1 || is.Tab == "" {
+		t.Fatalf("the pane that could not be closed and its tab stay recorded: %+v", is)
+	}
+	if _, ok, _ := e.fake.GetTab(e.ctx, is.Tab); !ok {
+		t.Fatal("the tab must stay open while one of its panes could not be closed")
 	}
 	e.fake.CloseErr = nil
-	if err := e.srv.Clean(e.ctx, id); err != nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
 		t.Fatalf("clean again: %v", err)
 	}
 	if is, _, _ := e.l.Current(e.ctx, id); len(is.Panes) != 0 || is.Tab != "" {
@@ -2241,7 +2245,7 @@ func TestCleanKeepsADirtyWorktree(t *testing.T) {
 	wt, claim := cleanJobWorktree(t, e, id, id, true)
 	// The clean runs two hours after the job ended, so its own events fall after the cutoff below.
 	e.l.Now = func() time.Time { return time.Now().Add(2 * time.Hour) }
-	err := e.srv.Clean(e.ctx, id)
+	err := e.srv.Clean(e.ctx, id, time.Time{})
 	e.l.Now = time.Now
 	if err == nil {
 		t.Fatal("clean must fail when the worktree has uncommitted work")
@@ -2265,7 +2269,7 @@ func TestCleanKeepsADirtyWorktree(t *testing.T) {
 		t.Fatal("a job whose clean has begun must not be retried")
 	}
 	_ = os.Remove(filepath.Join(wt.Path, "work"))
-	if err := e.srv.Clean(e.ctx, id); err != nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
 		t.Fatalf("clean again: %v", err)
 	}
 	if _, err := os.Stat(wt.Path); !os.IsNotExist(err) {
@@ -2274,7 +2278,7 @@ func TestCleanKeepsADirtyWorktree(t *testing.T) {
 	if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != "" {
 		t.Fatalf("the claim must be released: %q", owner)
 	}
-	if err := e.srv.Clean(e.ctx, id); err == nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
 		t.Fatal("a fully cleaned job must not be cleaned again")
 	}
 }
@@ -2284,7 +2288,7 @@ func TestCleanLeavesAWorktreeAnotherJobClaimed(t *testing.T) {
 	id := stoppedJob(e)
 	other := "01aaaaaa-0000-7000-8000-000000000000"
 	wt, claim := cleanJobWorktree(t, e, id, other, false)
-	if err := e.srv.Clean(e.ctx, id); err != nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(wt.Path); err != nil {
@@ -2303,7 +2307,7 @@ func TestCleanLeavesTheWorktreeWhenHerdrFails(t *testing.T) {
 	id := stoppedJob(e)
 	wt, claim := cleanJobWorktree(t, e, id, id, false)
 	e.fake.CloseErr = errors.New("herdr is down")
-	if err := e.srv.Clean(e.ctx, id); err == nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
 		t.Fatal("clean must fail when the pane cannot be closed")
 	}
 	e.fake.CloseErr = nil
@@ -2316,7 +2320,7 @@ func TestCleanLeavesTheWorktreeWhenHerdrFails(t *testing.T) {
 	if err := ops.Retry(e.ctx, e.l, id); err == nil {
 		t.Fatal("a job whose clean has begun must not be retried")
 	}
-	if err := e.srv.Clean(e.ctx, id); err != nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
 		t.Fatalf("clean again: %v", err)
 	}
 	if _, err := os.Stat(wt.Path); !os.IsNotExist(err) {
@@ -2343,7 +2347,7 @@ func TestRetryDuringCleanIsRefused(t *testing.T) {
 	wt, _ := cleanJobWorktree(t, e, id, id, false)
 	var retryErr error
 	e.srv.H = &retryDuringClose{Herdr: e.fake, fn: func() { retryErr = ops.Retry(e.ctx, e.l, id) }}
-	err := e.srv.Clean(e.ctx, id)
+	err := e.srv.Clean(e.ctx, id, time.Time{})
 	e.srv.H = e.fake
 	if err != nil {
 		t.Fatalf("clean: %v", err)
@@ -2369,7 +2373,7 @@ func TestCleanBetweenRetrysCheckAndCommit(t *testing.T) {
 	e.l.Now = func() time.Time {
 		if !fired {
 			fired = true
-			cleanErr = e.srv.Clean(e.ctx, id)
+			cleanErr = e.srv.Clean(e.ctx, id, time.Time{})
 		}
 		return time.Now()
 	}
@@ -2403,7 +2407,7 @@ func TestRetryRefusedByCleanReleasesTheSubjectClaim(t *testing.T) {
 	e.l.Now = func() time.Time {
 		if !fired {
 			fired = true
-			if err := e.srv.Clean(e.ctx, is.ID); err != nil {
+			if err := e.srv.Clean(e.ctx, is.ID, time.Time{}); err != nil {
 				t.Errorf("clean: %v", err)
 			}
 		}
@@ -2417,6 +2421,96 @@ func TestRetryRefusedByCleanReleasesTheSubjectClaim(t *testing.T) {
 	ref, _ := ledger.SubjectClaimRef("one", "o/r#9")
 	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != "" {
 		t.Fatalf("the subject claim taken by the refused retry must be released: %q", owner)
+	}
+}
+
+func TestCleanRechecksTheCutoffWhenItRetiresTheJob(t *testing.T) {
+	e := newEnv(t)
+	id := stoppedJob(e)
+	before := time.Now().Add(time.Minute)
+	// The job is retried and stopped again an hour later, after clean selected it and before its
+	// retiring commit lands.
+	phase := 0
+	e.l.Now = func() time.Time {
+		switch phase {
+		case 0:
+			phase = 1
+			if err := ops.Retry(e.ctx, e.l, id); err != nil {
+				t.Errorf("retry: %v", err)
+			}
+			if err := ops.Stop(e.ctx, e.l, id, "again"); err != nil {
+				t.Errorf("stop: %v", err)
+			}
+			phase = 2
+		case 1:
+			return time.Now().Add(time.Hour)
+		}
+		return time.Now()
+	}
+	err := e.srv.Clean(e.ctx, id, before)
+	e.l.Now = time.Now
+	if err == nil || !strings.Contains(err.Error(), "cutoff") {
+		t.Fatalf("a job that ended again after the cutoff must not be cleaned: %v", err)
+	}
+	if v, _ := job.Load(e.ctx, e.l, id); v.Cleaned {
+		t.Fatal("issue.cleaned must not be recorded")
+	}
+	if is, _, _ := e.l.Current(e.ctx, id); len(is.Panes) == 0 || is.Tab == "" {
+		t.Fatalf("nothing is torn down: %+v", is)
+	}
+}
+
+func TestCleanReleasesTheSubjectClaimOfAJobStoppedWhileQueued(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "one", Subject: "o/r#9", Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Stop(e.ctx, e.l, is.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Retry(e.ctx, e.l, is.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Stop(e.ctx, e.l, is.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := ledger.SubjectClaimRef("one", "o/r#9")
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != is.ID {
+		t.Fatalf("setup: the retry's claim is still held: %q", owner)
+	}
+	if err := e.srv.Clean(e.ctx, is.ID, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != "" {
+		t.Fatalf("clean must release the subject claim: %q", owner)
+	}
+}
+
+func TestCleanKeepsTheWorktreeRecordedWhenTheClaimCannotBeReleased(t *testing.T) {
+	e := newEnv(t)
+	id := stoppedJob(e)
+	wt, claim := cleanJobWorktree(t, e, id, id, false)
+	lock := filepath.Join(e.l.Path, claim+".lock")
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
+		t.Fatal("clean must fail when the claim cannot be released")
+	}
+	if is, _, _ := e.l.Current(e.ctx, id); len(is.Worktrees) != 1 {
+		t.Fatalf("the worktree stays recorded until its claim is released: %+v", is)
+	}
+	_ = os.Remove(lock)
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+		t.Fatalf("clean again: %v", err)
+	}
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != "" {
+		t.Fatalf("the claim must be released: %q", owner)
+	}
+	if _, err := os.Stat(wt.Path); !os.IsNotExist(err) {
+		t.Fatalf("worktree must be removed: %v", err)
 	}
 }
 
@@ -2457,7 +2551,7 @@ func TestCleanPrunesAWorktreeDeletedByHandInsideItsRepo(t *testing.T) {
 	if err := os.RemoveAll(wtPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.srv.Clean(e.ctx, id); err != nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := exec.Command("git", "-C", repo, "worktree", "add", wtPath, "b").CombinedOutput(); err != nil {
@@ -2482,7 +2576,7 @@ func TestCleanPrunesAWorktreeDeletedByHand(t *testing.T) {
 	if err := os.RemoveAll(wt.Path); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.srv.Clean(e.ctx, id); err != nil {
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != "" {

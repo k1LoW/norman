@@ -111,11 +111,13 @@ func newCleanCmd() *cobra.Command {
 				return errors.New("give either <id> or --older-than")
 			}
 			var cutoff time.Time
+			var before *time.Time
 			if olderThan != "" {
 				var err error
 				if cutoff, err = ops.CleanCutoff(time.Now(), olderThan); err != nil {
 					return fmt.Errorf("--older-than: %w", err)
 				}
+				before = &cutoff
 			}
 			ctx := cmd.Context()
 			app, err := loadApp(ctx)
@@ -139,7 +141,7 @@ func newCleanCmd() *cobra.Command {
 			}
 			var errs []error
 			for _, id := range ids {
-				resp, err := server.Ask(ctx, app.Sock(), server.Request{Op: "clean", ID: id})
+				resp, err := server.Ask(ctx, app.Sock(), server.Request{Op: "clean", ID: id, Before: before})
 				if err == nil && resp.Error != "" {
 					err = errors.New(resp.Error)
 				}
