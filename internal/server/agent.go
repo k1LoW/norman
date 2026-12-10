@@ -494,12 +494,12 @@ func isStepName(name, base string) bool {
 	if name == base {
 		return true
 	}
-	i := strings.LastIndex(name, "-")
-	if i < 0 {
+	_, suffix, ok := strings.CutLast(name, "-")
+	if !ok {
 		return false
 	}
-	n, err := strconv.Atoi(name[i+1:])
-	return err == nil && n >= 2 && strconv.Itoa(n) == name[i+1:] && altName(base, n) == name
+	n, err := strconv.Atoi(suffix)
+	return err == nil && n >= 2 && strconv.Itoa(n) == suffix && altName(base, n) == name
 }
 
 // idleAgentPane returns a live pane an earlier attempt of the step was launched in that no claude
