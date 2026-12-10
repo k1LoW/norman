@@ -101,48 +101,42 @@ func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) er
 		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "worktree: no repo (pass repo or file the issue with a subject)", nil)
 	}
 	ref := ledger.WorktreeClaimRef(repo, a.Branch)
-	taken, err := s.L.Claim(ctx, ref, v.Issue.ID)
+	ok, err := ops.ClaimFor(ctx, s.L, ref, v.Issue.ID)
 	if err != nil {
 		return err
 	}
-	if !taken {
-		// A claim the job already holds, from a recorded worktree, counts as taken but is not
-		// given back on a failure below.
-		owner, _, err := s.L.ClaimOwner(ctx, ref)
-		if err != nil {
-			return err
-		}
-		if owner != v.Issue.ID {
-			return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": "", "claimed": false}, "", nil)
-		}
+	if !ok {
+		return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": "", "claimed": false}, "", nil)
 	}
-	// A claim taken here is not recorded on the issue until the step succeeds, so nothing else
-	// would release it.
-	giveBack := func() {
-		if taken {
-			_ = s.L.ReleaseOwned(ctx, ref, v.Issue.ID)
+	recorded := slices.ContainsFunc(v.Issue.Worktrees, func(w ledger.Worktree) bool { return w.Repo == repo && w.Branch == a.Branch })
+	// fail gives back a claim that no recorded worktree stands for, since nothing else would release
+	// it. When that fails the step stays in flight, and the next pass finds the claim still held
+	// without a record and tries again.
+	fail := func(reason string) error {
+		if !recorded {
+			if err := s.L.ReleaseOwned(ctx, ref, v.Issue.ID); err != nil {
+				return fmt.Errorf("release claim %s: %w", ref, err)
+			}
 		}
+		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, reason, nil)
 	}
 	dir, err := ghqPath(ctx, repo)
 	if err != nil {
-		giveBack()
-		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, err.Error(), nil)
+		return fail(err.Error())
 	}
 	path := filepath.Join(dir, ".worktrees", a.Branch)
 	if _, err := os.Stat(path); err != nil {
 		var args []string
 		if a.Existing {
 			if out, err := gitIn(ctx, dir, "fetch"); err != nil {
-				giveBack()
-				return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "git fetch: "+out, nil)
+				return fail("git fetch: " + out)
 			}
 			args = []string{"worktree", "add", path, a.Branch}
 		} else {
 			args = []string{"worktree", "add", "-b", a.Branch, path}
 		}
 		if out, err := gitIn(ctx, dir, args...); err != nil {
-			giveBack()
-			return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "git "+strings.Join(args, " ")+": "+out, nil)
+			return fail("git " + strings.Join(args, " ") + ": " + out)
 		}
 	}
 	wt := ledger.Worktree{Repo: repo, Branch: a.Branch, Path: path}

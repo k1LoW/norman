@@ -2770,6 +2770,48 @@ func TestCleanKeepsTheWorktreeWhenGhqCannotFindItsRepo(t *testing.T) {
 	}
 }
 
+func TestWorktreeStepRetriesAClaimItCouldNotGiveBack(t *testing.T) {
+	e := newEnv(t)
+	claim := ledger.WorktreeClaimRef("o/r", "b")
+	lock := filepath.Join(e.l.Path, claim+".lock")
+	// The lookup fails after the claim was taken, and leaves the claim ref locked so that giving
+	// it back fails too.
+	bin := t.TempDir()
+	ghq := filepath.Join(bin, "ghq")
+	if err := os.WriteFile(ghq, []byte("#!/bin/sh\ntouch "+shellQuote(lock)+"\nexit 1\n"), 0o755); err != nil { //nolint:gosec // a test script
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	e.push(map[string]string{"workflows/wt/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.worktree({ repo: "o/r", branch: "b" });
+}`})
+	id := e.file("wt", "")
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	if len(v.Steps) != 1 || v.Steps[0].Finished != nil {
+		e.dump(id)
+		t.Fatal("the step must stay in flight while its claim cannot be given back")
+	}
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != id {
+		t.Fatalf("setup: the claim is still held: %q", owner)
+	}
+	if err := os.WriteFile(ghq, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { //nolint:gosec // a test script
+		t.Fatal(err)
+	}
+	_ = os.Remove(lock)
+	e.passes(2)
+	v, _ = job.Load(e.ctx, e.l, id)
+	if len(v.Steps) != 1 || v.Steps[0].Finished == nil || v.Steps[0].Finished.Status != "failed" {
+		e.dump(id)
+		t.Fatal("the worktree step must fail once the claim is given back")
+	}
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != "" {
+		t.Fatalf("the claim must be given back: %q", owner)
+	}
+}
+
 func TestCleanPrunesAWorktreeDeletedByHandInsideItsRepo(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
