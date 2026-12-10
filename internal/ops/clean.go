@@ -9,14 +9,17 @@ import (
 )
 
 // Clean closes what a failed or canceled job left open and records issue.cleaned on main with
-// the issue's panes, tab and worktrees emptied. teardown closes them; it runs before the commit so
-// that the recorded IDs stay truthful, and running it again after a crash is harmless.
-func Clean(ctx context.Context, l *ledger.Ledger, id string, teardown func(*ledger.Issue)) error {
+// the issue's panes, tab and worktrees emptied. teardown closes them before the commit so that
+// the recorded IDs stay truthful. When it fails nothing is recorded, and running clean again
+// retries it.
+func Clean(ctx context.Context, l *ledger.Ledger, id string, teardown func(*ledger.Issue) error) error {
 	is, _, err := cleanable(ctx, l, id)
 	if err != nil {
 		return err
 	}
-	teardown(is)
+	if err := teardown(is); err != nil {
+		return fmt.Errorf("issue %s is not cleaned: %w", id, err)
+	}
 	_, err = Emit(ctx, l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueCleaned, id, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if cur.State != ledger.StateFailed && cur.State != ledger.StateCanceled {
 			return fmt.Errorf("issue %s is %s", id, cur.State)

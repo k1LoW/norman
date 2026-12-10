@@ -114,6 +114,9 @@ func viewItems(v *job.View) []WaitItem {
 		}
 		return out
 	case ledger.StateFailed, ledger.StateExternal:
+		if v.Cleaned {
+			return nil
+		}
 		it := base
 		it.ID, it.Kind = is.ID, is.State
 		if ev := enteringEvent(v); ev != "" {

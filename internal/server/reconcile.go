@@ -124,6 +124,9 @@ func (s *Server) notifyState(ctx context.Context, id string) {
 	if last.Before(s.started.Add(-time.Second)) {
 		return // entered before this server started; already notified then
 	}
+	if v.Cleaned {
+		return
+	}
 	short := ledger.ShortID(id)
 	switch v.Issue.State {
 	case ledger.StateWaiting:
@@ -426,7 +429,9 @@ func collectArtifacts(dir string) map[string][]byte {
 // again after a crash is harmless because closing a missing pane does nothing.
 func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	is := v.Issue
-	s.teardown(ctx, is)
+	if err := s.teardown(ctx, is); err != nil {
+		s.logf(slog.LevelWarn, "teardown", "job", ledger.ShortID(is.ID), "err", err)
+	}
 	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
 			return ledger.ErrAbort
@@ -449,33 +454,41 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 }
 
 // teardown closes the panes and tab recorded on is, removes its worktrees and releases their
-// claims. Each part is harmless to repeat, so a crash before the caller commits is retried by
-// running it again.
-func (s *Server) teardown(ctx context.Context, is *ledger.Issue) {
+// claims, and returns what it could not do. Each part is harmless to repeat, so a crash or a
+// failure before the caller commits is retried by running it again.
+func (s *Server) teardown(ctx context.Context, is *ledger.Issue) error {
+	var errs []error
 	// Herdr closes a tab with its last pane, so the tab's workspace is looked up first.
 	var ws string
 	if is.Tab != "" {
-		if t, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
+		t, ok, err := s.H.GetTab(ctx, is.Tab)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("look up tab %s: %w", is.Tab, err))
+		}
+		if ok {
 			ws = t.WorkspaceID
 		}
 	}
 	for _, p := range is.Panes {
 		if err := s.H.ClosePane(ctx, p); err != nil {
-			s.logf(slog.LevelWarn, "close pane", "pane", p, "err", err)
+			errs = append(errs, fmt.Errorf("close pane %s: %w", p, err))
 		}
 	}
 	if ws != "" {
-		_ = s.H.CloseTab(ctx, is.Tab)
+		if err := s.H.CloseTab(ctx, is.Tab); err != nil {
+			errs = append(errs, fmt.Errorf("close tab %s: %w", is.Tab, err))
+		}
 	}
 	for _, w := range is.Worktrees {
 		if err := removeWorktree(ctx, w); err != nil {
-			s.logf(slog.LevelWarn, "remove worktree", "path", w.Path, "err", err)
+			errs = append(errs, fmt.Errorf("remove worktree %s: %w", w.Path, err))
 		}
 		_ = s.L.Release(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch))
 	}
 	if ws != "" {
 		s.closeWorkspaceIfEmpty(ctx, ws)
 	}
+	return errors.Join(errs...)
 }
 
 // Clean tears down a failed or canceled job and records issue.cleaned. It runs in the server,
@@ -484,7 +497,7 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) {
 func (s *Server) Clean(ctx context.Context, id string) error {
 	s.passMu.Lock()
 	defer s.passMu.Unlock()
-	err := ops.Clean(ctx, s.L, id, func(is *ledger.Issue) { s.teardown(ctx, is) })
+	err := ops.Clean(ctx, s.L, id, func(is *ledger.Issue) error { return s.teardown(ctx, is) })
 	if err == nil {
 		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
 	}
