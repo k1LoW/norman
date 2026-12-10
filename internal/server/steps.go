@@ -205,17 +205,50 @@ func pruneWorktree(ctx context.Context, w ledger.Worktree) error {
 	}
 	want := canonicalPath(w.Path)
 	for _, dir := range cands {
-		for p := range worktreeList(ctx, dir) {
-			if canonicalPath(p) != want {
+		cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--git-dir")
+		// git translates its messages, and the one below is matched as text.
+		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			if strings.Contains(string(out), "not a git repository") {
 				continue
 			}
-			if out, err := gitIn(ctx, dir, "worktree", "prune"); err != nil {
-				return fmt.Errorf("git worktree prune: %w: %s", err, out)
-			}
-			return nil
+			return fmt.Errorf("git rev-parse in %s: %w: %s", dir, err, out)
 		}
+		registered, err := worktreeRegistered(ctx, dir, want)
+		if err != nil {
+			return err
+		}
+		if !registered {
+			continue
+		}
+		if out, err := gitIn(ctx, dir, "worktree", "prune"); err != nil {
+			return fmt.Errorf("git worktree prune: %w: %s", err, out)
+		}
+		// prune keeps a locked registration without saying so.
+		if registered, err = worktreeRegistered(ctx, dir, want); err != nil {
+			return err
+		}
+		if registered {
+			return fmt.Errorf("git still registers worktree %s after prune; it may be locked (git worktree unlock)", w.Path)
+		}
+		return nil
 	}
 	return nil
+}
+
+// worktreeRegistered reports whether the repository containing dir registers a worktree at the
+// canonical path want.
+func worktreeRegistered(ctx context.Context, dir, want string) (bool, error) {
+	out, err := gitIn(ctx, dir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return false, fmt.Errorf("git worktree list in %s: %w: %s", dir, err, out)
+	}
+	for l := range strings.SplitSeq(out, "\n") {
+		if p, ok := strings.CutPrefix(l, "worktree "); ok && canonicalPath(p) == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // canonicalPath resolves symlinks in the longest existing prefix of p, since git reports

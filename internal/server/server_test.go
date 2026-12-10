@@ -2514,6 +2514,108 @@ func TestCleanKeepsTheWorktreeRecordedWhenTheClaimCannotBeReleased(t *testing.T)
 	}
 }
 
+// tabLookupFails makes GetTab fail, as when the Herdr socket does not answer.
+type tabLookupFails struct{ herdr.Herdr }
+
+func (tabLookupFails) GetTab(context.Context, string) (herdr.Tab, bool, error) {
+	return herdr.Tab{}, false, errors.New("herdr does not answer")
+}
+
+func TestCleanClosesNothingWhenTheTabLookupFails(t *testing.T) {
+	e := newEnv(t)
+	id := stoppedJob(e)
+	before, _, _ := e.l.Current(e.ctx, id)
+	e.srv.H = tabLookupFails{e.fake}
+	err := e.srv.Clean(e.ctx, id, time.Time{})
+	e.srv.H = e.fake
+	if err == nil {
+		t.Fatal("clean must fail when the tab cannot be looked up")
+	}
+	if _, ok, _ := e.fake.GetTab(e.ctx, before.Tab); !ok || len(e.fake.Panes) == 0 {
+		t.Fatal("no pane or tab may be closed before the workspace is known")
+	}
+	if is, _, _ := e.l.Current(e.ctx, id); !slices.Equal(is.Panes, before.Panes) || is.Tab != before.Tab {
+		t.Fatalf("the pane and tab stay recorded: %+v", is)
+	}
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+		t.Fatalf("clean again: %v", err)
+	}
+	calls, _ := e.fake.Snapshot()
+	if !strings.Contains(strings.Join(calls, "\n"), "workspace.close") {
+		t.Fatalf("the emptied workspace must be closed: %v", calls)
+	}
+}
+
+func TestCompleteJobWaitsForThePanesToClose(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "done"} }
+	id := e.file("one", "")
+	e.fake.CloseErr = errors.New("herdr is down")
+	e.passes(3)
+	if st := e.state_(id); st == ledger.StateDone {
+		t.Fatal("a job whose panes could not be closed must not be done yet")
+	}
+	e.fake.CloseErr = nil
+	e.passes(2)
+	if st := e.state_(id); st != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", st)
+	}
+	if len(e.fake.Panes) != 0 {
+		t.Fatalf("the panes must be closed: %v", e.fake.Panes)
+	}
+}
+
+func TestCleanKeepsALockedWorktreeRegistration(t *testing.T) {
+	e := newEnv(t)
+	id := stoppedJob(e)
+	repo := t.TempDir()
+	wtPath := filepath.Join(repo, ".worktrees", "b")
+	for _, args := range [][]string{
+		{"init", "-q", repo},
+		{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"-C", repo, "worktree", "add", "-q", "-b", "b", wtPath},
+		{"-C", repo, "worktree", "lock", wtPath},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	wt := ledger.Worktree{Repo: "o/r", Branch: "b", Path: wtPath}
+	claim := ledger.WorktreeClaimRef(wt.Repo, wt.Branch)
+	if ok, err := e.l.Claim(e.ctx, claim, id); !ok || err != nil {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if _, err := ops.Emit(e.ctx, e.l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", nil, func(tx *ledger.Tx, is *ledger.Issue) error {
+		is.Worktrees = []ledger.Worktree{wt}
+		return tx.PutIssue(is)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(wtPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
+		t.Fatal("clean must fail while git keeps the locked registration")
+	}
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != id {
+		t.Fatalf("the claim must stay: %q", owner)
+	}
+	if is, _, _ := e.l.Current(e.ctx, id); len(is.Worktrees) != 1 {
+		t.Fatalf("the worktree stays recorded: %+v", is)
+	}
+	if out, err := exec.Command("git", "-C", repo, "worktree", "unlock", wtPath).CombinedOutput(); err != nil {
+		t.Fatalf("unlock: %v %s", err, out)
+	}
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+		t.Fatalf("clean again: %v", err)
+	}
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != "" {
+		t.Fatalf("the claim must be released: %q", owner)
+	}
+}
+
 func TestCleanPrunesAWorktreeDeletedByHandInsideItsRepo(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)

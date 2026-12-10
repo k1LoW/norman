@@ -430,6 +430,11 @@ func collectArtifacts(dir string) map[string][]byte {
 func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	is := v.Issue
 	left, err := s.teardown(ctx, is)
+	if len(left.Panes) > 0 || left.Tab != "" {
+		// Done drops the panes and tab from the record and no pass looks at a done job again, so
+		// the job stays active until the next pass closes them.
+		return err
+	}
 	if err != nil {
 		s.logf(slog.LevelWarn, "teardown", "job", ledger.ShortID(is.ID), "err", err)
 	}
@@ -470,8 +475,9 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 	if is.Tab != "" {
 		t, ok, err := s.H.GetTab(ctx, is.Tab)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("look up tab %s: %w", is.Tab, err))
-			left.Tab = is.Tab
+			// Closing the panes would close the tab with the last one, and the workspace could then
+			// no longer be found, so nothing is closed.
+			return ops.Remains{Panes: is.Panes, Tab: is.Tab, Worktrees: is.Worktrees}, fmt.Errorf("look up tab %s: %w", is.Tab, err)
 		}
 		if ok {
 			ws = t.WorkspaceID
