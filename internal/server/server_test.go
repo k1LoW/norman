@@ -1587,3 +1587,49 @@ func TestSplitCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryFailedAgentStepClosesTheEarlierPane(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ label: "work", prompt: "work" }); }`})
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "failed", "summary": "broken"}
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("one", "")
+	e.passes(4)
+	if e.state_(id) != ledger.StateFailed {
+		e.dump(id)
+		t.Fatalf("want failed, got %s", e.state_(id))
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	old := v.Steps[0].Pane()
+	if ag, ok, _ := e.fake.GetAgent(e.ctx, old); !ok || ag.Kind == "" {
+		t.Fatalf("the failed step's claude must still be in its pane: %v", e.fake.Calls)
+	}
+	if err := ops.Retry(e.ctx, e.l, id); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done after retry, got %s", e.state_(id))
+	}
+	if !slices.Contains(e.fake.Calls, "pane.close "+old) {
+		t.Fatalf("the earlier attempt's pane must be closed: %v", e.fake.Calls)
+	}
+	opened := 0
+	for _, c := range e.fake.Calls {
+		if strings.HasPrefix(c, "tab.create ") || strings.HasPrefix(c, "workspace.create ") {
+			opened++
+		}
+	}
+	if opened != 1 {
+		t.Fatalf("the retried step must open its pane in the job's tab: %v", e.fake.Calls)
+	}
+}

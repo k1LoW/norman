@@ -333,11 +333,22 @@ func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 	if err != nil {
 		return err
 	}
+	// Closed after the new pane is open, because closing the last pane of the job's tab first
+	// would close the tab and the new pane would open a tab of its own.
+	released, releaseErr := s.releaseName(ctx, v, name)
 	resume = resume || a.sessionUsedBefore()
 	// Background work dies with the claude process that ran it.
 	job.ClearBackground(s.Paths, st.Session)
 	args := s.claudeArgs(a, settings, resume)
-	startErr := s.startAgent(ctx, pane, name, args)
+	var alsoRetry []string
+	if released {
+		// Herdr keeps the name of the claude just closed registered for a moment.
+		alsoRetry = append(alsoRetry, "agent_name_taken")
+	}
+	startErr := releaseErr
+	if startErr == nil {
+		startErr = s.startAgent(ctx, pane, name, args, alsoRetry...)
+	}
 	var ae *herdr.APIError
 	if errors.As(startErr, &ae) && ae.Code == "agent_not_ready" {
 		startErr = nil // blocked at startup; judged from the agent state next
@@ -364,6 +375,29 @@ func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 		return s.finishAgent(ctx, a, "failed", nil, what+": "+startErr.Error())
 	}
 	return nil
+}
+
+// releaseName closes the job's panes whose claude holds name, the claude of an earlier attempt of
+// the step (a failed job keeps its panes), which Herdr would otherwise refuse the new claude's name
+// for. Only the job's own panes are closed, so a name held elsewhere still fails the start. It
+// reports whether a pane was closed.
+func (s *Server) releaseName(ctx context.Context, v *job.View, name string) (bool, error) {
+	agents, err := s.H.ListAgents(ctx)
+	if err != nil {
+		return false, err
+	}
+	closed := false
+	for _, ag := range agents {
+		if ag.Name != name || !slices.Contains(v.Issue.Panes, ag.PaneID) {
+			continue
+		}
+		s.logf(slog.LevelInfo, "closing the pane of an earlier claude", "job", ledger.ShortID(v.Issue.ID), "pane", ag.PaneID, "name", name)
+		if err := s.H.ClosePane(ctx, ag.PaneID); err != nil {
+			return false, err
+		}
+		closed = true
+	}
+	return closed, nil
 }
 
 // startAgent retries while a fresh pane's shell is still starting. Herdr refuses agent.start with

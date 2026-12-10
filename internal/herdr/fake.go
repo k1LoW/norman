@@ -193,6 +193,12 @@ func (f *Fake) StartAgent(_ context.Context, paneID, name string, args []string)
 		f.mu.Unlock()
 		return &APIError{Method: "agent.start", Code: "agent_name_taken", Message: name + " is already used"}
 	}
+	for _, o := range f.Panes {
+		if o.ID != paneID && o.Kind != "" && o.Name == name {
+			f.mu.Unlock()
+			return &APIError{Method: "agent.start", Code: "agent_name_taken", Message: name + " is already used"}
+		}
+	}
 	if f.StartBusy > 0 {
 		f.StartBusy--
 		f.mu.Unlock()
