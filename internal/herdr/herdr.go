@@ -46,6 +46,21 @@ type Pane struct {
 	Status      Status
 }
 
+// SplitDirection is where pane.split puts the new pane next to its target.
+type SplitDirection string
+
+const (
+	SplitRight SplitDirection = "right"
+	SplitDown  SplitDirection = "down"
+)
+
+// PaneRect is where a pane sits in its tab, in terminal cells.
+type PaneRect struct {
+	PaneID        string
+	X, Y          int
+	Width, Height int
+}
+
 type Tab struct {
 	TabID       string
 	WorkspaceID string
@@ -71,7 +86,9 @@ type Herdr interface {
 
 	CreateWorkspace(ctx context.Context, label, cwd string, env map[string]string) (workspaceID, tabID, rootPane string, err error)
 	CreateTab(ctx context.Context, workspaceID, label, cwd string, env map[string]string) (tabID, rootPane string, err error)
-	SplitPane(ctx context.Context, targetPane, cwd string, env map[string]string) (paneID string, err error)
+	SplitPane(ctx context.Context, targetPane string, dir SplitDirection, cwd string, env map[string]string) (paneID string, err error)
+	// PaneLayout returns the rect of every pane in the tab that holds the pane.
+	PaneLayout(ctx context.Context, paneID string) ([]PaneRect, error)
 	GetTab(ctx context.Context, tabID string) (Tab, bool, error) //nostyle:getters
 	ListPanes(ctx context.Context, workspaceID string) ([]Pane, error)
 	ClosePane(ctx context.Context, paneID string) error

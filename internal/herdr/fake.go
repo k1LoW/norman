@@ -28,6 +28,8 @@ type Fake struct {
 	AgentErr error
 	// CloseErr makes ClosePane fail and leave the pane.
 	CloseErr error
+	// LayoutErr makes PaneLayout fail.
+	LayoutErr error
 	// CloseWorkspaceErr makes CloseWorkspace fail and leave the workspace.
 	CloseWorkspaceErr error
 	// StartBusy makes the next StartBusy calls of StartAgent fail as a pane whose shell is not
@@ -49,6 +51,12 @@ type Fake struct {
 	subs []func(Event)
 }
 
+// FakeTabWidth and FakeTabHeight are the size of every fake tab, that of a real job tab seen with too narrow panes.
+const (
+	FakeTabWidth  = 161
+	FakeTabHeight = 52
+)
+
 type FakePane struct {
 	ID, TabID, WorkspaceID, Cwd, Name string
 	Env                               map[string]string
@@ -61,6 +69,8 @@ type FakePane struct {
 	Typed string
 	// NotInteractive makes GetAgent report the agent as not taking input yet.
 	NotInteractive bool
+	// Rect is where the pane sits in its tab; splits halve it as Herdr does, closes give nothing back.
+	Rect PaneRect
 }
 
 func NewFake() *Fake {
@@ -75,7 +85,7 @@ func (f *Fake) CreateWorkspace(_ context.Context, label, cwd string, env map[str
 	ws, tab, pane := f.id("w"), f.id("t"), f.id("p")
 	f.Workspaces[ws] = label
 	f.Tabs[tab] = Tab{TabID: tab, WorkspaceID: ws}
-	f.Panes[pane] = &FakePane{ID: pane, TabID: tab, WorkspaceID: ws, Cwd: cwd, Env: env, Status: StatusUnknown}
+	f.Panes[pane] = &FakePane{ID: pane, TabID: tab, WorkspaceID: ws, Cwd: cwd, Env: env, Status: StatusUnknown, Rect: fullTab()}
 	f.record("workspace.create " + label)
 	return ws, tab, pane, nil
 }
@@ -88,12 +98,12 @@ func (f *Fake) CreateTab(_ context.Context, ws, label, cwd string, env map[strin
 	}
 	tab, pane := f.id("t"), f.id("p")
 	f.Tabs[tab] = Tab{TabID: tab, WorkspaceID: ws, Label: label}
-	f.Panes[pane] = &FakePane{ID: pane, TabID: tab, WorkspaceID: ws, Cwd: cwd, Env: env, Status: StatusUnknown}
+	f.Panes[pane] = &FakePane{ID: pane, TabID: tab, WorkspaceID: ws, Cwd: cwd, Env: env, Status: StatusUnknown, Rect: fullTab()}
 	f.record("tab.create " + label)
 	return tab, pane, nil
 }
 
-func (f *Fake) SplitPane(_ context.Context, target, cwd string, env map[string]string) (string, error) {
+func (f *Fake) SplitPane(_ context.Context, target string, dir SplitDirection, cwd string, env map[string]string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t, ok := f.Panes[target]
@@ -101,10 +111,47 @@ func (f *Fake) SplitPane(_ context.Context, target, cwd string, env map[string]s
 		return "", &APIError{Method: "pane.split", Code: "pane_not_found", Message: target}
 	}
 	p := f.id("p")
-	f.Panes[p] = &FakePane{ID: p, TabID: t.TabID, WorkspaceID: t.WorkspaceID, Cwd: cwd, Env: env, Status: StatusUnknown}
-	f.record("pane.split " + target)
+	r := t.Rect
+	switch dir {
+	case SplitRight:
+		t.Rect.Width = r.Width - r.Width/2
+		r.X += t.Rect.Width
+		r.Width /= 2
+	case SplitDown:
+		t.Rect.Height = r.Height - r.Height/2
+		r.Y += t.Rect.Height
+		r.Height /= 2
+	default:
+		return "", &APIError{Method: "pane.split", Code: "invalid_params", Message: string(dir)}
+	}
+	r.PaneID = p
+	f.Panes[p] = &FakePane{ID: p, TabID: t.TabID, WorkspaceID: t.WorkspaceID, Cwd: cwd, Env: env, Status: StatusUnknown, Rect: r}
+	f.record(fmt.Sprintf("pane.split %s %s", target, dir))
 	return p, nil
 }
+
+func (f *Fake) PaneLayout(_ context.Context, paneID string) ([]PaneRect, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.LayoutErr != nil {
+		return nil, f.LayoutErr
+	}
+	t, ok := f.Panes[paneID]
+	if !ok {
+		return nil, &APIError{Method: "pane.layout", Code: "pane_not_found", Message: paneID}
+	}
+	var out []PaneRect
+	for _, p := range f.Panes {
+		if p.TabID == t.TabID {
+			r := p.Rect
+			r.PaneID = p.ID
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func fullTab() PaneRect { return PaneRect{Width: FakeTabWidth, Height: FakeTabHeight} }
 
 func (f *Fake) GetTab(_ context.Context, id string) (Tab, bool, error) { //nostyle:getters
 	f.mu.Lock()

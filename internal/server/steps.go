@@ -619,15 +619,20 @@ func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pa
 	_ = os.MkdirAll(cwd, 0o755)
 	if is.Tab != "" {
 		if _, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
+			var live []string
 			for _, p := range is.Panes {
 				if a, ok := s.paneAlive(ctx, p); ok && a.TabID == is.Tab {
-					pane, err = s.H.SplitPane(ctx, p, cwd, nil)
-					if err == nil {
-						_ = s.H.RenamePane(ctx, pane, name)
-						s.subscribePane(ctx, pane)
-					}
-					return pane, "", err
+					live = append(live, p)
 				}
+			}
+			if len(live) > 0 {
+				target, dir := s.splitTarget(ctx, live)
+				pane, err = s.H.SplitPane(ctx, target, dir, cwd, nil)
+				if err == nil {
+					_ = s.H.RenamePane(ctx, pane, name)
+					s.subscribePane(ctx, pane)
+				}
+				return pane, "", err
 			}
 		}
 	}
@@ -651,6 +656,81 @@ func (s *Server) newPane(ctx context.Context, v *job.View, cwd, name string) (pa
 	s.subscribePane(ctx, pane)
 	return pane, tab, nil
 }
+
+// splitTarget picks which of the job's live panes to split, and how, so that the panes of a tab
+// stay about the same size. Without a layout it splits the first one to the right, which is
+// still a working pane, only an unbalanced one.
+func (s *Server) splitTarget(ctx context.Context, live []string) (string, herdr.SplitDirection) {
+	layout, err := s.H.PaneLayout(ctx, live[0])
+	if err != nil {
+		s.Log.Warn("pane layout", "pane", live[0], "err", err)
+		return live[0], herdr.SplitRight
+	}
+	return largestPane(layout, live)
+}
+
+// largestPane returns the live pane with the largest area, the earliest of live on a tie, and
+// the direction to split it. A terminal cell is about twice as tall as it is wide, so a pane more
+// than twice as wide as tall is split right and any other down, which keeps the halves closest to
+// square. The other direction is taken when only it keeps every pane at least half the size of
+// the largest: an odd width or height leaves one half a cell short, and on a pane at the 2x
+// threshold that can tip the preferred split below half.
+func largestPane(layout []herdr.PaneRect, live []string) (string, herdr.SplitDirection) {
+	var rects []herdr.PaneRect
+	for _, p := range live {
+		for _, r := range layout {
+			if r.PaneID == p {
+				rects = append(rects, r)
+			}
+		}
+	}
+	if len(rects) == 0 {
+		return live[0], herdr.SplitRight
+	}
+	t := 0
+	for i, r := range rects {
+		if area(r) > area(rects[t]) {
+			t = i
+		}
+	}
+	target := rects[t]
+	pref, alt := herdr.SplitDown, herdr.SplitRight
+	if target.Width > 2*target.Height {
+		pref, alt = alt, pref
+	}
+	minRest, maxRest := -1, 0
+	for i, r := range rects {
+		if i == t {
+			continue
+		}
+		if minRest < 0 || area(r) < minRest {
+			minRest = area(r)
+		}
+		maxRest = max(maxRest, area(r))
+	}
+	// balance is the smallest pane over the largest after the split, compared as a fraction
+	// small/large without dividing.
+	balance := func(dir herdr.SplitDirection) (small, large int) {
+		w, h := target.Width, target.Height
+		lo, hi := (w/2)*h, (w-w/2)*h
+		if dir == herdr.SplitDown {
+			lo, hi = w*(h/2), w*(h-h/2)
+		}
+		small, large = lo, max(hi, maxRest)
+		if minRest >= 0 {
+			small = min(small, minRest)
+		}
+		return small, large
+	}
+	ps, pl := balance(pref)
+	as, al := balance(alt)
+	if 2*ps < pl && 2*as >= al {
+		return target.PaneID, alt
+	}
+	return target.PaneID, pref
+}
+
+func area(r herdr.PaneRect) int { return r.Width * r.Height }
 
 func (s *Server) factoryWorkspace(ctx context.Context, except string) string {
 	issues, err := s.L.ListIssues(ctx)
