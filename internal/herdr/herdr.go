@@ -34,6 +34,8 @@ type Agent struct {
 	Status Status
 	// LaunchPending is true while Herdr is still starting the agent it was asked to start.
 	LaunchPending bool
+	// InteractiveReady is true once the agent takes input at its prompt.
+	InteractiveReady bool
 }
 
 type Pane struct {
@@ -83,6 +85,7 @@ type Herdr interface {
 	ListAgents(ctx context.Context) ([]Agent, error)
 	ReadAgent(ctx context.Context, target string, lines int) (string, error)
 	SendKeys(ctx context.Context, target string, keys []string) error
+	SendText(ctx context.Context, paneID, text string) error
 
 	RunInPane(ctx context.Context, paneID, text string) error
 	PaneSendKeys(ctx context.Context, paneID string, keys []string) error

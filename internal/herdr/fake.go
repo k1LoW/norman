@@ -3,6 +3,7 @@ package herdr
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -54,6 +55,10 @@ type FakePane struct {
 	Args                              []string
 	Prompts                           []string
 	Screen                            string
+	// Typed is text sent with SendText and not yet submitted, as it sits in claude's input.
+	Typed string
+	// NotInteractive makes GetAgent report the agent as not taking input yet.
+	NotInteractive bool
 }
 
 func NewFake() *Fake {
@@ -217,6 +222,8 @@ func (f *Fake) Prompt(_ context.Context, target, text string) error {
 		f.mu.Unlock()
 		return &APIError{Method: "agent.prompt", Code: "agent_not_ready", Message: target}
 	}
+	text = p.Typed + text
+	p.Typed = ""
 	p.Prompts = append(p.Prompts, text)
 	p.Status = StatusWorking
 	f.record("agent.prompt " + target)
@@ -241,7 +248,7 @@ func (f *Fake) GetAgent(_ context.Context, target string) (Agent, bool, error) {
 	if p == nil {
 		return Agent{}, false, nil
 	}
-	return Agent{PaneID: p.ID, TabID: p.TabID, WorkspaceID: p.WorkspaceID, Name: p.Name, Kind: p.Kind, Status: p.Status}, true, nil
+	return Agent{PaneID: p.ID, TabID: p.TabID, WorkspaceID: p.WorkspaceID, Name: p.Name, Kind: p.Kind, Status: p.Status, InteractiveReady: p.Kind != "" && !p.NotInteractive}, true, nil
 }
 
 func (f *Fake) ListAgents(context.Context) ([]Agent, error) {
@@ -269,11 +276,26 @@ func (f *Fake) SendKeys(_ context.Context, target string, keys []string) error {
 	f.mu.Lock()
 	p := f.pane(target)
 	f.record(fmt.Sprintf("agent.send_keys %s %v", target, keys))
+	if p != nil && slices.Equal(keys, []string{"ctrl+u"}) {
+		p.Typed = ""
+	}
 	cb := f.OnKeys
 	f.mu.Unlock()
 	if cb != nil && p != nil {
 		cb(p, keys)
 	}
+	return nil
+}
+
+func (f *Fake) SendText(_ context.Context, paneID, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.Panes[paneID]
+	if !ok {
+		return &APIError{Method: "pane.send_text", Code: "pane_not_found", Message: paneID}
+	}
+	p.Typed += text
+	f.record(fmt.Sprintf("pane.send_text %s %q", paneID, text))
 	return nil
 }
 

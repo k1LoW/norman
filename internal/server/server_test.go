@@ -1486,3 +1486,88 @@ export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
 		t.Fatalf("settings must refuse instead of prompting: %s", b)
 	}
 }
+
+const slashAgent = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "/probe:run go\nmore", timeout: "1h" }); }`
+
+// recordPrompts keeps every prompt claude receives, since a done job's panes are closed.
+func (e *env) recordPrompts() *[]string {
+	var out []string
+	next := e.fake.OnPrompt
+	e.fake.OnPrompt = func(p *herdr.FakePane, text string) {
+		out = append(out, text)
+		next(p, text)
+	}
+	return &out
+}
+
+func TestSlashCommandIsTypedBeforeThePrompt(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": slashAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }
+	ps := e.recordPrompts()
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	calls, _ := e.fake.Snapshot()
+	joined := strings.Join(calls, "\n")
+	typed := strings.Index(joined, `pane.send_text`)
+	if typed < 0 || typed > strings.Index(joined, "agent.prompt") || !strings.Contains(joined, `"/probe:run go "`) {
+		t.Fatalf("the command line is typed, then the rest prompted: %v", calls)
+	}
+	if len(*ps) != 1 || !strings.HasPrefix((*ps)[0], "/probe:run go more\n") {
+		t.Fatalf("claude gets the command with the rest as its arguments: %q", *ps)
+	}
+}
+
+func TestSlashCommandIsTypedOnceWhenThePromptIsRejected(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": slashAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }
+	e.fake.OnStart = func(p *herdr.FakePane, _ []string) { p.NotInteractive = true }
+	e.fake.PromptNotReady = 1
+	ps := e.recordPrompts()
+	id := e.file("one", "")
+	e.passes(3)
+	if calls, _ := e.fake.Snapshot(); strings.Contains(strings.Join(calls, "\n"), "pane.send_text") {
+		t.Fatalf("nothing is typed to a claude not taking input: %v", calls)
+	}
+	for _, p := range e.fake.Panes {
+		p.NotInteractive = false
+	}
+	e.passes(3)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	calls, _ := e.fake.Snapshot()
+	if n := strings.Count(strings.Join(calls, "\n"), "pane.send_text"); n != 2 {
+		t.Fatalf("typed once for the rejected prompt and once for the delivered one: %v", calls)
+	}
+	if len(*ps) != 1 || strings.Count((*ps)[0], "/probe:run") != 1 {
+		t.Fatalf("the command reaches claude once: %q", *ps)
+	}
+}
+
+func TestSplitCommand(t *testing.T) {
+	tests := []struct {
+		text, cmd, rest string
+		ok              bool
+	}{
+		{"/pstack:interrogate\nscope", "/pstack:interrogate", "scope", true},
+		{"/poteto-mode fix it\nmore", "/poteto-mode fix it", "more", true},
+		{"/tmp/x is the file\nmore", "", "/tmp/x is the file\nmore", false},
+		{"/probe", "", "/probe", false},
+		{"review this\n/probe", "", "review this\n/probe", false},
+	}
+	for _, tt := range tests {
+		cmd, rest, ok := splitCommand(tt.text)
+		if cmd != tt.cmd || rest != tt.rest || ok != tt.ok {
+			t.Errorf("splitCommand(%q) = %q, %q, %v, want %q, %q, %v", tt.text, cmd, rest, ok, tt.cmd, tt.rest, tt.ok)
+		}
+	}
+}
