@@ -3011,7 +3011,6 @@ func TestLargestPaneKeepsPanesAtLeastHalfTheLargest(t *testing.T) {
 							}
 						}
 					}
-					break
 				}
 				p, err := f.SplitPane(ctx, pane, dir, "/", nil)
 				if err != nil {
