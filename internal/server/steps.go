@@ -101,15 +101,31 @@ func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) er
 		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "worktree: no repo (pass repo or file the issue with a subject)", nil)
 	}
 	ref := ledger.WorktreeClaimRef(repo, a.Branch)
-	ok, err := ops.ClaimFor(ctx, s.L, ref, v.Issue.ID)
+	taken, err := s.L.Claim(ctx, ref, v.Issue.ID)
 	if err != nil {
 		return err
 	}
-	if !ok {
-		return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": "", "claimed": false}, "", nil)
+	if !taken {
+		// A claim the job already holds, from a recorded worktree, counts as taken but is not
+		// given back on a failure below.
+		owner, _, err := s.L.ClaimOwner(ctx, ref)
+		if err != nil {
+			return err
+		}
+		if owner != v.Issue.ID {
+			return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": "", "claimed": false}, "", nil)
+		}
+	}
+	// A claim taken here is not recorded on the issue until the step succeeds, so nothing else
+	// would release it.
+	giveBack := func() {
+		if taken {
+			_ = s.L.ReleaseOwned(ctx, ref, v.Issue.ID)
+		}
 	}
 	dir, err := ghqPath(ctx, repo)
 	if err != nil {
+		giveBack()
 		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, err.Error(), nil)
 	}
 	path := filepath.Join(dir, ".worktrees", a.Branch)
@@ -117,14 +133,15 @@ func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) er
 		var args []string
 		if a.Existing {
 			if out, err := gitIn(ctx, dir, "fetch"); err != nil {
-				return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": true}, "git fetch: "+out, nil)
+				giveBack()
+				return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "git fetch: "+out, nil)
 			}
 			args = []string{"worktree", "add", path, a.Branch}
 		} else {
 			args = []string{"worktree", "add", "-b", a.Branch, path}
 		}
 		if out, err := gitIn(ctx, dir, args...); err != nil {
-			_ = s.L.Release(ctx, ref)
+			giveBack()
 			return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "git "+strings.Join(args, " ")+": "+out, nil)
 		}
 	}

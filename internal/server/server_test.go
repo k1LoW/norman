@@ -2677,6 +2677,30 @@ func TestCleanKeepsALockedWorktreeRegistration(t *testing.T) {
 	}
 }
 
+func TestWorktreeStepGivesBackTheClaimWhenTheRepoCannotBeFound(t *testing.T) {
+	e := newEnv(t)
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "ghq"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { //nolint:gosec // a test script
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	e.push(map[string]string{"workflows/wt/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.worktree({ repo: "o/r", branch: "b" });
+}`})
+	id := e.file("wt", "")
+	e.passes(3)
+	v, _ := job.Load(e.ctx, e.l, id)
+	if len(v.Steps) != 1 || v.Steps[0].Finished == nil || v.Steps[0].Finished.Status != "failed" {
+		e.dump(id)
+		t.Fatal("the worktree step must fail")
+	}
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, ledger.WorktreeClaimRef("o/r", "b")); owner != "" {
+		t.Fatalf("a claim for a worktree that was never made must be given back: %q", owner)
+	}
+}
+
 func TestCleanPrunesAWorktreeDeletedByHandInsideItsRepo(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
