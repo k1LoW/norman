@@ -1560,6 +1560,7 @@ func TestSplitCommand(t *testing.T) {
 	}{
 		{"/pstack:interrogate\nscope", "/pstack:interrogate", "scope", true},
 		{"/poteto-mode fix it\nmore", "/poteto-mode fix it", "more", true},
+		{"/probe\r\nscope", "/probe", "scope", true},
 		{"/tmp/x is the file\nmore", "", "/tmp/x is the file\nmore", false},
 		{"/probe", "", "/probe", false},
 		{"review this\n/probe", "", "review this\n/probe", false},

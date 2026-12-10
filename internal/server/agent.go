@@ -478,6 +478,8 @@ var commandRe = regexp.MustCompile(`^/[A-Za-z0-9_][A-Za-z0-9_:.-]*(\s|$)`)
 // the rest. A path such as /tmp/x is not a command.
 func splitCommand(text string) (cmd, rest string, ok bool) {
 	line, rest, found := strings.Cut(text, "\n")
+	// A carriage return typed with the line would submit it before its arguments.
+	line = strings.TrimSuffix(line, "\r")
 	if !found || !commandRe.MatchString(line) {
 		return "", text, false
 	}
