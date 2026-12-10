@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.4.0](https://github.com/k1LoW/norman/compare/v0.3.0...v0.4.0) - 2026-12-10
+
+### New Features 🎉
+- feat!: accept any text as a job subject and take the body through -m or -F by @k1LoW in https://github.com/k1LoW/norman/pull/21
+### Fix bug 🐛
+- fix: split the largest pane of a job's tab so its panes stay balanced by @k1LoW in https://github.com/k1LoW/norman/pull/22
+
 ## [v0.3.0](https://github.com/k1LoW/norman/compare/v0.2.1...v0.3.0) - 2026-12-10
 
 ### New Features 🎉
