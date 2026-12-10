@@ -2521,7 +2521,7 @@ func TestCleanKeepsTheWorktreeRecordedWhenTheClaimCannotBeReleased(t *testing.T)
 // tabLookupFails makes GetTab fail, as when the Herdr socket does not answer.
 type tabLookupFails struct{ herdr.Herdr }
 
-func (tabLookupFails) GetTab(context.Context, string) (herdr.Tab, bool, error) {
+func (*tabLookupFails) GetTab(context.Context, string) (herdr.Tab, bool, error) { //nostyle:getters
 	return herdr.Tab{}, false, errors.New("herdr does not answer")
 }
 
@@ -2529,7 +2529,7 @@ func TestCleanClosesNothingWhenTheTabLookupFails(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
 	before, _, _ := e.l.Current(e.ctx, id)
-	e.srv.H = tabLookupFails{e.fake}
+	e.srv.H = &tabLookupFails{e.fake}
 	err := e.srv.Clean(e.ctx, id, time.Time{})
 	e.srv.H = e.fake
 	if err == nil {
