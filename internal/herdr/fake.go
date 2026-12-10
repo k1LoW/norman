@@ -28,6 +28,8 @@ type Fake struct {
 	AgentErr error
 	// CloseErr makes ClosePane fail and leave the pane.
 	CloseErr error
+	// CloseWorkspaceErr makes CloseWorkspace fail and leave the workspace.
+	CloseWorkspaceErr error
 	// StartBusy makes the next StartBusy calls of StartAgent fail as a pane whose shell is not
 	// ready yet.
 	StartBusy int
@@ -169,7 +171,20 @@ func (f *Fake) CloseTab(_ context.Context, id string) error {
 func (f *Fake) CloseWorkspace(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.CloseWorkspaceErr != nil {
+		return f.CloseWorkspaceErr
+	}
 	delete(f.Workspaces, id)
+	for tid, t := range f.Tabs {
+		if t.WorkspaceID == id {
+			delete(f.Tabs, tid)
+		}
+	}
+	for pid, p := range f.Panes {
+		if p.WorkspaceID == id {
+			delete(f.Panes, pid)
+		}
+	}
 	f.record("workspace.close " + id)
 	return nil
 }

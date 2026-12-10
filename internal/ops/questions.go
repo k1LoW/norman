@@ -250,14 +250,10 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
 		return fmt.Errorf("issue %s is %s; only failed or canceled issues can be retried", id, is.State)
 	}
-	evs, err := l.EventsAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
-	if err != nil {
+	if cleaned, err := wasCleaned(ctx, l, mustResolve(ctx, l, ledger.MainRef), id); err != nil {
 		return err
-	}
-	for _, e := range evs {
-		if e.Type == ledger.EvIssueCleaned {
-			return fmt.Errorf("issue %s was cleaned; file a new issue instead", id)
-		}
+	} else if cleaned {
+		return errCleaned(id)
 	}
 	if is.Subject != "" {
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
@@ -274,10 +270,23 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 		if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
 			return fmt.Errorf("issue %s is %s", id, is.State)
 		}
+		// Clean leaves the state as it is, so only the event shows a clean that landed after the
+		// check above.
+		if cleaned, err := wasCleaned(tx.Context(), l, tx.Base, id); err != nil {
+			return err
+		} else if cleaned {
+			return errCleaned(id)
+		}
 		is.State = ledger.StateQueued
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s retrying", ledger.Timestamp(tx.Time)))
 		return tx.PutIssue(is)
 	})
+	if errors.Is(err, ErrCleaned) && is.Subject != "" {
+		// The claim was taken above for a job that will never run again. On other errors it is
+		// kept, since a retry that won concurrently holds it under the same job ID.
+		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
+		_ = l.ReleaseOwned(ctx, ref, id)
+	}
 	return err
 }
 

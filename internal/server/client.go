@@ -18,6 +18,9 @@ import (
 type Request struct {
 	Op    string   `json:"op"`
 	Known []string `json:"known,omitempty"`
+	ID    string   `json:"id,omitempty"`
+	// Before is the --older-than cutoff of a clean request.
+	Before *time.Time `json:"before,omitempty"`
 }
 
 // Response is the server's one-line JSON reply.

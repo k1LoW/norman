@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -106,24 +108,35 @@ func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) er
 	if !ok {
 		return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": "", "claimed": false}, "", nil)
 	}
+	recorded := slices.ContainsFunc(v.Issue.Worktrees, func(w ledger.Worktree) bool { return w.Repo == repo && w.Branch == a.Branch })
+	// fail gives back a claim that no recorded worktree stands for, since nothing else would release
+	// it. When that fails the step stays in flight, and the next pass finds the claim still held
+	// without a record and tries again.
+	fail := func(reason string) error {
+		if !recorded {
+			if err := s.L.ReleaseOwned(ctx, ref, v.Issue.ID); err != nil {
+				return fmt.Errorf("release claim %s: %w", ref, err)
+			}
+		}
+		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, reason, nil)
+	}
 	dir, err := ghqPath(ctx, repo)
 	if err != nil {
-		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, err.Error(), nil)
+		return fail(err.Error())
 	}
 	path := filepath.Join(dir, ".worktrees", a.Branch)
 	if _, err := os.Stat(path); err != nil {
 		var args []string
 		if a.Existing {
 			if out, err := gitIn(ctx, dir, "fetch"); err != nil {
-				return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": true}, "git fetch: "+out, nil)
+				return fail("git fetch: " + out)
 			}
 			args = []string{"worktree", "add", path, a.Branch}
 		} else {
 			args = []string{"worktree", "add", "-b", a.Branch, path}
 		}
 		if out, err := gitIn(ctx, dir, args...); err != nil {
-			_ = s.L.Release(ctx, ref)
-			return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "git "+strings.Join(args, " ")+": "+out, nil)
+			return fail("git " + strings.Join(args, " ") + ": " + out)
 		}
 	}
 	wt := ledger.Worktree{Repo: repo, Branch: a.Branch, Path: path}
@@ -167,8 +180,8 @@ func gitIn(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func removeWorktree(ctx context.Context, w ledger.Worktree) error {
-	if _, err := os.Stat(w.Path); err != nil {
-		return nil
+	if _, err := os.Stat(w.Path); errors.Is(err, fs.ErrNotExist) {
+		return pruneWorktree(ctx, w)
 	}
 	common, err := gitIn(ctx, w.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
@@ -179,6 +192,100 @@ func removeWorktree(ctx context.Context, w ledger.Worktree) error {
 		return fmt.Errorf("%w: %s", err, out)
 	}
 	return nil
+}
+
+// pruneWorktree drops the registration git keeps for a worktree whose directory was deleted by
+// hand, which would otherwise stop the branch from being checked out at that path again. The
+// repository is looked for in the path's nearest existing ancestor first, then through ghq
+// without cloning. A ghq that cannot be asked, missing ones included, is an error rather than
+// "nothing to prune", so the worktree and its claim stay recorded until the lookup works.
+func pruneWorktree(ctx context.Context, w ledger.Worktree) error {
+	want := canonicalPath(w.Path)
+	for d := filepath.Dir(w.Path); ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			if done, err := pruneIn(ctx, d, want, w.Path); done || err != nil {
+				return err
+			}
+			break
+		}
+		if d == filepath.Dir(d) {
+			break
+		}
+	}
+	out, err := exec.CommandContext(ctx, "ghq", "list", "--full-path", "--exact", w.Repo).Output() //nolint:gosec // a fixed ghq subcommand
+	if err != nil {
+		var stderr []byte
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+			stderr = ee.Stderr
+		}
+		return fmt.Errorf("find %s with ghq to prune worktree %s: %w: %s", w.Repo, w.Path, err, stderr)
+	}
+	lines := strings.Fields(string(out))
+	if len(lines) == 0 {
+		return nil
+	}
+	_, err = pruneIn(ctx, lines[0], want, w.Path)
+	return err
+}
+
+// pruneIn prunes the registration of the worktree at the canonical path want from the repository
+// containing dir, and reports whether that repository registered it.
+func pruneIn(ctx context.Context, dir, want, path string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--git-dir")
+	// git translates its messages, and the one below is matched as text.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if strings.Contains(string(out), "not a git repository") {
+			return false, nil
+		}
+		return false, fmt.Errorf("git rev-parse in %s: %w: %s", dir, err, out)
+	}
+	registered, err := worktreeRegistered(ctx, dir, want)
+	if err != nil || !registered {
+		return false, err
+	}
+	if out, err := gitIn(ctx, dir, "worktree", "prune"); err != nil {
+		return true, fmt.Errorf("git worktree prune: %w: %s", err, out)
+	}
+	// prune keeps a locked registration without saying so.
+	if registered, err = worktreeRegistered(ctx, dir, want); err != nil {
+		return true, err
+	}
+	if registered {
+		return true, fmt.Errorf("git still registers worktree %s after prune; it may be locked (git worktree unlock)", path)
+	}
+	return true, nil
+}
+
+// worktreeRegistered reports whether the repository containing dir registers a worktree at the
+// canonical path want.
+func worktreeRegistered(ctx context.Context, dir, want string) (bool, error) {
+	out, err := gitIn(ctx, dir, "worktree", "list", "--porcelain")
+	if err != nil {
+		return false, fmt.Errorf("git worktree list in %s: %w: %s", dir, err, out)
+	}
+	for l := range strings.SplitSeq(out, "\n") {
+		if p, ok := strings.CutPrefix(l, "worktree "); ok && canonicalPath(p) == want {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// canonicalPath resolves symlinks in the longest existing prefix of p, since git reports
+// worktree paths resolved (/private/var on macOS) while the recorded path may not be.
+func canonicalPath(p string) string {
+	p = filepath.Clean(p)
+	var rest []string
+	for d := p; ; d = filepath.Dir(d) {
+		if r, err := filepath.EvalSymlinks(d); err == nil {
+			return filepath.Join(append([]string{r}, rest...)...)
+		}
+		if d == filepath.Dir(d) {
+			return p
+		}
+		rest = append([]string{filepath.Base(d)}, rest...)
+	}
 }
 
 // worktreeList returns the worktree paths of the repo containing dir.

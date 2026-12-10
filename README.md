@@ -88,8 +88,9 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 | `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes, and print it. Returns with nothing after `wait.idle_return`. Does not start the server (`--json`, `--known <id>` to skip items already shown, `--since <time>` to report jobs done from that time, now by default) |
 | `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question |
-| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept |
+| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean` |
 | `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
+| `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
 | `norman approve <id>` | Move a proposed issue to queued |
 | `norman board` | Show the server's log, queue and running jobs |
 | `norman server start\|stop\|restart\|status` | Manage the server |
@@ -187,7 +188,7 @@ if (!wt.claimed) return;
 w.agent({ label: "fix", cwd: wt.path, prompt: w.request });
 ```
 
-`w.worktree()` adds a git worktree at `.worktrees/<branch>` of the repo in the subject (or `repo`), which ghq finds or clones. Pass `existing: true` to check out a branch that already exists. A branch is held by one job at a time: when another job holds it, `claimed` is false and `path` is empty. The worktree is removed when the job is done, and kept when it is stopped or fails.
+`w.worktree()` adds a git worktree at `.worktrees/<branch>` of the repo in the subject (or `repo`), which ghq finds or clones. Pass `existing: true` to check out a branch that already exists. A branch is held by one job at a time: when another job holds it, `claimed` is false and `path` is empty. The worktree is removed when the job is done, and kept when it is stopped or fails until `norman clean` removes it.
 
 The workflow's JavaScript has no access to the outside world (no `fetch`, timers, files or environment). Everything that touches the world goes through a step, and every step is recorded in the ledger, so a job can be replayed after a restart. Run `norman types` to get `norman.d.ts`, the typed SDK, in the ledger.
 

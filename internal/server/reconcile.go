@@ -124,6 +124,9 @@ func (s *Server) notifyState(ctx context.Context, id string) {
 	if last.Before(s.started.Add(-time.Second)) {
 		return // entered before this server started; already notified then
 	}
+	if v.Cleaned {
+		return
+	}
 	short := ledger.ShortID(id)
 	switch v.Issue.State {
 	case ledger.StateWaiting:
@@ -426,28 +429,20 @@ func collectArtifacts(dir string) map[string][]byte {
 // again after a crash is harmless because closing a missing pane does nothing.
 func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	is := v.Issue
-	for _, p := range is.Panes {
-		if err := s.H.ClosePane(ctx, p); err != nil {
-			s.logf(slog.LevelWarn, "close pane", "pane", p, "err", err)
-		}
+	left, err := s.teardown(ctx, is)
+	if len(left.Panes) > 0 || left.Tab != "" {
+		// Done drops the panes and tab from the record and no pass looks at a done job again, so
+		// the job stays active until the next pass closes them.
+		return err
 	}
-	var ws string
-	if is.Tab != "" {
-		if t, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
-			ws = t.WorkspaceID
-			_ = s.H.CloseTab(ctx, is.Tab)
-		}
+	if err != nil {
+		s.logf(slog.LevelWarn, "teardown", "job", ledger.ShortID(is.ID), "err", err)
 	}
-	for _, w := range is.Worktrees {
-		if err := removeWorktree(ctx, w); err != nil {
-			s.logf(slog.LevelWarn, "remove worktree", "path", w.Path, "err", err)
-		}
-		_ = s.L.Release(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch))
+	// Done drops the worktrees from the record, so a claim kept here would be held by no one.
+	for _, w := range left.Worktrees {
+		_ = s.L.ReleaseOwned(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch), is.ID)
 	}
-	if ws != "" {
-		s.closeWorkspaceIfEmpty(ctx, ws)
-	}
-	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
+	_, err = ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
 			return ledger.ErrAbort
 		}
@@ -468,11 +463,106 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	return nil
 }
 
-func (s *Server) closeWorkspaceIfEmpty(ctx context.Context, ws string) {
-	panes, err := s.H.ListPanes(ctx, ws)
-	if err == nil && len(panes) == 0 {
-		_ = s.H.CloseWorkspace(ctx, ws)
+// teardown closes the panes and tab recorded on is, removes its worktrees and releases their
+// claims, and returns what it left open with why. Each part is harmless to repeat, so a crash or
+// a failure is retried by running it again. The worktrees are left alone when a pane may still be
+// open, since a process in that pane may still be working in them.
+func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, error) {
+	all := ops.Remains{Panes: is.Panes, Tab: is.Tab, Worktrees: is.Worktrees}
+	// Herdr closes a tab with its last pane, and the tab is the only way back to the workspace, so
+	// the workspace is looked up first and nothing is closed when that fails.
+	var ws string
+	if is.Tab != "" {
+		t, ok, err := s.H.GetTab(ctx, is.Tab)
+		if err != nil {
+			return all, fmt.Errorf("look up tab %s: %w", is.Tab, err)
+		}
+		if ok {
+			ws = t.WorkspaceID
+		}
 	}
+	sole := false
+	if ws != "" {
+		panes, err := s.H.ListPanes(ctx, ws)
+		if err != nil {
+			return all, fmt.Errorf("list panes of workspace %s: %w", ws, err)
+		}
+		sole = true
+		for _, p := range panes {
+			if p.TabID != is.Tab {
+				sole = false
+			}
+		}
+	}
+	var left ops.Remains
+	var errs []error
+	if sole {
+		// When the job's tab is all the workspace holds, one call closes the panes, the tab and the
+		// workspace. Closing them one by one would leave an empty workspace behind on a failure,
+		// with nothing recorded to find it again.
+		if err := s.H.CloseWorkspace(ctx, ws); err != nil {
+			return all, fmt.Errorf("close workspace %s: %w", ws, err)
+		}
+	} else {
+		for _, p := range is.Panes {
+			if err := s.H.ClosePane(ctx, p); err != nil {
+				errs = append(errs, fmt.Errorf("close pane %s: %w", p, err))
+				left.Panes = append(left.Panes, p)
+			}
+		}
+		switch {
+		case len(left.Panes) > 0:
+			// Closing the tab would close the panes left open too, and the record would then list
+			// panes that are gone, so the tab waits for the next clean.
+			left.Tab = is.Tab
+		case ws != "":
+			if err := s.H.CloseTab(ctx, is.Tab); err != nil {
+				errs = append(errs, fmt.Errorf("close tab %s: %w", is.Tab, err))
+				left.Tab = is.Tab
+			}
+		}
+	}
+	if len(errs) > 0 {
+		left.Worktrees = is.Worktrees
+		return left, errors.Join(errs...)
+	}
+	for _, w := range is.Worktrees {
+		ref := ledger.WorktreeClaimRef(w.Repo, w.Branch)
+		owner, _, err := s.L.ClaimOwner(ctx, ref)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read claim %s: %w", ref, err))
+			left.Worktrees = append(left.Worktrees, w)
+			continue
+		}
+		if owner != "" && owner != is.ID {
+			// Another job claimed the branch after this one let it go, so the worktree is that job's now.
+			continue
+		}
+		if err := removeWorktree(ctx, w); err != nil {
+			errs = append(errs, fmt.Errorf("remove worktree %s: %w", w.Path, err))
+			left.Worktrees = append(left.Worktrees, w)
+			continue
+		}
+		if err := s.L.ReleaseOwned(ctx, ref, is.ID); err != nil {
+			errs = append(errs, fmt.Errorf("release claim %s: %w", ref, err))
+			left.Worktrees = append(left.Worktrees, w)
+		}
+	}
+	return left, errors.Join(errs...)
+}
+
+// Clean tears down a failed or canceled job and records issue.cleaned. A non-zero before is the
+// --older-than cutoff, checked again when the job is retired. It runs in the server,
+// which owns the Herdr connection, under the pass lock so that a pass never acts on the job while
+// its panes are being closed.
+func (s *Server) Clean(ctx context.Context, id string, before time.Time) error {
+	s.passMu.Lock()
+	defer s.passMu.Unlock()
+	err := ops.Clean(ctx, s.L, id, before, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
+	if err == nil {
+		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
+	}
+	return err
 }
 
 // failJob records failed on the job branch; panes and worktrees stay for a human to look at.
