@@ -1,7 +1,7 @@
 ---
 name: norman-new
 license: MIT
-description: Files a job with norman, the user's local software factory, from any Claude Code session. Shows a draft (workflow, subject, body and params), files it with `norman new` once the user approves, reports the issue ID and goes back to the work at hand without waiting for the job. Also the reference for norman's commands and their JSON output. Use when the user wants to hand work to norman or the factory, such as "have norman review this PR", "file this with norman", "これも norman に回して", "工場に投げて", "/norman-new".
+description: Files a job with norman, the user's local butler for software errands, from any Claude Code session. Shows a draft (workflow, subject, body and params), files it with `norman new` once the user approves, reports the issue ID and goes back to the work at hand without waiting for the job. Also the reference for norman's commands and their JSON output. Use when the user wants to hand work to norman or the factory, such as "have norman review this PR", "file this with norman", "これも norman に回して", "工場に投げて", "/norman-new".
 ---
 
 # norman-new

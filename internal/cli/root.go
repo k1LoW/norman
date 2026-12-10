@@ -92,7 +92,7 @@ func loadApp(ctx context.Context) (*App, error) {
 func NewRoot() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "norman",
-		Short:         "A personal local software factory driven by a git ledger",
+		Short:         "A personal local butler for software errands, driven by a git ledger",
 		Version:       version.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,

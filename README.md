@@ -2,7 +2,9 @@
 
 [![build](https://github.com/k1LoW/norman/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/k1LoW/norman/actions/workflows/ci.yml)
 
-norman is a personal, local software factory. You file issues in a ledger (a dedicated bare git repo), and norman works through each one by following a workflow written in TypeScript. It runs Claude Code in interactive mode inside your own [Herdr](https://herdr.dev) session, so every worker is a pane you can watch and step into.
+> A discreet butler for your repos. Work gets done, and nothing says norman did it.
+
+norman is your personal, local butler for software errands. It keeps the ledger, sends Claude Code to do the work, and asks you whenever the decision is yours. You file issues in the ledger (a dedicated bare git repo), and norman works through each one by following a workflow written in TypeScript. It runs Claude Code in interactive mode inside your own [Herdr](https://herdr.dev) session, so every worker is a pane you can watch and step into.
 
 ## How it works
 

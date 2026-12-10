@@ -2,7 +2,7 @@
 name: norman
 license: MIT
 disable-model-invocation: true
-description: Opens a desk for norman, the user's local software factory, in this Claude Code session. Answers questions about jobs from norman's own output, files, answers, asks back, stops and retries jobs with the user's approval, and waits in the background for anything that needs the user, asking about each as it arrives. Started only when the user types "/norman".
+description: Opens a desk for norman, the user's local butler for software errands, in this Claude Code session. Answers questions about jobs from norman's own output, files, answers, asks back, stops and retries jobs with the user's approval, and waits in the background for anything that needs the user, asking about each as it arrives. Started only when the user types "/norman".
 ---
 
 # norman

@@ -59,7 +59,7 @@ nfpms:
       - norman-linux
     homepage: https://github.com/k1LoW/norman
     maintainer: Ken'ichiro Oyama <k1lowxb@gmail.com>
-    description: "A personal local software factory driven by a git ledger"
+    description: "A personal local butler for software errands, driven by a git ledger"
     license: MIT
     formats:
       - deb
