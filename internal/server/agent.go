@@ -334,15 +334,20 @@ func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 	if err != nil {
 		return err
 	}
-	// A claude listed in this attempt's own pane was judged gone from a failed lookup. It is
-	// judged again on the next pass instead of being taken for an earlier claude and closed.
-	for _, d := range st.Deliveries {
-		if d.Launched && d.Pane != "" && slices.ContainsFunc(agents, func(ag herdr.Agent) bool { return ag.PaneID == d.Pane && ag.Kind != "" }) {
-			return nil
-		}
+	// A claude listed in this attempt's own pane, or in the session's pane it resumes in, was
+	// judged gone from a failed lookup. It is judged again on the next pass instead of being
+	// taken for an earlier claude and closed.
+	own := attemptPanes(st)
+	if p := s.agentPane(ctx, a); p != "" && !slices.Contains(own, p) {
+		own = append(own, p)
+	}
+	if slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
+		return slices.Contains(own, ag.PaneID) && (ag.Kind != "" || ag.LaunchPending)
+	}) {
+		return nil
 	}
 	base := s.paneName(a)
-	earlier := s.earlierClaudes(a, base, agents)
+	earlier := s.earlierClaudes(a, base, agents, own)
 	// A failed job keeps its panes, so the claude of an earlier attempt may still hold the step's
 	// name. The new claude takes another name instead of ending that one first, so that a start
 	// that fails leaves the earlier claude for a human to look at.
@@ -403,7 +408,10 @@ func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 		return s.finishAgent(ctx, a, "failed", nil, what+": "+startErr.Error())
 	}
 	for _, p := range earlier {
-		s.closePane(ctx, v, p)
+		// An earlier claude that exited after the listing may have left its pane to this launch.
+		if p != pane {
+			s.closePane(ctx, v, p)
+		}
 	}
 	return nil
 }
@@ -417,18 +425,67 @@ func (s *Server) closePane(ctx context.Context, v *job.View, pane string) {
 	}
 }
 
-// earlierClaudes returns the panes of the step's earlier claudes: those its earlier attempts were
-// launched in, and any agent holding the step's own name. A name carries the job's short id, so
-// it finds the claude of a launch whose pane a crash kept off the issue.
-func (s *Server) earlierClaudes(a *agentCtx, base string, agents []herdr.Agent) []string {
+// earlierClaudes returns the panes of the step's earlier claudes, except those in own: the panes
+// its earlier attempts were launched in, and those of agents holding the step's name or a name
+// freeName makes from it. Names carry the job's short id, so they find the claude of a launch
+// whose pane a crash kept off the record. A pane another step was delivered to is left alone,
+// because another step's own name can equal one made by freeName. Only one step of a job runs at
+// a time, so an unrecorded claude under such a name is never another step's launch in progress.
+func (s *Server) earlierClaudes(a *agentCtx, base string, agents []herdr.Agent, own []string) []string {
 	launched := stepPanes(a.v, a.st.Seq, a.st.Attempt)
+	others := otherStepsPanes(a.v, a.st.Seq)
 	var out []string
 	for _, ag := range agents {
-		if (ag.Name == base || slices.Contains(launched, ag.PaneID)) && !slices.Contains(out, ag.PaneID) {
+		if slices.Contains(own, ag.PaneID) || slices.Contains(out, ag.PaneID) {
+			continue
+		}
+		if slices.Contains(launched, ag.PaneID) || (isStepName(ag.Name, base) && !slices.Contains(others, ag.PaneID)) {
 			out = append(out, ag.PaneID)
 		}
 	}
 	return out
+}
+
+// attemptPanes returns the panes the step's current attempt was launched in.
+func attemptPanes(st *job.Step) []string {
+	var out []string
+	for _, d := range st.Deliveries {
+		if d.Launched && d.Pane != "" && !slices.Contains(out, d.Pane) {
+			out = append(out, d.Pane)
+		}
+	}
+	return out
+}
+
+// otherStepsPanes returns the panes anything of a step other than seq was delivered to.
+func otherStepsPanes(v *job.View, seq int) []string {
+	var out []string
+	for _, e := range v.Events {
+		if e.Type != ledger.EvStepDelivered {
+			continue
+		}
+		var d job.DeliveredData
+		if e.Decode(&d) != nil || d.Seq == seq || d.Pane == "" {
+			continue
+		}
+		if !slices.Contains(out, d.Pane) {
+			out = append(out, d.Pane)
+		}
+	}
+	return out
+}
+
+// isStepName reports whether name is base or a name freeName makes from it.
+func isStepName(name, base string) bool {
+	if name == base {
+		return true
+	}
+	i := strings.LastIndex(name, "-")
+	if i < 0 {
+		return false
+	}
+	n, err := strconv.Atoi(name[i+1:])
+	return err == nil && n >= 2 && strconv.Itoa(n) == name[i+1:] && altName(base, n) == name
 }
 
 // idleAgentPane returns a live pane an earlier attempt of the step was launched in that no claude
@@ -436,7 +493,12 @@ func (s *Server) earlierClaudes(a *agentCtx, base string, agents []herdr.Agent) 
 // shell in the tab. Another step's pane is not taken because it may be its session's, which a
 // later step resumes in, nor this attempt's, whose screen tells how its claude went away.
 func (s *Server) idleAgentPane(ctx context.Context, a *agentCtx) string {
+	// A pane reused by this attempt also appears in an earlier attempt's deliveries.
+	own := attemptPanes(a.st)
 	for _, p := range stepPanes(a.v, a.st.Seq, a.st.Attempt) {
+		if slices.Contains(own, p) {
+			continue
+		}
 		s.mu.Lock()
 		restarting := s.restarting[p]
 		s.mu.Unlock()
@@ -480,15 +542,19 @@ func freeName(base string, agents []herdr.Agent) string {
 		return base
 	}
 	for i := 2; ; i++ {
-		suffix := "-" + strconv.Itoa(i)
-		n := base
-		if len(n)+len(suffix) > 32 {
-			n = strings.TrimRight(n[:32-len(suffix)], "-")
-		}
-		if n += suffix; !taken(n) {
+		if n := altName(base, i); !taken(n) {
 			return n
 		}
 	}
+}
+
+// altName is base with the number i, cut to stay within Herdr's 32 characters.
+func altName(base string, i int) string {
+	suffix := "-" + strconv.Itoa(i)
+	if len(base)+len(suffix) > 32 {
+		base = strings.TrimRight(base[:32-len(suffix)], "-")
+	}
+	return base + suffix
 }
 
 // startAgent retries while a fresh pane's shell is still starting. Herdr refuses agent.start with

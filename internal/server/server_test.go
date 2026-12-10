@@ -1761,3 +1761,185 @@ func TestLaunchClosesAnEarlierClaudeWhosePaneWasNotRecorded(t *testing.T) {
 		t.Fatalf("the earlier claude's pane must be closed: %d left", len(e.fake.Panes))
 	}
 }
+
+// claudes counts the panes a claude runs in.
+func (e *env) claudes() int {
+	n := 0
+	for _, p := range e.fake.Panes {
+		if p.Kind != "" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestFailedLookupDoesNotCloseASharedSessionsClaude(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/sh/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const s = w.session();
+  w.agent({ label: "plan", prompt: "plan", session: s });
+  w.agent({ label: "impl", prompt: "impl", session: s, timeout: "1h" });
+}`})
+	e.reply = func(dir, prompt string) any {
+		if strings.HasPrefix(prompt, "impl") {
+			return nil // claude keeps working
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("sh", "")
+	e.passes(4)
+	v, _ := job.Load(e.ctx, e.l, id)
+	if st := v.InFlight(); st == nil || st.Label != "impl" {
+		e.dump(id)
+		t.Fatal("impl must be in flight")
+	}
+	pane := v.Issue.Panes[0]
+	e.fake.LookupErr = errors.New("socket down")
+	e.srv.Pass(e.ctx)
+	e.fake.LookupErr = nil
+	e.passes(1)
+	if slices.Contains(e.fake.Calls, "pane.close "+pane) {
+		t.Fatalf("the session's working claude was closed after a failed lookup: %v", e.fake.Calls)
+	}
+}
+
+// exitAfterList makes the claude in pane exit right after agent.list has listed it.
+type exitAfterList struct {
+	*herdr.Fake
+	pane string
+}
+
+func (x *exitAfterList) ListAgents(ctx context.Context) ([]herdr.Agent, error) {
+	agents, err := x.Fake.ListAgents(ctx)
+	if x.pane != "" {
+		x.ExitAgent(x.pane)
+		x.pane = ""
+	}
+	return agents, err
+}
+
+func TestLaunchKeepsAPaneAnEarlierClaudeLeftAfterTheListing(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneLabeledAgent})
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "failed", "summary": "broken"}
+		}
+		return nil // the retried claude keeps working
+	}
+	id := e.file("one", "")
+	e.passes(4)
+	v, _ := job.Load(e.ctx, e.l, id)
+	old := v.Steps[0].Pane()
+	e.srv.H = &exitAfterList{Fake: e.fake, pane: old}
+	if err := ops.Retry(e.ctx, e.l, id); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	v, _ = job.Load(e.ctx, e.l, id)
+	if v.Steps[0].Pane() != old || e.fake.Panes[old] == nil || e.fake.Panes[old].Kind == "" {
+		t.Fatalf("the retried claude must run in the pane the earlier one left: step pane %s, calls %v", v.Steps[0].Pane(), e.fake.Calls)
+	}
+}
+
+func TestRetriedClaudesNameDoesNotMakeItAnotherStepsEarlierClaude(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/tw/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const s = w.session();
+  w.agent({ label: "work", prompt: "work", session: s });
+  w.agent({ label: "work-2", prompt: "other" });
+}`})
+	turn := 0
+	alive := -1
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "failed", "summary": "broken"}
+		}
+		if strings.HasPrefix(prompt, "other") {
+			alive = e.claudes()
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("tw", "")
+	e.passes(4)
+	e.retry(id)
+	e.passes(2)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if alive != 2 {
+		t.Fatalf("the work step's claude must stay while work-2 runs: %d claudes, calls %v", alive, e.fake.Calls)
+	}
+}
+
+func TestResumeDoesNotReuseThePaneThisAttemptReused(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ label: "work", prompt: "work", timeout: "1h" }); }`})
+	e.reply = func(dir, prompt string) any { return nil }
+	e.fake.StartErr = &herdr.APIError{Method: "agent.start", Code: "spawn_failed", Message: "boom"}
+	id := e.file("one", "")
+	e.passes(4)
+	v, _ := job.Load(e.ctx, e.l, id)
+	first := v.Steps[0].Pane()
+	e.fake.StartErr = nil
+	e.retry(id)
+	v, _ = job.Load(e.ctx, e.l, id)
+	if v.Steps[0].Pane() != first {
+		t.Fatalf("the retry must reuse the empty pane %s, got %s", first, v.Steps[0].Pane())
+	}
+	e.fake.ExitAgent(first)
+	e.passes(2)
+	v, _ = job.Load(e.ctx, e.l, id)
+	if v.Steps[0].Pane() == first {
+		t.Fatalf("claude was resumed over the screen of the pane it went away in: %v", e.fake.Calls)
+	}
+}
+
+func TestRetryRecoversAClaudeStartedUnderAnotherNameBeforeACrash(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneLabeledAgent})
+	turn := 0
+	alive := -1
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "failed", "summary": "broken"}
+		}
+		alive = e.claudes()
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("one", "")
+	e.passes(4)
+	if err := ops.Retry(e.ctx, e.l, id); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(e.ctx)
+	// The server stops between starting the retried claude under another name and recording it.
+	e.srv.H = &stopAfterStart{Fake: e.fake, stop: cancel}
+	for range 3 {
+		e.srv.Pass(ctx)
+	}
+	cancel()
+	if e.claudes() != 2 {
+		t.Fatalf("want the earlier claude and the unrecorded one, got %d: %v", e.claudes(), e.fake.Calls)
+	}
+	e.srv.H = e.fake
+	e.passes(4)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if alive != 1 {
+		t.Fatalf("the earlier and the unrecorded claude must be closed once the new one starts: %d claudes, calls %v", alive, e.fake.Calls)
+	}
+}
