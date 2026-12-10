@@ -1943,3 +1943,121 @@ func TestRetryRecoversAClaudeStartedUnderAnotherNameBeforeACrash(t *testing.T) {
 		t.Fatalf("the earlier and the unrecorded claude must be closed once the new one starts: %d claudes, calls %v", alive, e.fake.Calls)
 	}
 }
+
+func TestLaunchLeavesAClaudeOfAJobSharingTheShortID(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneLabeledAgent})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "done"} }
+	id := e.file("one", "")
+	// Another issue whose id ends the same way, with a claude under the name this job's step takes.
+	head, err := e.l.Repo.Resolve(e.ctx, ledger.MainRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig, err := e.l.IssueAt(e.ctx, head, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	twin := *orig
+	twin.ID = "00000000-0000-0000-0000-" + id[len(id)-12:]
+	twin.State = ledger.StateFailed
+	twin.Path = ""
+	if _, err := e.l.Commit(e.ctx, ledger.MainRef, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+		if err := tx.PutIssue(&twin); err != nil {
+			return err
+		}
+		ev, err := ledger.NewEvent(ledger.EvIssueCreated, twin.ID, "", map[string]any{"request": ledger.Request(twin.Body), "workflow": "one", "subject": "", "created_by": "human"})
+		if err != nil {
+			return err
+		}
+		tx.SetEvent(ev)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, foreign, _ := e.fake.CreateWorkspace(e.ctx, "other", t.TempDir(), nil)
+	if err := e.fake.StartAgent(e.ctx, foreign, herdr.AgentName(ledger.ShortID(id), "work"), nil); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if p := e.fake.Panes[foreign]; p == nil || p.Kind == "" {
+		t.Fatalf("the other job's claude must be left alone: %v", e.fake.Calls)
+	}
+}
+
+func TestRetryDoesNotReuseAPaneOpenedInAnotherCwd(t *testing.T) {
+	e := newEnv(t)
+	first, second := t.TempDir(), t.TempDir()
+	wf := func(cwd string) string {
+		return `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ label: "work", prompt: "work", cwd: "` + cwd + `" }); }`
+	}
+	e.push(map[string]string{"workflows/one/main.ts": wf(first)})
+	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "done"} }
+	e.fake.StartErr = &herdr.APIError{Method: "agent.start", Code: "spawn_failed", Message: "boom"}
+	id := e.file("one", "")
+	e.passes(4)
+	if e.state_(id) != ledger.StateFailed {
+		t.Fatalf("want failed, got %s", e.state_(id))
+	}
+	e.fake.StartErr = nil
+	e.push(map[string]string{"workflows/one/main.ts": wf(second)})
+	var cwd string
+	e.fake.OnStart = func(p *herdr.FakePane, _ []string) { cwd = p.Cwd }
+	e.retry(id)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+	if cwd != second {
+		t.Fatalf("claude must start in %s, got %s", second, cwd)
+	}
+}
+
+func TestPermissionRestartWaitsOutAFailedLookup(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		if len(keys) == 1 && keys[0] == "ctrl+c" {
+			p.Kind, p.Status = "", herdr.StatusUnknown
+		}
+	}
+	turn := 0
+	e.reply = func(dir, prompt string) any {
+		turn++
+		if turn == 1 {
+			return map[string]any{"status": "needs_human", "summary": "denied", "questions": []any{map[string]any{"question": "allow Bash(python3:*)?"}}}
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("one", "")
+	e.passes(3)
+	if e.state_(id) != ledger.StateWaiting {
+		t.Fatalf("want waiting, got %s", e.state_(id))
+	}
+	e.push(map[string]string{"settings/factory.json": `{"permissions":{"allow":["Bash(python3:*)"]}}`})
+	if _, err := ops.Answer(e.ctx, e.l, id, "q1", ops.AnswerPermission); err != nil {
+		t.Fatal(err)
+	}
+	before := len(e.fake.Calls)
+	e.fake.AgentErr = errors.New("socket down")
+	e.srv.Pass(e.ctx)
+	e.fake.AgentErr = nil
+	for _, c := range e.fake.Calls[before:] {
+		if strings.HasPrefix(c, "agent.send_keys") {
+			t.Fatalf("claude must not be interrupted while its name cannot be read: %v", e.fake.Calls[before:])
+		}
+	}
+	e.passes(6)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", e.state_(id))
+	}
+}
