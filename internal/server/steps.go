@@ -202,55 +202,65 @@ func removeWorktree(ctx context.Context, w ledger.Worktree) error {
 
 // pruneWorktree drops the registration git keeps for a worktree whose directory was deleted by
 // hand, which would otherwise stop the branch from being checked out at that path again. The
-// repository is found from the path's nearest existing ancestor, then through ghq without
-// cloning, because a missing repository has nothing to prune.
+// repository is looked for in the path's nearest existing ancestor first, then through ghq
+// without cloning. A ghq that cannot be asked, missing ones included, is an error rather than
+// "nothing to prune", so the worktree and its claim stay recorded until the lookup works.
 func pruneWorktree(ctx context.Context, w ledger.Worktree) error {
-	var cands []string
+	want := canonicalPath(w.Path)
 	for d := filepath.Dir(w.Path); ; d = filepath.Dir(d) {
 		if _, err := os.Stat(d); err == nil {
-			cands = append(cands, d)
+			if done, err := pruneIn(ctx, d, want, w.Path); done || err != nil {
+				return err
+			}
 			break
 		}
 		if d == filepath.Dir(d) {
 			break
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "ghq", "list", "--full-path", "--exact", w.Repo).Output(); err == nil { //nolint:gosec // a fixed ghq subcommand
-		if lines := strings.Fields(string(out)); len(lines) > 0 {
-			cands = append(cands, lines[0])
+	out, err := exec.CommandContext(ctx, "ghq", "list", "--full-path", "--exact", w.Repo).Output() //nolint:gosec // a fixed ghq subcommand
+	if err != nil {
+		var stderr []byte
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
+			stderr = ee.Stderr
 		}
+		return fmt.Errorf("find %s with ghq to prune worktree %s: %w: %s", w.Repo, w.Path, err, stderr)
 	}
-	want := canonicalPath(w.Path)
-	for _, dir := range cands {
-		cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--git-dir")
-		// git translates its messages, and the one below is matched as text.
-		cmd.Env = append(os.Environ(), "LC_ALL=C")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			if strings.Contains(string(out), "not a git repository") {
-				continue
-			}
-			return fmt.Errorf("git rev-parse in %s: %w: %s", dir, err, out)
-		}
-		registered, err := worktreeRegistered(ctx, dir, want)
-		if err != nil {
-			return err
-		}
-		if !registered {
-			continue
-		}
-		if out, err := gitIn(ctx, dir, "worktree", "prune"); err != nil {
-			return fmt.Errorf("git worktree prune: %w: %s", err, out)
-		}
-		// prune keeps a locked registration without saying so.
-		if registered, err = worktreeRegistered(ctx, dir, want); err != nil {
-			return err
-		}
-		if registered {
-			return fmt.Errorf("git still registers worktree %s after prune; it may be locked (git worktree unlock)", w.Path)
-		}
+	lines := strings.Fields(string(out))
+	if len(lines) == 0 {
 		return nil
 	}
-	return nil
+	_, err = pruneIn(ctx, lines[0], want, w.Path)
+	return err
+}
+
+// pruneIn prunes the registration of the worktree at the canonical path want from the repository
+// containing dir, and reports whether that repository registered it.
+func pruneIn(ctx context.Context, dir, want, path string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--git-dir")
+	// git translates its messages, and the one below is matched as text.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if strings.Contains(string(out), "not a git repository") {
+			return false, nil
+		}
+		return false, fmt.Errorf("git rev-parse in %s: %w: %s", dir, err, out)
+	}
+	registered, err := worktreeRegistered(ctx, dir, want)
+	if err != nil || !registered {
+		return false, err
+	}
+	if out, err := gitIn(ctx, dir, "worktree", "prune"); err != nil {
+		return true, fmt.Errorf("git worktree prune: %w: %s", err, out)
+	}
+	// prune keeps a locked registration without saying so.
+	if registered, err = worktreeRegistered(ctx, dir, want); err != nil {
+		return true, err
+	}
+	if registered {
+		return true, fmt.Errorf("git still registers worktree %s after prune; it may be locked (git worktree unlock)", path)
+	}
+	return true, nil
 }
 
 // worktreeRegistered reports whether the repository containing dir registers a worktree at the

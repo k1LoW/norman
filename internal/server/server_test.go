@@ -43,6 +43,13 @@ func newEnv(t *testing.T) *env {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	// A ghq that knows no repository, so tests neither depend on ghq being installed nor see the
+	// developer's own repositories. Tests that need another answer put their own first.
+	ghqBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ghqBin, "ghq"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil { //nolint:gosec // a test script
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", ghqBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx := context.Background()
 	l, err := ledger.Init(ctx, filepath.Join(t.TempDir(), "ledger.git"), "/bin/true", time.Now())
 	if err != nil {
@@ -2698,6 +2705,68 @@ export default function (w: Workflow) {
 	}
 	if owner, _, _ := e.l.ClaimOwner(e.ctx, ledger.WorktreeClaimRef("o/r", "b")); owner != "" {
 		t.Fatalf("a claim for a worktree that was never made must be given back: %q", owner)
+	}
+}
+
+func TestCleanKeepsTheWorktreeWhenGhqCannotFindItsRepo(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path func(t *testing.T) string
+	}{
+		{name: "ghq fails", path: func(t *testing.T) string {
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "ghq"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { //nolint:gosec // a test script
+				t.Fatal(err)
+			}
+			return bin + string(os.PathListSeparator) + os.Getenv("PATH")
+		}},
+		{name: "ghq is missing", path: func(t *testing.T) string {
+			gitBin, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			if err := os.Symlink(gitBin, filepath.Join(bin, "git")); err != nil {
+				t.Fatal(err)
+			}
+			return bin
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			id := stoppedJob(e)
+			wt, claim := cleanJobWorktree(t, e, id, id, false)
+			common, err := exec.Command("git", "-C", wt.Path, "rev-parse", "--path-format=absolute", "--git-common-dir").Output() //nolint:gosec // a worktree under t.TempDir
+			if err != nil {
+				t.Fatal(err)
+			}
+			repo := filepath.Dir(strings.TrimSpace(string(common)))
+			if err := os.RemoveAll(wt.Path); err != nil {
+				t.Fatal(err)
+			}
+			orig := os.Getenv("PATH")
+			t.Setenv("PATH", tt.path(t))
+			if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
+				t.Fatal("clean must fail while the repository cannot be looked up")
+			}
+			if owner, _, _ := e.l.ClaimOwner(e.ctx, claim); owner != id {
+				t.Fatalf("the claim must stay: %q", owner)
+			}
+			if is, _, _ := e.l.Current(e.ctx, id); len(is.Worktrees) != 1 {
+				t.Fatalf("the worktree stays recorded: %+v", is)
+			}
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "ghq"), []byte("#!/bin/sh\n[ \"$1\" = list ] && echo "+shellQuote(repo)+"\n"), 0o755); err != nil { //nolint:gosec // a test script
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+orig)
+			if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+				t.Fatalf("clean again: %v", err)
+			}
+			if out, err := exec.Command("git", "-C", repo, "worktree", "add", wt.Path, "b").CombinedOutput(); err != nil { //nolint:gosec // paths under t.TempDir
+				t.Fatalf("the branch must be free again: %v %s", err, out)
+			}
+		})
 	}
 }
 
