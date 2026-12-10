@@ -468,40 +468,59 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 // a failure is retried by running it again. The worktrees are left alone when a pane may still be
 // open, since a process in that pane may still be working in them.
 func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, error) {
-	var left ops.Remains
-	var errs []error
-	// Herdr closes a tab with its last pane, so the tab's workspace is looked up first.
+	all := ops.Remains{Panes: is.Panes, Tab: is.Tab, Worktrees: is.Worktrees}
+	// Herdr closes a tab with its last pane, and the tab is the only way back to the workspace, so
+	// the workspace is looked up first and nothing is closed when that fails.
 	var ws string
 	if is.Tab != "" {
 		t, ok, err := s.H.GetTab(ctx, is.Tab)
 		if err != nil {
-			// Closing the panes would close the tab with the last one, and the workspace could then
-			// no longer be found, so nothing is closed.
-			return ops.Remains{Panes: is.Panes, Tab: is.Tab, Worktrees: is.Worktrees}, fmt.Errorf("look up tab %s: %w", is.Tab, err)
+			return all, fmt.Errorf("look up tab %s: %w", is.Tab, err)
 		}
 		if ok {
 			ws = t.WorkspaceID
 		}
 	}
-	for _, p := range is.Panes {
-		if err := s.H.ClosePane(ctx, p); err != nil {
-			errs = append(errs, fmt.Errorf("close pane %s: %w", p, err))
-			left.Panes = append(left.Panes, p)
-		}
-	}
-	switch {
-	case len(left.Panes) > 0:
-		// Closing the tab would close the panes left open too, and the record would then list panes
-		// that are gone, so the tab waits for the next clean.
-		left.Tab = is.Tab
-	case ws != "":
-		if err := s.H.CloseTab(ctx, is.Tab); err != nil {
-			errs = append(errs, fmt.Errorf("close tab %s: %w", is.Tab, err))
-			left.Tab = is.Tab
-		}
-	}
+	sole := false
 	if ws != "" {
-		defer s.closeWorkspaceIfEmpty(ctx, ws)
+		panes, err := s.H.ListPanes(ctx, ws)
+		if err != nil {
+			return all, fmt.Errorf("list panes of workspace %s: %w", ws, err)
+		}
+		sole = true
+		for _, p := range panes {
+			if p.TabID != is.Tab {
+				sole = false
+			}
+		}
+	}
+	var left ops.Remains
+	var errs []error
+	if sole {
+		// When the job's tab is all the workspace holds, one call closes the panes, the tab and the
+		// workspace. Closing them one by one would leave an empty workspace behind on a failure,
+		// with nothing recorded to find it again.
+		if err := s.H.CloseWorkspace(ctx, ws); err != nil {
+			return all, fmt.Errorf("close workspace %s: %w", ws, err)
+		}
+	} else {
+		for _, p := range is.Panes {
+			if err := s.H.ClosePane(ctx, p); err != nil {
+				errs = append(errs, fmt.Errorf("close pane %s: %w", p, err))
+				left.Panes = append(left.Panes, p)
+			}
+		}
+		switch {
+		case len(left.Panes) > 0:
+			// Closing the tab would close the panes left open too, and the record would then list
+			// panes that are gone, so the tab waits for the next clean.
+			left.Tab = is.Tab
+		case ws != "":
+			if err := s.H.CloseTab(ctx, is.Tab); err != nil {
+				errs = append(errs, fmt.Errorf("close tab %s: %w", is.Tab, err))
+				left.Tab = is.Tab
+			}
+		}
 	}
 	if len(errs) > 0 {
 		left.Worktrees = is.Worktrees
@@ -544,13 +563,6 @@ func (s *Server) Clean(ctx context.Context, id string, before time.Time) error {
 		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
 	}
 	return err
-}
-
-func (s *Server) closeWorkspaceIfEmpty(ctx context.Context, ws string) {
-	panes, err := s.H.ListPanes(ctx, ws)
-	if err == nil && len(panes) == 0 {
-		_ = s.H.CloseWorkspace(ctx, ws)
-	}
 }
 
 // failJob records failed on the job branch; panes and worktrees stay for a human to look at.

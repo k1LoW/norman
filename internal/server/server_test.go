@@ -206,14 +206,8 @@ func TestEndToEnd(t *testing.T) {
 	if sha, _ := e.l.Repo.Resolve(e.ctx, ref); sha != "" {
 		t.Fatal("subject claim must be released")
 	}
-	calls, _ := e.fake.Snapshot()
-	closed := 0
-	for _, c := range calls {
-		if strings.HasPrefix(c, "pane.close") {
-			closed++
-		}
-	}
-	if closed != 2 {
+	if len(e.fake.Panes) != 0 {
+		calls, _ := e.fake.Snapshot()
 		t.Fatalf("panes not closed: %v", calls)
 	}
 }
@@ -2088,8 +2082,8 @@ func TestCleanCanceledJob(t *testing.T) {
 	}
 	calls, _ := e.fake.Snapshot()
 	joined := strings.Join(calls, "\n")
-	if _, ok, _ := e.fake.GetTab(e.ctx, before.Tab); ok || !strings.Contains(joined, "pane.close") || !strings.Contains(joined, "workspace.close") {
-		t.Fatalf("clean must close the pane, the tab and the emptied workspace: %v", calls)
+	if _, ok, _ := e.fake.GetTab(e.ctx, before.Tab); ok || len(e.fake.Panes) != 0 || !strings.Contains(joined, "workspace.close") {
+		t.Fatalf("clean must close the pane, the tab and the workspace they were all of: %v", calls)
 	}
 	is, _, _ := e.l.Current(e.ctx, id)
 	if is.State != ledger.StateCanceled || len(is.Panes) != 0 || is.Tab != "" || len(is.Worktrees) != 0 {
@@ -2183,6 +2177,9 @@ func TestCleanRefusesARunningJob(t *testing.T) {
 func TestCleanKeepsTheRecordWhenHerdrFails(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
+	// Another job in the same workspace makes clean close the pane and tab one by one.
+	e.file("one", "")
+	e.passes(2)
 	e.fake.CloseErr = errors.New("herdr is down")
 	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
 		t.Fatal("clean must fail when the pane cannot be closed")
@@ -2306,11 +2303,11 @@ func TestCleanLeavesTheWorktreeWhenHerdrFails(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
 	wt, claim := cleanJobWorktree(t, e, id, id, false)
-	e.fake.CloseErr = errors.New("herdr is down")
+	e.fake.CloseWorkspaceErr = errors.New("herdr is down")
 	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
 		t.Fatal("clean must fail when the pane cannot be closed")
 	}
-	e.fake.CloseErr = nil
+	e.fake.CloseWorkspaceErr = nil
 	if _, err := os.Stat(wt.Path); err != nil {
 		t.Fatalf("the worktree must stay while a pane may still use it: %v", err)
 	}
@@ -2329,16 +2326,16 @@ func TestCleanLeavesTheWorktreeWhenHerdrFails(t *testing.T) {
 }
 
 // retryDuringClose runs fn, a `norman retry` from another process, while the server is closing
-// the first pane.
+// the job's workspace.
 type retryDuringClose struct {
 	herdr.Herdr
 	once sync.Once
 	fn   func()
 }
 
-func (r *retryDuringClose) ClosePane(ctx context.Context, id string) error {
+func (r *retryDuringClose) CloseWorkspace(ctx context.Context, id string) error {
 	r.once.Do(r.fn)
-	return r.Herdr.ClosePane(ctx, id)
+	return r.Herdr.CloseWorkspace(ctx, id)
 }
 
 func TestRetryDuringCleanIsRefused(t *testing.T) {
@@ -2546,17 +2543,81 @@ func TestCleanClosesNothingWhenTheTabLookupFails(t *testing.T) {
 	}
 }
 
+func TestCleanKeepsEverythingWhenTheWorkspaceCannotBeClosed(t *testing.T) {
+	e := newEnv(t)
+	id := stoppedJob(e)
+	before, _, _ := e.l.Current(e.ctx, id)
+	e.fake.CloseWorkspaceErr = errors.New("herdr is down")
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
+		t.Fatal("clean must fail when the workspace cannot be closed")
+	}
+	e.fake.CloseWorkspaceErr = nil
+	if is, _, _ := e.l.Current(e.ctx, id); !slices.Equal(is.Panes, before.Panes) || is.Tab != before.Tab {
+		t.Fatalf("the pane and tab stay recorded so the workspace can be found again: %+v", is)
+	}
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+		t.Fatalf("clean again: %v", err)
+	}
+	if len(e.fake.Workspaces) != 0 || len(e.fake.Panes) != 0 {
+		t.Fatalf("the workspace must be closed: %v %v", e.fake.Workspaces, e.fake.Panes)
+	}
+}
+
+func TestCleanKeepsTheListFailureRetryable(t *testing.T) {
+	e := newEnv(t)
+	id := stoppedJob(e)
+	before, _, _ := e.l.Current(e.ctx, id)
+	e.fake.LookupErr = errors.New("socket down")
+	err := e.srv.Clean(e.ctx, id, time.Time{})
+	e.fake.LookupErr = nil
+	if err == nil {
+		t.Fatal("clean must fail when the workspace's panes cannot be listed")
+	}
+	if _, ok, _ := e.fake.GetTab(e.ctx, before.Tab); !ok {
+		t.Fatal("nothing may be closed")
+	}
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+		t.Fatalf("clean again: %v", err)
+	}
+}
+
+func TestCleanLeavesAWorkspaceSharedWithAnotherJob(t *testing.T) {
+	e := newEnv(t)
+	a := stoppedJob(e)
+	isA, _, _ := e.l.Current(e.ctx, a)
+	tabA, _, _ := e.fake.GetTab(e.ctx, isA.Tab)
+	b := e.file("one", "")
+	e.passes(2)
+	isB, _, _ := e.l.Current(e.ctx, b)
+	tabB, ok, _ := e.fake.GetTab(e.ctx, isB.Tab)
+	if !ok || tabB.WorkspaceID != tabA.WorkspaceID {
+		t.Fatalf("setup: the second job's tab shares the workspace: %+v %+v", tabA, tabB)
+	}
+	if err := e.srv.Clean(e.ctx, a, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := e.fake.GetTab(e.ctx, isA.Tab); ok {
+		t.Fatal("the cleaned job's tab must be closed")
+	}
+	if _, ok, _ := e.fake.GetTab(e.ctx, isB.Tab); !ok {
+		t.Fatal("the other job's tab must stay")
+	}
+	if _, ok := e.fake.Workspaces[tabA.WorkspaceID]; !ok {
+		t.Fatal("the shared workspace must stay")
+	}
+}
+
 func TestCompleteJobWaitsForThePanesToClose(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
 	e.reply = func(dir, prompt string) any { return map[string]any{"status": "succeeded", "summary": "done"} }
 	id := e.file("one", "")
-	e.fake.CloseErr = errors.New("herdr is down")
+	e.fake.CloseWorkspaceErr = errors.New("herdr is down")
 	e.passes(3)
 	if st := e.state_(id); st == ledger.StateDone {
 		t.Fatal("a job whose panes could not be closed must not be done yet")
 	}
-	e.fake.CloseErr = nil
+	e.fake.CloseWorkspaceErr = nil
 	e.passes(2)
 	if st := e.state_(id); st != ledger.StateDone {
 		e.dump(id)
