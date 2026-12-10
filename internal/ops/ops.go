@@ -94,6 +94,11 @@ func New(ctx context.Context, l *ledger.Ledger, o NewOptions) (*ledger.Issue, er
 		ID: id.String(), Workflow: o.Workflow, Subject: subject, Params: o.Params,
 		State: state, Parent: o.Parent, CreatedBy: createdBy, Body: strings.TrimRight(o.Body, "\n") + "\n",
 	}
+	// A subject given already normalized leaves subject_raw out, so a server still running an
+	// older norman, whose schema has no subject_raw, can read the issue.
+	if raw := strings.TrimSpace(o.Subject); subject != "" && raw != subject {
+		is.SubjectRaw = raw
+	}
 	if o.Parent != "" && o.MaxDepth > 0 {
 		depth, err := parentDepth(ctx, l, o.Parent)
 		if err != nil {

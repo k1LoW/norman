@@ -250,7 +250,10 @@ func (s *Server) env(ctx context.Context, v *job.View) (workflow.Env, error) {
 	if err != nil {
 		return workflow.Env{}, err
 	}
-	e := workflow.Env{Subject: is.Subject, Params: is.Params, Ledger: revDir, Request: s.request(ctx, v)}
+	e := workflow.Env{Subject: is.Subject, SubjectRaw: is.SubjectRaw, Params: is.Params, Ledger: revDir, Request: s.request(ctx, v)}
+	if e.SubjectRaw == "" {
+		e.SubjectRaw = is.Subject // filed before subject_raw was recorded
+	}
 	if o, r, _, ok := ledger.SubjectParts(is.Subject); ok {
 		e.Repo = o + "/" + r
 	}

@@ -4,6 +4,7 @@ package ledger
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -25,12 +26,26 @@ const (
 
 func JobRef(id string) string { return JobsPrefix + id }
 
+// SubjectClaimRef is the claim ref for a workflow and a normalized subject; ok is false only for
+// an empty subject.
 func SubjectClaimRef(workflow, subject string) (string, bool) {
-	owner, repo, num, ok := SubjectParts(subject)
-	if !ok {
+	if subject == "" {
 		return "", false
 	}
-	return fmt.Sprintf("%ssubjects/%s/%s/%s/%s", ClaimsPrefix, workflow, owner, repo, num), true
+	base := ClaimsPrefix + "subjects/" + workflow + "/"
+	if owner, repo, num, ok := SubjectParts(subject); ok && subject == owner+"/"+repo+"#"+num && refComponentOK(repo) && refComponentOK(owner) {
+		return base + owner + "/" + repo + "/" + num, true
+	}
+	// Other subjects may hold anything a ref name cannot, and a comment of a PR nested under the
+	// PR's ref would conflict with it as a directory. SubjectParts takes only owners that start
+	// with a letter or digit, so _hash is never an owner.
+	return fmt.Sprintf("%s_hash/%x", base, sha256.Sum256([]byte(subject))), true
+}
+
+// refComponentOK reports whether git takes a part of a GitHub subject, whose characters are
+// already limited to letters, digits, "_", "." and "-", as a ref path component.
+func refComponentOK(c string) bool {
+	return !strings.HasPrefix(c, ".") && !strings.HasSuffix(c, ".") && !strings.HasSuffix(c, ".lock") && !strings.Contains(c, "..")
 }
 
 func WorktreeClaimRef(repo, branch string) string {

@@ -72,7 +72,7 @@ Trust norman's state directory in Claude Code once, so workers do not stop at th
 File an issue. Any write command starts the server if it is not running. The ledger comes with one workflow, `adhoc`, which hands the issue body to a worker as its prompt.
 
 ```console
-$ norman new adhoc "List the TODO comments in ~/src/github.com/you/repo and summarize them"
+$ norman new adhoc -m "List the TODO comments in ~/src/github.com/you/repo and summarize them"
 ```
 
 Watch the job in the `norman` workspace of your Herdr session, or follow it with `norman show <id>`. Everything else is a workflow you write (see below).
@@ -83,7 +83,7 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 |---|---|
 | `norman init` | Set up the current git repo as the place to edit a new ledger |
 | `norman mirror` / `norman mirror set <url>` / `norman mirror unset` | Show, set or remove where `main` is relayed to, such as a GitHub repo |
-| `norman new <workflow> [subject] [body]` | File an issue (`--param k=v` to pass parameters) |
+| `norman new <workflow> [subject]` | File an issue (`-m <text>` or `-F <file>` for the body, `-F -` for stdin, `--param k=v` to pass parameters) |
 | `norman ls` / `norman show <id>` | List issues (`--all` to include done and canceled ones), or show an issue and its history (`--json`) |
 | `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes, and print it. Returns with nothing after `wait.idle_return`. Does not start the server (`--json`, `--known <id>` to skip items already shown, `--since <time>` to report jobs done from that time, now by default) |
 | `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
@@ -136,6 +136,8 @@ $ norman new review you/repo#123
 
 The job is in `external` state while it waits for a push, which means it waits on the world outside norman. When the PR is merged or closed, the workflow returns, the job is `done`, and its branch is merged into the ledger's `main`.
 
+A subject is any text. A PR, issue or Discussion URL becomes `owner/repo#123`, and a comment URL keeps its anchor, as in `owner/repo#123/pullrequestreview-456`. Other text such as `ENG-123` is kept as given, and so is an organization Discussion URL, since it names no repository. Only one unfinished job may exist per workflow and subject. `w.subject` is the normalized subject, `w.subjectRaw` the subject as given, and `w.repo` the `owner/repo` of a GitHub subject.
+
 Use `s` from `norman` to declare the outputs a worker must return, and `w.ask()` to ask a human.
 
 ```ts
@@ -175,7 +177,7 @@ export default function until(w: Workflow) {
 ```
 
 ```console
-$ norman new until "Fix the flaky tests" --param until=2026-12-10T18:00:00+09:00
+$ norman new until -m "Fix the flaky tests" --param until=2026-12-10T18:00:00+09:00
 ```
 
 The workflow's clock reads the commit time of the last step it has passed, so `new Date()` after a step is close to the real time and stays the same on every replay. The deadline is checked between steps, so a step that starts before it runs to its end. Keep `timeout` short to limit the overrun, and mind `limits.steps_per_job` (100 by default) for long loops.

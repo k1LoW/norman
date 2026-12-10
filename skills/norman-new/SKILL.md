@@ -18,17 +18,17 @@ Hand one piece of work to [norman](https://github.com/k1LoW/norman). norman runs
 
    Read the `main.ts` of the workflow that fits (`git --git-dir "$LEDGER" show main:workflows/<name>/main.ts`) to see what it takes from `w.subject`, `w.params` and `w.request`. `adhoc` hands the body to a worker as its prompt, for a request no other workflow covers. If none fits, say so. Writing a workflow is the `norman-workflow-new` skill's job.
 2. **Draft the issue.**
-   - **Subject.** A pull request or issue, as `owner/repo#123` or its URL, or nothing. Only one unfinished job may exist per workflow and subject.
+   - **Subject.** What the job is about, or nothing. A pull request, issue or repository Discussion as `owner/repo#123` or its URL, a comment as its URL, or any other text such as `ENG-123` (an organization Discussion URL is kept as given). Only one unfinished job may exist per workflow and subject.
    - **Body.** The request. The worker does not see this conversation, so write it to stand alone. Name the repo, paths and what done looks like.
    - **Params.** `--param k=v`, as the workflow reads them from `w.params`. Values are strings.
 3. **Show the draft and wait for approval.** Show the exact `norman new` command. File it only after the user says yes. Approving one draft does not cover another.
 4. **File it.**
 
    ```console
-   $ norman new <workflow> [subject] [body] [--param k=v ...]
+   $ norman new <workflow> [subject] [-m <body> | -F <file>] [--param k=v ...]
    ```
 
-   A first argument after the workflow that reads as a subject is taken as the subject. Pass `""` there when the job has no subject and the body could read as one. Give `-` as the body to read it from stdin, which suits a long body passed with a heredoc. The command prints `<short> <id>` and starts the server if it is not running.
+   The argument after the workflow is always the subject. Give the body with `-m`, or with `-F -` to read it from stdin, which suits a long body passed with a heredoc. The command prints `<short> <id>` and starts the server if it is not running.
 5. **Report and go back.** Tell the user the short ID and that `norman show <short>` follows the job. Do not poll it or wait for it here.
 
 ## Commands
@@ -37,7 +37,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 
 | Command | What it does |
 |---|---|
-| `norman new <workflow> [subject] [body]` | File an issue (`--param k=v`, repeatable) |
+| `norman new <workflow> [subject]` | File an issue (`-m <body>` or `-F <file>` for the body, `--param k=v`, repeatable) |
 | `norman ls [--all] [--json]` | List issues. Without `--all`, done and canceled issues are left out |
 | `norman show <id> [--json]` | Show an issue with its events |
 | `norman wait [--json] [--known <id>] [--since <time>]` | Block until something needs a human or a job finishes |

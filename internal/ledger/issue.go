@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/goccy/go-yaml"
 )
@@ -42,6 +45,7 @@ type Issue struct {
 	Workflow    string         `yaml:"workflow" json:"workflow"`
 	WorkflowRev string         `yaml:"workflow_rev" json:"workflow_rev,omitempty"`
 	Subject     string         `yaml:"subject" json:"subject,omitempty"`
+	SubjectRaw  string         `yaml:"subject_raw" json:"subject_raw,omitempty"`
 	Params      map[string]any `yaml:"params" json:"params"`
 	State       string         `yaml:"state" json:"state"`
 	Parent      string         `yaml:"parent" json:"parent,omitempty"`
@@ -64,14 +68,26 @@ func orEmpty(s []string) []any {
 	return out
 }
 
-var keyOrder = []string{"id", "workflow", "workflow_rev", "subject", "params", "state", "parent", "created_by", "sessions", "tab", "panes", "worktrees"}
+var keyOrder = []string{"id", "workflow", "workflow_rev", "subject", "subject_raw", "params", "state", "parent", "created_by", "sessions", "tab", "panes", "worktrees"}
 
 func (is *Issue) Marshal() ([]byte, error) {
 	m := is.frontmatterMap()
 	fm := make(yaml.MapSlice, 0, len(keyOrder))
 	for _, k := range keyOrder {
 		v := m[k]
-		if k == "worktrees" {
+		// The schema of a norman built before subject_raw rejects the key even as null, and such
+		// a server may still be reading the ledger.
+		if k == "subject_raw" && is.SubjectRaw == "" {
+			continue
+		}
+		switch k {
+		case "subject", "subject_raw":
+			// A subject is free text, and go-yaml writes some text plain that it cannot read
+			// back, such as "? x".
+			if s, ok := v.(string); ok {
+				v = doubleQuoted(s)
+			}
+		case "worktrees":
 			// MapSlice keeps repo, branch, path in order; it is only for YAML output because it
 			// does not marshal to a JSON object for schema validation.
 			wts := []yaml.MapSlice{}
@@ -96,6 +112,10 @@ func (is *Issue) Marshal() ([]byte, error) {
 	}
 	return buf.Bytes(), nil
 }
+
+type doubleQuoted string
+
+func (q doubleQuoted) MarshalYAML() ([]byte, error) { return []byte(strconv.Quote(string(q))), nil } //nostyle:recvtype
 
 func (is *Issue) Validate() error {
 	return ValidateFrontmatter(is.frontmatterMap())
@@ -123,6 +143,7 @@ func (is *Issue) frontmatterMap() map[string]any {
 		"workflow":     is.Workflow,
 		"workflow_rev": nullable(is.WorkflowRev),
 		"subject":      nullable(is.Subject),
+		"subject_raw":  nullable(is.SubjectRaw),
 		"params":       params,
 		"state":        is.State,
 		"parent":       nullable(is.Parent),
@@ -170,6 +191,25 @@ func ParseIssue(b []byte) (*Issue, error) {
 	if err := yaml.Unmarshal(fm, &is); err != nil {
 		return nil, fmt.Errorf("frontmatter: %w", err)
 	}
+	// Subject claims and the dedupe of unfinished issues compare subjects as stored, so a
+	// hand-pushed spelling such as a URL would escape both.
+	n, err := NormalizeSubject(is.Subject)
+	if err != nil {
+		return nil, err
+	}
+	if n != is.Subject {
+		return nil, fmt.Errorf("subject %q is not normalized; write %q", is.Subject, n)
+	}
+	// Workflows hand subject_raw to agents, so it must name the target the claim covers.
+	if is.SubjectRaw != "" {
+		n, err := NormalizeSubject(is.SubjectRaw)
+		if err != nil {
+			return nil, fmt.Errorf("subject_raw: %w", err)
+		}
+		if n != is.Subject {
+			return nil, fmt.Errorf("subject_raw %q normalizes to %q, not to the subject %q", is.SubjectRaw, n, is.Subject)
+		}
+	}
 	is.Body = body
 	return &is, nil
 }
@@ -189,28 +229,53 @@ func DonePath(id string, t time.Time) string {
 	return fmt.Sprintf("issues/done/%04d/%02d/%s.md", t.Year(), int(t.Month()), id)
 }
 
-var subjectRe = regexp.MustCompile(`^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([0-9]+)$`)
-var subjectURLRe = regexp.MustCompile(`^https?://[^/]+/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/(?:pull|issues)/([0-9]+)(?:[/?#].*)?$`)
+// commentAnchor matches the URL fragments of a review, a review comment, an issue or PR comment and
+// a Discussion comment, so that each comment is a subject of its own.
+const commentAnchor = `(?:pullrequestreview-|discussion_r|issuecomment-|discussioncomment-)[0-9]+`
 
-// NormalizeSubject turns a PR or issue URL, or owner/repo#N, into owner/repo#N.
+// ownerPart starts with a letter or digit as GitHub owners do, which leaves names such as _hash
+// free for refs of other subjects.
+const ownerPart = `([A-Za-z0-9][A-Za-z0-9_.-]*)`
+
+var (
+	subjectRe       = regexp.MustCompile(`^` + ownerPart + `/([A-Za-z0-9_.-]+)#([0-9]+)(?:/` + commentAnchor + `)?$`)
+	subjectURLRe    = regexp.MustCompile(`^https?://[^/]+/` + ownerPart + `/([A-Za-z0-9_.-]+)/(?:pull|issues|discussions)/([0-9]+)(?:/[^?#]*)?(?:\?[^#]*)?(?:#(.*))?$`)
+	commentAnchorRe = regexp.MustCompile(`^` + commentAnchor + `$`)
+)
+
+// isRepoOwner rejects "orgs", which GitHub reserves for organization pages such as
+// /orgs/<org>/discussions/N, where the second part is an organization and not a repository.
+func isRepoOwner(owner string) bool { return !strings.EqualFold(owner, "orgs") }
+
+// NormalizeSubject turns a PR, issue or Discussion URL into owner/repo#N, keeping a comment anchor
+// as owner/repo#N/<anchor>. Any other subject is kept as given.
 func NormalizeSubject(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", nil
 	}
-	if m := subjectRe.FindStringSubmatch(s); m != nil {
+	// The subject ends up in commit subject lines and Herdr tab labels, which a line break or
+	// another control character would break.
+	if !utf8.ValidString(s) || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("subject %q contains a control character or is not UTF-8", s)
+	}
+	if _, _, _, ok := SubjectParts(s); ok {
 		return s, nil
 	}
-	if m := subjectURLRe.FindStringSubmatch(s); m != nil {
-		return fmt.Sprintf("%s/%s#%s", m[1], m[2], m[3]), nil
+	if m := subjectURLRe.FindStringSubmatch(s); m != nil && isRepoOwner(m[1]) {
+		n := fmt.Sprintf("%s/%s#%s", m[1], m[2], m[3])
+		if commentAnchorRe.MatchString(m[4]) {
+			n += "/" + m[4]
+		}
+		return n, nil
 	}
-	return "", fmt.Errorf("subject %q is not owner/repo#number or a PR/issue URL", s)
+	return s, nil
 }
 
-// SubjectParts splits owner/repo#N.
+// SubjectParts splits a GitHub subject, owner/repo#N with an optional comment anchor.
 func SubjectParts(s string) (owner, repo, num string, ok bool) {
 	m := subjectRe.FindStringSubmatch(s)
-	if m == nil {
+	if m == nil || !isRepoOwner(m[1]) {
 		return "", "", "", false
 	}
 	return m[1], m[2], m[3], true

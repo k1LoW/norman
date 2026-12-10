@@ -141,6 +141,9 @@ func (Ekuma) Run(parent context.Context, b *Bundle, env Env, host Host) (bool, e
 	if env.Subject != "" {
 		wctx["subject"] = env.Subject
 	}
+	if env.SubjectRaw != "" {
+		wctx["subjectRaw"] = env.SubjectRaw
+	}
 	if env.Repo != "" {
 		wctx["repo"] = env.Repo
 	}

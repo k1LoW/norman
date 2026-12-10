@@ -2,6 +2,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -89,32 +90,27 @@ the templates; a repo with commits, such as a clone of that GitHub repo, becomes
 
 func newNewCmd() *cobra.Command {
 	var params []string
+	var message, file string
 	cmd := &cobra.Command{
-		Use:   "new <workflow> [subject] [body]",
+		Use:   "new <workflow> [subject]",
 		Short: "File an issue",
-		Args:  cobra.MinimumNArgs(1),
+		Long: `File an issue.
+
+The subject is what the job is about, such as a PR, issue, Discussion or comment URL,
+owner/repo#123, or any other text such as ENG-123. Only one unfinished job may exist per workflow
+and subject. The body comes from -m, or from a file with -F (-F - reads stdin).`,
+		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("message") && cmd.Flags().Changed("file") {
+				return errors.New("-m and -F cannot be used together")
+			}
 			ctx := cmd.Context()
-			app, err := loadApp(ctx)
-			if err != nil {
-				return err
+			o := ops.NewOptions{Workflow: args[0], Body: message, Params: map[string]any{}}
+			if len(args) > 1 {
+				o.Subject = args[1]
 			}
-			if err := app.EnsureServer(ctx); err != nil {
-				return err
-			}
-			o := ops.NewOptions{Workflow: args[0], Params: map[string]any{}, MaxDepth: app.Config.Limits.IssueDepth}
-			rest := args[1:]
-			if len(rest) > 0 {
-				if rest[0] == "" {
-					rest = rest[1:] // an explicit empty subject
-				} else if s, err := ledger.NormalizeSubject(rest[0]); err == nil && s != "" {
-					o.Subject = s
-					rest = rest[1:]
-				}
-			}
-			o.Body = strings.Join(rest, " ")
-			if o.Body == "-" {
-				b, err := readAllStdin()
+			if cmd.Flags().Changed("file") {
+				b, err := readBody(file)
 				if err != nil {
 					return err
 				}
@@ -127,6 +123,14 @@ func newNewCmd() *cobra.Command {
 				}
 				o.Params[k] = v
 			}
+			app, err := loadApp(ctx)
+			if err != nil {
+				return err
+			}
+			if err := app.EnsureServer(ctx); err != nil {
+				return err
+			}
+			o.MaxDepth = app.Config.Limits.IssueDepth
 			is, err := ops.New(ctx, app.Ledger, o)
 			if err != nil {
 				return err
@@ -136,12 +140,17 @@ func newNewCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVarP(&message, "message", "m", "", "body of the issue")
+	cmd.Flags().StringVarP(&file, "file", "F", "", "read the body from a file (- for stdin)")
 	cmd.Flags().StringArrayVar(&params, "param", nil, "job parameter k=v (repeatable)")
 	return cmd
 }
 
-func readAllStdin() (string, error) {
-	b, err := os.ReadFile("/dev/stdin")
+func readBody(path string) (string, error) {
+	if path == "-" {
+		path = "/dev/stdin"
+	}
+	b, err := os.ReadFile(path)
 	return string(b), err
 }
 

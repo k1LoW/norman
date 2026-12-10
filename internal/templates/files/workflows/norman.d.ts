@@ -1,4 +1,4 @@
-// norman-sdk-version: 2
+// norman-sdk-version: 3
 // Type definitions for the norman workflow SDK. Placed by `norman init` / `norman types`.
 // Do not edit: `norman types` overwrites this file.
 
@@ -86,9 +86,20 @@ export interface Workflow {
   ask(question: string, options?: string[]): string;
   worktree(opts: { branch: string; repo?: string; existing?: boolean }): WorktreeResult;
   session(): Session;
-  /** owner/repo#number, or undefined for issues without a subject. */
+  /**
+   * The normalized subject, which keeps two jobs of one workflow off the same target. A PR, issue
+   * or Discussion is owner/repo#number, and one of its comments is owner/repo#number/<anchor>,
+   * such as owner/repo#123/issuecomment-456. Any other subject, an organization Discussion
+   * URL among them, is kept as given. undefined for
+   * issues without a subject.
+   */
   readonly subject: string | undefined;
-  /** owner/repo derived from the subject. */
+  /**
+   * The subject as given when the issue was filed, such as a URL; the same as subject when it was
+   * given normalized.
+   */
+  readonly subjectRaw: string | undefined;
+  /** owner/repo of a GitHub subject, undefined for other subjects. */
   readonly repo: string | undefined;
   readonly params: Record<string, unknown>;
   /** The body at filing time, not the current body of the issue file. */

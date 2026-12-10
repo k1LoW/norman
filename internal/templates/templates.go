@@ -12,7 +12,7 @@ import (
 var files embed.FS
 
 // SDKVersion must match the "norman-sdk-version" line in files/workflows/norman.d.ts.
-const SDKVersion = "2"
+const SDKVersion = "3"
 
 const (
 	TypesPath    = "workflows/norman.d.ts"

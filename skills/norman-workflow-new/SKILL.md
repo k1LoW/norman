@@ -13,7 +13,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 1. **Find the repo set up with `norman init`.** Its `origin` is the ledger and it has `workflows/norman.d.ts`. Ask the user for its path if the current directory is not one. If `workflows/norman.d.ts` is missing or old, ask the user to run `norman types` and pull.
 2. **Read `workflows/norman.d.ts`.** It is the source of truth for the SDK. Do not use an API it does not declare.
 3. **Ask what to automate,** if the request does not say. Settle these before writing.
-   - What the job is about (the subject), such as a pull request `owner/repo#123` or nothing.
+   - What the job is about (the subject), such as a pull request `owner/repo#123`, a comment URL, other text such as `ENG-123`, or nothing.
    - Which steps need a worker (claude) and which are plain commands.
    - What a human must decide, and when.
    - What the job waits for outside norman, such as a merge or an approval, and how a command can see it.
@@ -22,7 +22,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 5. **Write `workflows/<name>/main.ts`.** Follow the rules below. Shared helpers go in `workflows/lib/` and are imported with a relative path.
 6. **Type check,** if `tsc` is on `PATH`, with `tsc --noEmit -p workflows/tsconfig.json`.
 7. **Show the workflow to the user** and let them commit and `git push origin`. norman validates the push, and relays it to the GitHub copy when one is set. A pushed workflow takes effect from the next job that starts. Jobs that are already running keep the revision they started with.
-8. **Tell the user how to file a job,** for example `norman new <name> owner/repo#123` or `norman new <name> "request text"`.
+8. **Tell the user how to file a job,** for example `norman new <name> owner/repo#123` or `norman new <name> -m "request text"`.
 
 ## The SDK in short
 
@@ -36,7 +36,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 | `w.session()` | A value that lets several `w.agent()` calls share one claude conversation |
 | `fail(reason)` | Fails the job. It cannot be caught |
 | `s.string / s.int / s.bool / s.array / s.object` | Declares the shape of `outputs`. The worker must return it, and the result is typed from it |
-| `w.subject`, `w.repo`, `w.params`, `w.request`, `w.ledger` | The issue's subject, its `owner/repo`, `--param` values, the body at filing time, and the read-only export of `playbooks/` and `settings/` |
+| `w.subject`, `w.subjectRaw`, `w.repo`, `w.params`, `w.request`, `w.ledger` | The issue's normalized subject, the subject as given (such as a URL), the `owner/repo` of a GitHub subject, `--param` values, the body at filing time, and the read-only export of `playbooks/` and `settings/` |
 
 ## Rules
 
@@ -124,7 +124,7 @@ export default function until(w: Workflow) {
 ```
 
 ```console
-$ norman new until "Fix the flaky tests" --param until=2026-12-10T18:00:00+09:00
+$ norman new until -m "Fix the flaky tests" --param until=2026-12-10T18:00:00+09:00
 ```
 
 The workflow's clock reads the commit time of the last step it has passed, so `new Date()` after a step is close to the real time and stays the same on every replay. The deadline is checked between steps, so a step that starts before it runs to its end. Keep `timeout` short to limit the overrun, and mind `limits.steps_per_job` (100 by default) for long loops.
