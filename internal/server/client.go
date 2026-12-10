@@ -98,13 +98,7 @@ func Kick(ctx context.Context, sock string) bool {
 func Ensure(ctx context.Context, exe, ledger, stateDir string) error {
 	sock := SocketPath(stateDir)
 	if resp, err := Ping(ctx, sock); err == nil {
-		if resp.Ledger != ledger {
-			return fmt.Errorf("the server on %s serves %s, not %s", sock, resp.Ledger, ledger)
-		}
-		if resp.IssueFormat < IssueFormat {
-			return fmt.Errorf("the server on %s (pid %d) runs an older norman that cannot read the issues this one files; run `norman server restart`", sock, resp.PID)
-		}
-		return nil
+		return checkServer(resp, sock, ledger)
 	}
 	if err := os.MkdirAll(filepath.Join(stateDir, "log"), 0o755); err != nil {
 		return err
@@ -124,12 +118,23 @@ func Ensure(ctx context.Context, exe, ledger, stateDir string) error {
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if resp, err := Ping(ctx, sock); err == nil {
-			if resp.Ledger != ledger {
-				return fmt.Errorf("the server on %s serves %s, not %s", sock, resp.Ledger, ledger)
-			}
-			return nil
+			// The server answering may not be the one just started, if another was already
+			// starting or the first ping failed only for the moment.
+			return checkServer(resp, sock, ledger)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	return fmt.Errorf("server did not answer on %s; see %s", sock, filepath.Join(stateDir, "log", "server.out"))
+}
+
+// checkServer accepts a server that answered a ping only when it serves ledger and reads the issues
+// this binary files.
+func checkServer(resp *Response, sock, ledger string) error {
+	if resp.Ledger != ledger {
+		return fmt.Errorf("the server on %s serves %s, not %s", sock, resp.Ledger, ledger)
+	}
+	if resp.IssueFormat < IssueFormat {
+		return fmt.Errorf("the server on %s (pid %d) runs an older norman that cannot read the issues this one files; run `norman server restart`", sock, resp.PID)
+	}
+	return nil
 }

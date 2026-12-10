@@ -6,12 +6,23 @@ import (
 	"encoding/json"
 	"net"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakePing answers every request on a socket in stateDir as a server reporting issueFormat would.
 func fakePing(t *testing.T, ledger string, issueFormat int) string {
+	t.Helper()
+	stateDir := tempStateDir(t)
+	if err := listenPing(t, stateDir, ledger, issueFormat); err != nil {
+		t.Fatal(err)
+	}
+	return stateDir
+}
+
+func tempStateDir(t *testing.T) string {
 	t.Helper()
 	// t.TempDir is too long for a unix socket path on macOS.
 	stateDir, err := os.MkdirTemp("", "norman")
@@ -19,9 +30,16 @@ func fakePing(t *testing.T, ledger string, issueFormat int) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(stateDir) })
+	return stateDir
+}
+
+// listenPing returns its error rather than failing t, since a test may call it off the test
+// goroutine.
+func listenPing(t *testing.T, stateDir, ledger string, issueFormat int) error {
+	t.Helper()
 	ln, err := net.Listen("unix", SocketPath(stateDir))
 	if err != nil {
-		t.Fatal(err)
+		return err
 	}
 	t.Cleanup(func() { ln.Close() })
 	go func() {
@@ -36,7 +54,7 @@ func fakePing(t *testing.T, ledger string, issueFormat int) string {
 			conn.Close()
 		}
 	}()
-	return stateDir
+	return nil
 }
 
 func TestEnsureRefusesAnOlderServer(t *testing.T) {
@@ -55,5 +73,26 @@ func TestEnsureAcceptsACurrentServer(t *testing.T) {
 		if err := Ensure(ctx, "/nonexistent/norman", "/ledger", stateDir); err != nil {
 			t.Fatalf("issue format %d: %v", f, err)
 		}
+	}
+}
+
+func TestEnsureRefusesAnOlderServerThatAnswersOnlyAfterTheStart(t *testing.T) {
+	ctx := context.Background()
+	stateDir := tempStateDir(t)
+	exe, err := exec.LookPath("true")
+	if err != nil {
+		t.Skip(err)
+	}
+	listened := make(chan error, 1)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		listened <- listenPing(t, stateDir, "/ledger", 0)
+	}()
+	err = Ensure(ctx, exe, "/ledger", stateDir)
+	if lerr := <-listened; lerr != nil {
+		t.Fatal(lerr)
+	}
+	if err == nil || !strings.Contains(err.Error(), "norman server restart") {
+		t.Fatalf("want the older server refused with a hint, got %v", err)
 	}
 }
