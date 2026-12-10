@@ -670,24 +670,67 @@ func (s *Server) splitTarget(ctx context.Context, live []string) (string, herdr.
 }
 
 // largestPane returns the live pane with the largest area, the earliest of live on a tie, and
-// the direction that splits it into two halves closest to square. A terminal cell is about twice
-// as tall as it is wide, so a pane is wide when its width is more than twice its height.
+// the direction to split it. A terminal cell is about twice as tall as it is wide, so a pane more
+// than twice as wide as tall is split right and any other down, which keeps the halves closest to
+// square. The other direction is taken when only it keeps every pane at least half the size of
+// the largest: an odd width or height leaves one half a cell short, and on a pane at the 2x
+// threshold that can tip the preferred split below half.
 func largestPane(layout []herdr.PaneRect, live []string) (string, herdr.SplitDirection) {
-	target, dir, best := live[0], herdr.SplitRight, -1
+	var rects []herdr.PaneRect
 	for _, p := range live {
 		for _, r := range layout {
-			if r.PaneID != p || r.Width*r.Height <= best {
-				continue
-			}
-			target, best = p, r.Width*r.Height
-			dir = herdr.SplitDown
-			if r.Width > 2*r.Height {
-				dir = herdr.SplitRight
+			if r.PaneID == p {
+				rects = append(rects, r)
 			}
 		}
 	}
-	return target, dir
+	if len(rects) == 0 {
+		return live[0], herdr.SplitRight
+	}
+	t := 0
+	for i, r := range rects {
+		if area(r) > area(rects[t]) {
+			t = i
+		}
+	}
+	target := rects[t]
+	pref, alt := herdr.SplitDown, herdr.SplitRight
+	if target.Width > 2*target.Height {
+		pref, alt = alt, pref
+	}
+	minRest, maxRest := -1, 0
+	for i, r := range rects {
+		if i == t {
+			continue
+		}
+		if minRest < 0 || area(r) < minRest {
+			minRest = area(r)
+		}
+		maxRest = max(maxRest, area(r))
+	}
+	// balance is the smallest pane over the largest after the split, compared as a fraction
+	// small/large without dividing.
+	balance := func(dir herdr.SplitDirection) (small, large int) {
+		w, h := target.Width, target.Height
+		lo, hi := (w/2)*h, (w-w/2)*h
+		if dir == herdr.SplitDown {
+			lo, hi = w*(h/2), w*(h-h/2)
+		}
+		small, large = lo, max(hi, maxRest)
+		if minRest >= 0 {
+			small = min(small, minRest)
+		}
+		return small, large
+	}
+	ps, pl := balance(pref)
+	as, al := balance(alt)
+	if 2*ps < pl && as*pl > ps*al {
+		return target.PaneID, alt
+	}
+	return target.PaneID, pref
 }
+
+func area(r herdr.PaneRect) int { return r.Width * r.Height }
 
 func (s *Server) factoryWorkspace(ctx context.Context, except string) string {
 	issues, err := s.L.ListIssues(ctx)

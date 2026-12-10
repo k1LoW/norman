@@ -2919,6 +2919,23 @@ func TestLargestPane(t *testing.T) {
 			wantDir:  herdr.SplitDown,
 		},
 		{
+			name: "an odd width that would leave a half below half the largest is split down",
+			layout: []herdr.PaneRect{
+				{PaneID: "a", Width: 81, Height: 26}, {PaneID: "c", Y: 26, Width: 81, Height: 26},
+				{PaneID: "b", X: 81, Width: 80, Height: 26}, {PaneID: "d", X: 81, Y: 26, Width: 80, Height: 26},
+			},
+			live:     []string{"a", "b", "c", "d"},
+			wantPane: "a",
+			wantDir:  herdr.SplitDown,
+		},
+		{
+			name:     "an odd height that would leave a half below half the largest is split right",
+			layout:   []herdr.PaneRect{{PaneID: "a", Width: 51, Height: 33}, {PaneID: "b", X: 51, Width: 50, Height: 33}},
+			live:     []string{"a", "b"},
+			wantPane: "a",
+			wantDir:  herdr.SplitRight,
+		},
+		{
 			name:     "a pane of another job is never split",
 			layout:   []herdr.PaneRect{{PaneID: "a", Width: 40, Height: 52}, {PaneID: "x", X: 40, Width: 121, Height: 52}},
 			live:     []string{"a"},
@@ -2940,6 +2957,69 @@ func TestLargestPane(t *testing.T) {
 				t.Errorf("largestPane() = %s %s, want %s %s", pane, dir, tt.wantPane, tt.wantDir)
 			}
 		})
+	}
+}
+
+// TestLargestPaneKeepsPanesAtLeastHalfTheLargest adds panes to tabs of many sizes and checks
+// that no pane is ever smaller than half of the largest, unless no split of any pane could have
+// kept that: in whole cells a pane of odd area has no two equal halves, so when the largest area
+// is odd and shared, half of it cannot be reached.
+func TestLargestPaneKeepsPanesAtLeastHalfTheLargest(t *testing.T) {
+	ctx := context.Background()
+	halves := func(r herdr.PaneRect, dir herdr.SplitDirection) (int, int) {
+		if dir == herdr.SplitDown {
+			return r.Width * (r.Height / 2), r.Width * (r.Height - r.Height/2)
+		}
+		return (r.Width / 2) * r.Height, (r.Width - r.Width/2) * r.Height
+	}
+	balanced := func(layout []herdr.PaneRect, split string, lo, hi int) bool {
+		mn, mx := lo, hi
+		for _, r := range layout {
+			if r.PaneID != split {
+				mn, mx = min(mn, r.Width*r.Height), max(mx, r.Width*r.Height)
+			}
+		}
+		return 2*mn >= mx
+	}
+	for w := 20; w <= 240; w++ {
+		for h := 10; h <= 80; h++ {
+			f := herdr.NewFake()
+			_, _, root, err := f.CreateWorkspace(ctx, "norman", "/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.Panes[root].Rect = herdr.PaneRect{Width: w, Height: h}
+			live := []string{root}
+			for n := 2; n <= 10; n++ {
+				layout, err := f.PaneLayout(ctx, root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pane, dir := largestPane(layout, live)
+				var target herdr.PaneRect
+				for _, r := range layout {
+					if r.PaneID == pane {
+						target = r
+					}
+				}
+				lo, hi := halves(target, dir)
+				if !balanced(layout, pane, lo, hi) {
+					for _, r := range layout {
+						for _, d := range []herdr.SplitDirection{herdr.SplitRight, herdr.SplitDown} {
+							if lo, hi := halves(r, d); balanced(layout, r.PaneID, lo, hi) {
+								t.Fatalf("%dx%d with %d panes: split %s %s leaves a pane below half the largest, %s %s would not (%+v)", w, h, n, pane, dir, r.PaneID, d, layout)
+							}
+						}
+					}
+					break
+				}
+				p, err := f.SplitPane(ctx, pane, dir, "/", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				live = append(live, p)
+			}
+		}
 	}
 }
 
