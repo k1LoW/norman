@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.2.1](https://github.com/k1LoW/norman/compare/v0.2.0...v0.2.1) - 2026-12-10
+
+### Other Changes
+- fix: type a leading slash command before submitting a long step prompt by @k1LoW in https://github.com/k1LoW/norman/pull/14
+
 ## [v0.2.0](https://github.com/k1LoW/norman/compare/v0.1.0...v0.2.0) - 2026-12-09
 
 ### New Features 🎉
