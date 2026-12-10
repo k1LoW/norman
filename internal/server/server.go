@@ -253,6 +253,12 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	case "board":
 		b, _ := json.Marshal(s.Board(ctx))
 		reply(Response{OK: true, Data: b})
+	case "clean":
+		if err := s.Clean(ctx, req.ID); err != nil {
+			reply(Response{Error: err.Error()})
+			return
+		}
+		reply(Response{OK: true})
 	default:
 		reply(Response{Error: "unknown op " + req.Op})
 	}

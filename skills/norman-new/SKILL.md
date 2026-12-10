@@ -43,8 +43,9 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 | `norman wait [--json] [--known <id>] [--since <time>]` | Block until something needs a human or a job finishes |
 | `norman answer <id> <qid> <answer>` | Answer an open question with an option number (from 1) or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question. It replaces the question with a new one |
-| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept |
+| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean` |
 | `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
+| `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
 | `norman approve <id>` | Move a proposed issue to queued |
 | `norman board` | Show the server's log, queue and running jobs |
 | `norman server status` | Tell whether the server runs, and the ledger it serves |

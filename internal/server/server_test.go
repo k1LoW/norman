@@ -2061,3 +2061,99 @@ export default function (w: Workflow) { w.agent({ prompt: "work" }); }`})
 		t.Fatalf("want done, got %s", e.state_(id))
 	}
 }
+
+func TestCleanCanceledJob(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
+	e.reply = func(dir, prompt string) any { return nil }
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		if strings.Join(keys, " ") == "ctrl+c ctrl+c" {
+			p.Kind, p.Name, p.Status = "", "", herdr.StatusUnknown
+		}
+	}
+	id := e.file("one", "")
+	e.passes(2)
+	if err := e.srv.Clean(e.ctx, id); err == nil {
+		t.Fatal("a running job must not be cleaned")
+	}
+	if err := ops.Stop(e.ctx, e.l, id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	if sha, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id)); sha != "" {
+		t.Fatal("canceled job branch must be merged")
+	}
+	// A worktree the job held; its path is gone, so only the claim is left to release.
+	wt := ledger.Worktree{Repo: "o/r", Branch: "b", Path: filepath.Join(t.TempDir(), "gone")}
+	claim := ledger.WorktreeClaimRef(wt.Repo, wt.Branch)
+	if ok, err := e.l.Claim(e.ctx, claim, id); !ok || err != nil {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if _, err := ops.Emit(e.ctx, e.l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", nil, func(tx *ledger.Tx, is *ledger.Issue) error {
+		is.Worktrees = []ledger.Worktree{wt}
+		return tx.PutIssue(is)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := e.l.Current(e.ctx, id)
+	if len(before.Panes) != 1 || before.Tab == "" {
+		t.Fatalf("a canceled job keeps its pane and tab: %+v", before)
+	}
+
+	if err := e.srv.Clean(e.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	calls, _ := e.fake.Snapshot()
+	joined := strings.Join(calls, "\n")
+	if _, ok, _ := e.fake.GetTab(e.ctx, before.Tab); ok || !strings.Contains(joined, "pane.close") || !strings.Contains(joined, "workspace.close") {
+		t.Fatalf("clean must close the pane, the tab and the emptied workspace: %v", calls)
+	}
+	is, _, _ := e.l.Current(e.ctx, id)
+	if is.State != ledger.StateCanceled || len(is.Panes) != 0 || is.Tab != "" || len(is.Worktrees) != 0 {
+		t.Fatalf("cleaned issue: %+v", is)
+	}
+	if sha, _ := e.l.Repo.Resolve(e.ctx, claim); sha != "" {
+		t.Fatal("worktree claim must be released")
+	}
+	evs, _ := e.l.JobEvents(e.ctx, id)
+	if last := evs[len(evs)-1]; last.Type != ledger.EvIssueCleaned {
+		t.Fatalf("last event: %s", last.Type)
+	}
+	if err := e.srv.Clean(e.ctx, id); err == nil {
+		t.Fatal("a cleaned job must not be cleaned again")
+	}
+	if err := ops.Retry(e.ctx, e.l, id); err == nil {
+		t.Fatal("a cleaned job must not be retried")
+	}
+}
+
+func TestCleanableBefore(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/f/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.command(["false"]);
+}`})
+	failed := e.file("f", "")
+	e.passes(4)
+	if e.state_(failed) != ledger.StateFailed {
+		t.Fatalf("want failed, got %s", e.state_(failed))
+	}
+	queued, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "f", Body: "x", State: ledger.StateProposed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := ops.CleanableBefore(e.ctx, e.l, time.Now().Add(-time.Hour)); len(ids) != 0 {
+		t.Fatalf("a job that just failed is not older than an hour: %v", ids)
+	}
+	ids, _ := ops.CleanableBefore(e.ctx, e.l, time.Now().Add(time.Hour))
+	if !slices.Equal(ids, []string{failed}) {
+		t.Fatalf("want only the failed job %s, got %v (proposed %s)", failed, ids, queued.ID)
+	}
+	if err := e.srv.Clean(e.ctx, failed); err != nil {
+		t.Fatal(err)
+	}
+	if ids, _ := ops.CleanableBefore(e.ctx, e.l, time.Now().Add(time.Hour)); len(ids) != 0 {
+		t.Fatalf("a cleaned job is not listed again: %v", ids)
+	}
+}

@@ -426,27 +426,7 @@ func collectArtifacts(dir string) map[string][]byte {
 // again after a crash is harmless because closing a missing pane does nothing.
 func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	is := v.Issue
-	for _, p := range is.Panes {
-		if err := s.H.ClosePane(ctx, p); err != nil {
-			s.logf(slog.LevelWarn, "close pane", "pane", p, "err", err)
-		}
-	}
-	var ws string
-	if is.Tab != "" {
-		if t, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
-			ws = t.WorkspaceID
-			_ = s.H.CloseTab(ctx, is.Tab)
-		}
-	}
-	for _, w := range is.Worktrees {
-		if err := removeWorktree(ctx, w); err != nil {
-			s.logf(slog.LevelWarn, "remove worktree", "path", w.Path, "err", err)
-		}
-		_ = s.L.Release(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch))
-	}
-	if ws != "" {
-		s.closeWorkspaceIfEmpty(ctx, ws)
-	}
+	s.teardown(ctx, is)
 	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
 			return ledger.ErrAbort
@@ -466,6 +446,49 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	}
 	s.finalize(ctx, cur)
 	return nil
+}
+
+// teardown closes the panes and tab recorded on is, removes its worktrees and releases their
+// claims. Each part is harmless to repeat, so a crash before the caller commits is retried by
+// running it again.
+func (s *Server) teardown(ctx context.Context, is *ledger.Issue) {
+	// Herdr closes a tab with its last pane, so the tab's workspace is looked up first.
+	var ws string
+	if is.Tab != "" {
+		if t, ok, _ := s.H.GetTab(ctx, is.Tab); ok {
+			ws = t.WorkspaceID
+		}
+	}
+	for _, p := range is.Panes {
+		if err := s.H.ClosePane(ctx, p); err != nil {
+			s.logf(slog.LevelWarn, "close pane", "pane", p, "err", err)
+		}
+	}
+	if ws != "" {
+		_ = s.H.CloseTab(ctx, is.Tab)
+	}
+	for _, w := range is.Worktrees {
+		if err := removeWorktree(ctx, w); err != nil {
+			s.logf(slog.LevelWarn, "remove worktree", "path", w.Path, "err", err)
+		}
+		_ = s.L.Release(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch))
+	}
+	if ws != "" {
+		s.closeWorkspaceIfEmpty(ctx, ws)
+	}
+}
+
+// Clean tears down a failed or canceled job and records issue.cleaned. It runs in the server,
+// which owns the Herdr connection, under the pass lock so that a pass never acts on the job while
+// its panes are being closed.
+func (s *Server) Clean(ctx context.Context, id string) error {
+	s.passMu.Lock()
+	defer s.passMu.Unlock()
+	err := ops.Clean(ctx, s.L, id, func(is *ledger.Issue) { s.teardown(ctx, is) })
+	if err == nil {
+		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
+	}
+	return err
 }
 
 func (s *Server) closeWorkspaceIfEmpty(ctx context.Context, ws string) {

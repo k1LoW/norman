@@ -100,6 +100,59 @@ func newRetryCmd() *cobra.Command {
 	})
 }
 
+func newCleanCmd() *cobra.Command {
+	var olderThan string
+	cmd := &cobra.Command{
+		Use:   "clean [<id>]",
+		Short: "Close a failed or canceled job's panes and tab and remove its worktrees",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if (len(args) == 1) == (olderThan != "") {
+				return errors.New("give either <id> or --older-than")
+			}
+			ctx := cmd.Context()
+			app, err := loadApp(ctx)
+			if err != nil {
+				return err
+			}
+			if err := app.EnsureServer(ctx); err != nil {
+				return err
+			}
+			var ids []string
+			if len(args) == 1 {
+				id, err := app.Ledger.ResolveID(ctx, args[0])
+				if err != nil {
+					return err
+				}
+				ids = []string{id}
+			} else {
+				d, err := config.ParseDuration(olderThan)
+				if err != nil {
+					return fmt.Errorf("--older-than: %w", err)
+				}
+				if ids, err = ops.CleanableBefore(ctx, app.Ledger, time.Now().Add(-d)); err != nil {
+					return err
+				}
+			}
+			var errs []error
+			for _, id := range ids {
+				resp, err := server.Ask(ctx, app.Sock(), server.Request{Op: "clean", ID: id})
+				if err == nil && resp.Error != "" {
+					err = errors.New(resp.Error)
+				}
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "%s cleaned\n", ledger.ShortID(id))
+			}
+			return errors.Join(errs...)
+		},
+	}
+	cmd.Flags().StringVar(&olderThan, "older-than", "", "clean every failed or canceled job that ended longer ago than this (e.g. 72h, 7d)")
+	return cmd
+}
+
 func newWaitCmd() *cobra.Command {
 	var asJSON bool
 	var known []string
