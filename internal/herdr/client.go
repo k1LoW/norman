@@ -52,7 +52,8 @@ type paneInfo struct {
 	AgentStatus Status `json:"agent_status"`
 	Name        string `json:"name"`
 	// LaunchPending is reported by agent.get and agent.list only.
-	LaunchPending bool `json:"launch_pending"`
+	LaunchPending    bool `json:"launch_pending"`
+	InteractiveReady bool `json:"interactive_ready"`
 }
 
 func (c *Client) CreateWorkspace(ctx context.Context, label, cwd string, env map[string]string) (string, string, string, error) {
@@ -188,8 +189,13 @@ func (c *Client) Prompt(ctx context.Context, target, text string) error {
 	return c.call(ctx, "agent.prompt", map[string]any{"target": target, "text": text}, nil)
 }
 
+func (c *Client) SendText(ctx context.Context, paneID, text string) error {
+	c.logCLI(fmt.Sprintf("herdr pane send-text %s %q", paneID, text))
+	return c.call(ctx, "pane.send_text", map[string]any{"pane_id": paneID, "text": text}, nil)
+}
+
 func agentFrom(x paneInfo) Agent {
-	return Agent{PaneID: x.PaneID, TabID: x.TabID, WorkspaceID: x.WorkspaceID, Name: x.Name, Kind: x.Agent, Status: x.AgentStatus, LaunchPending: x.LaunchPending}
+	return Agent{PaneID: x.PaneID, TabID: x.TabID, WorkspaceID: x.WorkspaceID, Name: x.Name, Kind: x.Agent, Status: x.AgentStatus, LaunchPending: x.LaunchPending, InteractiveReady: x.InteractiveReady}
 }
 
 func (c *Client) GetAgent(ctx context.Context, target string) (Agent, bool, error) { //nostyle:getters

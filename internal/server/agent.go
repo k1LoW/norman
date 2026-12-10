@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -436,6 +437,28 @@ func (s *Server) sendPrompt(ctx context.Context, a *agentCtx, pane, text, kind s
 		}
 		s.mu.Unlock()
 	}
+	cmd, rest, typed := splitCommand(text)
+	if typed {
+		// Claude Code takes a long prompt as a paste, and a slash command inside a paste is not
+		// run. Typed first, the command line takes the paste that follows as its arguments.
+		// Typing into a startup screen would answer it, so only an agent ready for input is typed to.
+		ag, ok, err := s.H.GetAgent(ctx, pane)
+		if err != nil {
+			return err
+		}
+		if !ok || !ag.InteractiveReady {
+			return nil // judged on the next pass from the agent state
+		}
+		// A command line typed by an earlier pass whose prompt was rejected, or before norman
+		// stopped, is still in the input, and typing again would double it.
+		if err := s.H.SendKeys(ctx, pane, []string{"ctrl+u"}); err != nil {
+			return err
+		}
+		if err := s.H.SendText(ctx, pane, cmd+" "); err != nil {
+			return err
+		}
+		text = rest
+	}
 	if err := s.H.Prompt(ctx, pane, text); err != nil {
 		var ae *herdr.APIError
 		if errors.As(err, &ae) && (ae.Code == "agent_blocked" || ae.Code == "agent_not_ready") {
@@ -448,6 +471,20 @@ func (s *Server) sendPrompt(ctx context.Context, a *agentCtx, pane, text, kind s
 	s.mu.Unlock()
 	_ = s.H.ReportMetadata(ctx, pane, fmt.Sprintf("%s#%d", labelOr(a.args.Label, "agent"), len(a.st.Deliveries)+1), nil)
 	return s.deliver(ctx, a.v, a.st, pane, kind, false, nil)
+}
+
+var commandRe = regexp.MustCompile(`^/[A-Za-z0-9_][A-Za-z0-9_:.-]*(\s|$)`)
+
+// splitCommand splits a prompt whose first line starts with a slash command into that line and
+// the rest. A path such as /tmp/x is not a command.
+func splitCommand(text string) (cmd, rest string, ok bool) {
+	line, rest, found := strings.Cut(text, "\n")
+	// A carriage return typed with the line would submit it before its arguments.
+	line = strings.TrimSuffix(line, "\r")
+	if !found || !commandRe.MatchString(line) {
+		return "", text, false
+	}
+	return line, rest, true
 }
 
 func labelOr(l, d string) string {
