@@ -429,10 +429,18 @@ func collectArtifacts(dir string) map[string][]byte {
 // again after a crash is harmless because closing a missing pane does nothing.
 func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	is := v.Issue
-	if err := s.teardown(ctx, is); err != nil {
+	left, err := s.teardown(ctx, is)
+	if err != nil {
 		s.logf(slog.LevelWarn, "teardown", "job", ledger.ShortID(is.ID), "err", err)
 	}
-	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
+	// Done drops the worktrees from the record, so a claim kept here would be held by no one.
+	for _, w := range left.Worktrees {
+		ref := ledger.WorktreeClaimRef(w.Repo, w.Branch)
+		if owner, _, _ := s.L.ClaimOwner(ctx, ref); owner == is.ID {
+			_ = s.L.Release(ctx, ref)
+		}
+	}
+	_, err = ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueDone, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
 			return ledger.ErrAbort
 		}
@@ -454,9 +462,11 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 }
 
 // teardown closes the panes and tab recorded on is, removes its worktrees and releases their
-// claims, and returns what it could not do. Each part is harmless to repeat, so a crash or a
-// failure before the caller commits is retried by running it again.
-func (s *Server) teardown(ctx context.Context, is *ledger.Issue) error {
+// claims, and returns what it left open with why. Each part is harmless to repeat, so a crash or
+// a failure is retried by running it again. The worktrees are left alone when a pane may still be
+// open, since a process in that pane may still be working in them.
+func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, error) {
+	var left ops.Remains
 	var errs []error
 	// Herdr closes a tab with its last pane, so the tab's workspace is looked up first.
 	var ws string
@@ -464,6 +474,7 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) error {
 		t, ok, err := s.H.GetTab(ctx, is.Tab)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("look up tab %s: %w", is.Tab, err))
+			left.Tab = is.Tab
 		}
 		if ok {
 			ws = t.WorkspaceID
@@ -472,23 +483,44 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) error {
 	for _, p := range is.Panes {
 		if err := s.H.ClosePane(ctx, p); err != nil {
 			errs = append(errs, fmt.Errorf("close pane %s: %w", p, err))
+			left.Panes = append(left.Panes, p)
 		}
 	}
 	if ws != "" {
 		if err := s.H.CloseTab(ctx, is.Tab); err != nil {
 			errs = append(errs, fmt.Errorf("close tab %s: %w", is.Tab, err))
+			left.Tab = is.Tab
 		}
-	}
-	for _, w := range is.Worktrees {
-		if err := removeWorktree(ctx, w); err != nil {
-			errs = append(errs, fmt.Errorf("remove worktree %s: %w", w.Path, err))
-		}
-		_ = s.L.Release(ctx, ledger.WorktreeClaimRef(w.Repo, w.Branch))
 	}
 	if ws != "" {
-		s.closeWorkspaceIfEmpty(ctx, ws)
+		defer s.closeWorkspaceIfEmpty(ctx, ws)
 	}
-	return errors.Join(errs...)
+	if len(errs) > 0 {
+		left.Worktrees = is.Worktrees
+		return left, errors.Join(errs...)
+	}
+	for _, w := range is.Worktrees {
+		ref := ledger.WorktreeClaimRef(w.Repo, w.Branch)
+		owner, _, err := s.L.ClaimOwner(ctx, ref)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read claim %s: %w", ref, err))
+			left.Worktrees = append(left.Worktrees, w)
+			continue
+		}
+		if owner != "" && owner != is.ID {
+			// Another job claimed the branch after this one let it go, so the worktree is that job's now.
+			continue
+		}
+		if err := removeWorktree(ctx, w); err != nil {
+			errs = append(errs, fmt.Errorf("remove worktree %s: %w", w.Path, err))
+			left.Worktrees = append(left.Worktrees, w)
+			continue
+		}
+		if owner == is.ID {
+			_ = s.L.Release(ctx, ref)
+		}
+	}
+	return left, errors.Join(errs...)
 }
 
 // Clean tears down a failed or canceled job and records issue.cleaned. It runs in the server,
@@ -497,7 +529,7 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) error {
 func (s *Server) Clean(ctx context.Context, id string) error {
 	s.passMu.Lock()
 	defer s.passMu.Unlock()
-	err := ops.Clean(ctx, s.L, id, func(is *ledger.Issue) error { return s.teardown(ctx, is) })
+	err := ops.Clean(ctx, s.L, id, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
 	if err == nil {
 		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
 	}

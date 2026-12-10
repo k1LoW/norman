@@ -2,36 +2,78 @@ package ops
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"time"
 
+	"github.com/k1LoW/norman/internal/config"
 	"github.com/k1LoW/norman/internal/ledger"
 )
 
-// Clean closes what a failed or canceled job left open and records issue.cleaned on main with
-// the issue's panes, tab and worktrees emptied. teardown closes them before the commit so that
-// the recorded IDs stay truthful. When it fails nothing is recorded, and running clean again
-// retries it.
-func Clean(ctx context.Context, l *ledger.Ledger, id string, teardown func(*ledger.Issue) error) error {
-	is, _, err := cleanable(ctx, l, id)
+// Remains holds the panes, tab and worktrees that a teardown could not close.
+type Remains struct {
+	Panes     []string
+	Tab       string
+	Worktrees []ledger.Worktree
+}
+
+// Clean retires a failed or canceled job and closes what it left open. issue.cleaned is recorded
+// on main before the teardown, because the commit is the only point where clean and a retry from
+// another process exclude each other. Once it lands a retry is refused, and a retry that landed
+// first makes it fail before anything is closed. After the teardown issue.cleaned is recorded
+// again with only what is still open, so the issue never lists a pane or worktree that is gone
+// and never drops one that is still there. Running clean again retries what was left.
+func Clean(ctx context.Context, l *ledger.Ledger, id string, teardown func(*ledger.Issue) (Remains, error)) error {
+	is, _, cleaned, err := cleanable(ctx, l, id)
 	if err != nil {
 		return err
 	}
-	if err := teardown(is); err != nil {
-		return fmt.Errorf("issue %s is not cleaned: %w", id, err)
-	}
-	_, err = Emit(ctx, l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueCleaned, id, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
-		if cur.State != ledger.StateFailed && cur.State != ledger.StateCanceled {
-			return fmt.Errorf("issue %s is %s", id, cur.State)
+	if !cleaned {
+		_, err = Emit(ctx, l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueCleaned, id, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
+			if cur.State != ledger.StateFailed && cur.State != ledger.StateCanceled {
+				return fmt.Errorf("issue %s is %s", id, cur.State)
+			}
+			cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s cleaned", ledger.Timestamp(tx.Time)))
+			is = cur
+			return tx.PutIssue(cur)
+		})
+		if err != nil {
+			return err
 		}
-		cur.Panes, cur.Tab, cur.Worktrees = nil, "", nil
-		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s cleaned", ledger.Timestamp(tx.Time)))
-		return tx.PutIssue(cur)
-	})
-	return err
+	}
+	left, terr := teardown(is)
+	if !slices.Equal(left.Panes, is.Panes) || left.Tab != is.Tab || !slices.Equal(left.Worktrees, is.Worktrees) {
+		_, err = Emit(ctx, l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueCleaned, id, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
+			cur.Panes, cur.Tab, cur.Worktrees = left.Panes, left.Tab, left.Worktrees
+			return tx.PutIssue(cur)
+		})
+		if err != nil {
+			return errors.Join(terr, err)
+		}
+	}
+	if terr != nil {
+		return fmt.Errorf("issue %s is not fully cleaned; run clean again: %w", id, terr)
+	}
+	return nil
 }
 
-// CleanableBefore lists the failed or canceled issues, not yet cleaned, that finished before t.
+// CleanCutoff returns the time before which a job must have ended to be cleaned by
+// --older-than. A duration that is not positive would put the cutoff at or after now and select
+// jobs that just ended, so it is refused.
+func CleanCutoff(now time.Time, olderThan string) (time.Time, error) {
+	d, err := config.ParseDuration(olderThan)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if d <= 0 {
+		return time.Time{}, fmt.Errorf("invalid duration %q: must be positive", olderThan)
+	}
+	return now.Add(-d), nil
+}
+
+// CleanableBefore lists the failed or canceled issues, not yet cleaned or with something left
+// open by an earlier clean, whose last event is before t.
 func CleanableBefore(ctx context.Context, l *ledger.Ledger, t time.Time) ([]string, error) {
 	issues, err := l.ListUnarchivedIssues(ctx)
 	if err != nil {
@@ -42,7 +84,7 @@ func CleanableBefore(ctx context.Context, l *ledger.Ledger, t time.Time) ([]stri
 		if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
 			continue
 		}
-		_, last, err := cleanable(ctx, l, is.ID)
+		_, last, _, err := cleanable(ctx, l, is.ID)
 		if err != nil {
 			continue
 		}
@@ -53,32 +95,61 @@ func CleanableBefore(ctx context.Context, l *ledger.Ledger, t time.Time) ([]stri
 	return ids, nil
 }
 
-// cleanable returns the issue on main and the time of its last event, or why it cannot be
-// cleaned. A job branch that still exists means the server has not finished ending the job.
-func cleanable(ctx context.Context, l *ledger.Ledger, id string) (*ledger.Issue, time.Time, error) {
+// cleanable returns the issue on main, the time of its last event and whether it was cleaned
+// before, or why it cannot be cleaned. A job branch that still exists means the server has not
+// finished ending the job. A cleaned issue can be cleaned again only while it records something
+// still open.
+func cleanable(ctx context.Context, l *ledger.Ledger, id string) (*ledger.Issue, time.Time, bool, error) {
 	if sha, _ := l.Repo.Resolve(ctx, ledger.JobRef(id)); sha != "" {
-		return nil, time.Time{}, fmt.Errorf("issue %s still has a job branch; wait for it to finish", id)
+		return nil, time.Time{}, false, fmt.Errorf("issue %s still has a job branch; wait for it to finish", id)
 	}
 	head := mustResolve(ctx, l, ledger.MainRef)
 	is, err := l.IssueAt(ctx, head, id)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
 	if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
-		return nil, time.Time{}, fmt.Errorf("issue %s is %s; only failed or canceled issues can be cleaned", id, is.State)
+		return nil, time.Time{}, false, fmt.Errorf("issue %s is %s; only failed or canceled issues can be cleaned", id, is.State)
 	}
 	evs, err := l.EventsAt(ctx, head, id)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, false, err
 	}
 	var last time.Time
+	cleaned := false
 	for _, e := range evs {
 		if e.Type == ledger.EvIssueCleaned {
-			return nil, time.Time{}, fmt.Errorf("issue %s was already cleaned", id)
+			// A clean that left something open must not restart the --older-than wait.
+			cleaned = true
+			continue
 		}
 		if e.Time.After(last) {
 			last = e.Time
 		}
 	}
-	return is, last, nil
+	if cleaned && len(is.Panes) == 0 && is.Tab == "" && len(is.Worktrees) == 0 {
+		return nil, time.Time{}, false, fmt.Errorf("issue %s was already cleaned", id)
+	}
+	return is, last, cleaned, nil
+}
+
+// ErrCleaned is returned for a job that was cleaned and so cannot be retried.
+var ErrCleaned = errors.New("cleaned")
+
+func errCleaned(id string) error {
+	return fmt.Errorf("issue %s was %w; file a new issue instead", id, ErrCleaned)
+}
+
+// wasCleaned reports whether issue.cleaned is recorded for id at rev.
+func wasCleaned(ctx context.Context, l *ledger.Ledger, rev, id string) (bool, error) {
+	evs, err := l.EventsAt(ctx, rev, id)
+	if err != nil {
+		return false, err
+	}
+	for _, e := range evs {
+		if e.Type == ledger.EvIssueCleaned {
+			return true, nil
+		}
+	}
+	return false, nil
 }

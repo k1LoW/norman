@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -167,8 +169,8 @@ func gitIn(ctx context.Context, dir string, args ...string) (string, error) {
 }
 
 func removeWorktree(ctx context.Context, w ledger.Worktree) error {
-	if _, err := os.Stat(w.Path); err != nil {
-		return nil
+	if _, err := os.Stat(w.Path); errors.Is(err, fs.ErrNotExist) {
+		return pruneWorktree(ctx, w)
 	}
 	common, err := gitIn(ctx, w.Path, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
@@ -179,6 +181,57 @@ func removeWorktree(ctx context.Context, w ledger.Worktree) error {
 		return fmt.Errorf("%w: %s", err, out)
 	}
 	return nil
+}
+
+// pruneWorktree drops the registration git keeps for a worktree whose directory was deleted by
+// hand, which would otherwise stop the branch from being checked out at that path again. The
+// repository is found from the path's nearest existing ancestor, then through ghq without
+// cloning, because a missing repository has nothing to prune.
+func pruneWorktree(ctx context.Context, w ledger.Worktree) error {
+	var cands []string
+	for d := filepath.Dir(w.Path); ; d = filepath.Dir(d) {
+		if _, err := os.Stat(d); err == nil {
+			cands = append(cands, d)
+			break
+		}
+		if d == filepath.Dir(d) {
+			break
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "ghq", "list", "--full-path", "--exact", w.Repo).Output(); err == nil { //nolint:gosec // a fixed ghq subcommand
+		if lines := strings.Fields(string(out)); len(lines) > 0 {
+			cands = append(cands, lines[0])
+		}
+	}
+	want := canonicalPath(w.Path)
+	for _, dir := range cands {
+		for p := range worktreeList(ctx, dir) {
+			if canonicalPath(p) != want {
+				continue
+			}
+			if out, err := gitIn(ctx, dir, "worktree", "prune"); err != nil {
+				return fmt.Errorf("git worktree prune: %w: %s", err, out)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// canonicalPath resolves symlinks in the longest existing prefix of p, since git reports
+// worktree paths resolved (/private/var on macOS) while the recorded path may not be.
+func canonicalPath(p string) string {
+	p = filepath.Clean(p)
+	var rest []string
+	for d := p; ; d = filepath.Dir(d) {
+		if r, err := filepath.EvalSymlinks(d); err == nil {
+			return filepath.Join(append([]string{r}, rest...)...)
+		}
+		if d == filepath.Dir(d) {
+			return p
+		}
+		rest = append([]string{filepath.Base(d)}, rest...)
+	}
 }
 
 // worktreeList returns the worktree paths of the repo containing dir.

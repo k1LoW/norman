@@ -110,6 +110,13 @@ func newCleanCmd() *cobra.Command {
 			if (len(args) == 1) == (olderThan != "") {
 				return errors.New("give either <id> or --older-than")
 			}
+			var cutoff time.Time
+			if olderThan != "" {
+				var err error
+				if cutoff, err = ops.CleanCutoff(time.Now(), olderThan); err != nil {
+					return fmt.Errorf("--older-than: %w", err)
+				}
+			}
 			ctx := cmd.Context()
 			app, err := loadApp(ctx)
 			if err != nil {
@@ -126,11 +133,7 @@ func newCleanCmd() *cobra.Command {
 				}
 				ids = []string{id}
 			} else {
-				d, err := config.ParseDuration(olderThan)
-				if err != nil {
-					return fmt.Errorf("--older-than: %w", err)
-				}
-				if ids, err = ops.CleanableBefore(ctx, app.Ledger, time.Now().Add(-d)); err != nil {
+				if ids, err = ops.CleanableBefore(ctx, app.Ledger, cutoff); err != nil {
 					return err
 				}
 			}
