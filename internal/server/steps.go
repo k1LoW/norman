@@ -98,7 +98,7 @@ func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) er
 		}
 	}
 	if repo == "" {
-		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "worktree: no repo (pass repo or file the issue with a subject)", nil)
+		return s.finishStep(ctx, v, st, "failed", map[string]any{"claimed": false}, "worktree: no repo (pass repo or file the issue with a GitHub subject)", nil)
 	}
 	ref := ledger.WorktreeClaimRef(repo, a.Branch)
 	ok, err := ops.ClaimFor(ctx, s.L, ref, v.Issue.ID)

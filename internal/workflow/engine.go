@@ -20,13 +20,14 @@ const BundleFile = "workflow.js"
 
 // Env is what the workflow sees as w.* plus the deterministic clock and random seed.
 type Env struct {
-	Subject string
-	Repo    string
-	Params  map[string]any
-	Request string
-	Ledger  string
-	Clock   func() time.Time
-	Seed    [2]uint64
+	Subject    string
+	SubjectRaw string
+	Repo       string
+	Params     map[string]any
+	Request    string
+	Ledger     string
+	Clock      func() time.Time
+	Seed       [2]uint64
 }
 
 // Call is one SDK call reaching the host.

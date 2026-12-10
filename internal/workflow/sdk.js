@@ -133,6 +133,7 @@
         return Object.freeze({ __session: r.id });
       },
       subject: ctx.subject,
+      subjectRaw: ctx.subjectRaw,
       repo: ctx.repo,
       params: ctx.params || {},
       request: ctx.request,

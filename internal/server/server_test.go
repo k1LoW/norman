@@ -219,6 +219,121 @@ func TestEndToEnd(t *testing.T) {
 	}
 }
 
+// subjectEcho records what the workflow sees of the subject as the outputs of step 0, then waits
+// on a question so the job stays active.
+const subjectEcho = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.command(["echo", JSON.stringify({ subject: w.subject, raw: w.subjectRaw, repo: w.repo === undefined ? "(undefined)" : w.repo })]);
+  w.ask("done?", ["yes"]);
+}
+`
+
+// seenSubject returns w.subject, w.subjectRaw and w.repo as the subjectEcho workflow of job id saw
+// them.
+func (e *env) seenSubject(id string) (subject, raw, repo string) {
+	e.t.Helper()
+	head, _ := e.l.Repo.Resolve(e.ctx, ledger.JobRef(id))
+	b, _, err := e.l.Repo.ReadFile(e.ctx, head, "jobs/"+id+"/steps/0/result.json")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var res CommandResult
+	var o struct{ Subject, Raw, Repo string }
+	if err := json.Unmarshal(b, &res); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := json.Unmarshal(res.Outputs, &o); err != nil {
+		e.t.Fatalf("%v: %s", err, b)
+	}
+	return o.Subject, o.Raw, o.Repo
+}
+
+// finish answers the open question of a subjectEcho job and runs it to its end.
+func (e *env) finish(id string) {
+	e.t.Helper()
+	v, _ := job.Load(e.ctx, e.l, id)
+	qs := v.OpenQuestions()
+	if len(qs) != 1 {
+		e.t.Fatalf("questions: %+v", qs)
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "yes"); err != nil {
+		e.t.Fatal(err)
+	}
+	e.passes(3)
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		e.t.Fatalf("want done, got %s", got)
+	}
+}
+
+func TestFreeFormSubjectHoldsItsClaim(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/subj/main.ts": subjectEcho})
+	id := e.file("subj", " ENG-123 ")
+	e.passes(3)
+	if got := e.state_(id); got != ledger.StateWaiting {
+		e.dump(id)
+		t.Fatalf("want waiting on ask, got %s", got)
+	}
+	if s, raw, repo := e.seenSubject(id); s != "ENG-123" || raw != "ENG-123" || repo != "(undefined)" {
+		t.Fatalf("w.subject %q, w.subjectRaw %q, w.repo %q", s, raw, repo)
+	}
+	ref, _ := ledger.SubjectClaimRef("subj", "ENG-123")
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != id {
+		t.Fatalf("the running job must hold the subject claim: %q", owner)
+	}
+	if _, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "subj", Subject: "ENG-123", Body: "again"}); err == nil {
+		t.Fatal("a second issue for the same workflow and subject must be refused while the first is active")
+	}
+	e.finish(id)
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != "" {
+		t.Fatalf("the subject claim must be released when the job is done: %q", owner)
+	}
+	if _, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "subj", Subject: "ENG-123", Body: "again"}); err != nil {
+		t.Fatalf("the subject is free again: %v", err)
+	}
+}
+
+func TestCommentSubjectIsItsOwnSubject(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/subj/main.ts": subjectEcho})
+	url := "https://github.com/o/r/pull/12/files?w=1#issuecomment-45"
+	comment := e.file("subj", url)
+	pr := e.file("subj", "https://github.com/o/r/pull/12")
+	e.passes(3)
+	for _, id := range []string{comment, pr} {
+		if got := e.state_(id); got != ledger.StateWaiting {
+			e.dump(id)
+			t.Fatalf("both jobs run at once; %s is %s", id, got)
+		}
+	}
+	if s, raw, repo := e.seenSubject(comment); s != "o/r#12/issuecomment-45" || raw != url || repo != "o/r" {
+		t.Fatalf("comment: w.subject %q, w.subjectRaw %q, w.repo %q", s, raw, repo)
+	}
+	if s, raw, repo := e.seenSubject(pr); s != "o/r#12" || raw != "https://github.com/o/r/pull/12" || repo != "o/r" {
+		t.Fatalf("pr: w.subject %q, w.subjectRaw %q, w.repo %q", s, raw, repo)
+	}
+	refs := map[string]string{}
+	for id, subject := range map[string]string{comment: "o/r#12/issuecomment-45", pr: "o/r#12"} {
+		ref, _ := ledger.SubjectClaimRef("subj", subject)
+		if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != id {
+			t.Fatalf("%s must hold %s: %q", subject, ref, owner)
+		}
+		refs[id] = ref
+	}
+	if _, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "subj", Subject: "o/r#12/issuecomment-45"}); err == nil {
+		t.Fatal("the comment is taken however it is spelled")
+	}
+	e.finish(comment)
+	e.finish(pr)
+	for id, ref := range refs {
+		if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != "" {
+			t.Fatalf("%s: the subject claim must be released: %q", id, owner)
+		}
+	}
+}
+
 func TestNeedsHumanAndAskBack(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": `

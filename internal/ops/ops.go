@@ -94,6 +94,9 @@ func New(ctx context.Context, l *ledger.Ledger, o NewOptions) (*ledger.Issue, er
 		ID: id.String(), Workflow: o.Workflow, Subject: subject, Params: o.Params,
 		State: state, Parent: o.Parent, CreatedBy: createdBy, Body: strings.TrimRight(o.Body, "\n") + "\n",
 	}
+	if subject != "" {
+		is.SubjectRaw = strings.TrimSpace(o.Subject)
+	}
 	if o.Parent != "" && o.MaxDepth > 0 {
 		depth, err := parentDepth(ctx, l, o.Parent)
 		if err != nil {
