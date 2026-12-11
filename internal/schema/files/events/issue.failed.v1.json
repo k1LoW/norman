@@ -2,5 +2,5 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "issue.failed v1 data",
   "type": "object",
-  "properties": {"reason": {"type": "string"}}
+  "properties": {"reason": {"type": "string"}, "thrown": {"type": "boolean"}}
 }

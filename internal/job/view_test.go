@@ -28,40 +28,70 @@ func TestWaitingDurationLeavesOutLaterEvents(t *testing.T) {
 }
 
 func TestRetryRewindsToTheLastThrownFailure(t *testing.T) {
-	at := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
-	ev := func(typ string, d any) ledger.EventCommit {
-		b, _ := json.Marshal(d)
-		at = at.Add(time.Second)
-		return ledger.EventCommit{Event: &ledger.Event{Type: typ, Data: b}, Time: at}
-	}
 	type step struct {
+		kind         string
 		status       string // "" leaves the step in flight
 		allowFailure bool
 	}
+	ok := func(kind string) step { return step{kind: kind, status: "succeeded"} }
+	failed := func(kind string) step { return step{kind: kind, status: "failed"} }
+	caught := step{kind: KindCommand, status: "failed", allowFailure: true}
+	inFlight := step{kind: KindAgent}
+	threw := FailedData{Reason: "fail(): handed off", Thrown: true}
+	limit := FailedData{Reason: "too many steps for one job"}
+	type end struct {
+		typ  string
+		data any
+	}
+	failedBy := func(d FailedData) end { return end{ledger.EvIssueFailed, d} }
+	retried := end{ledger.EvIssueRetried, struct{}{}}
+	canceled := end{ledger.EvIssueCanceled, struct{}{}}
 	tests := []struct {
 		name  string
 		steps []step
+		ends  []end
 		want  int // steps kept for replay
 	}{
-		{"a caught failure followed by more steps runs again from the failure", []step{{"succeeded", false}, {"failed", false}, {"succeeded", true}}, 1},
-		{"the last thrown failure is the one rewound to", []step{{"failed", false}, {"succeeded", false}, {"failed", false}, {"failed", true}}, 2},
-		{"a failed last step runs again", []step{{"succeeded", false}, {"failed", false}}, 1},
-		{"a failed last step with allowFailure runs again", []step{{"succeeded", false}, {"failed", true}}, 1},
-		{"a failure with allowFailure before the last step stays", []step{{"failed", true}, {"succeeded", false}}, 2},
-		{"a step left in flight runs again", []step{{"succeeded", false}, {"", false}}, 1},
-		{"finished steps stay when none failed", []step{{"succeeded", false}, {"succeeded", false}}, 2},
+		{"a caught failure followed by more steps runs again from the failure", []step{ok(KindCommand), failed(KindCommand), caught}, []end{failedBy(threw), retried}, 1},
+		{"the last thrown failure is the one rewound to", []step{failed(KindCommand), ok(KindCommand), failed(KindAgent), caught}, []end{failedBy(threw), retried}, 2},
+		{"a failed poll threw", []step{ok(KindCommand), failed(KindPoll), ok(KindCommand)}, []end{failedBy(threw), retried}, 1},
+		{"a failed worktree did not throw, so only a failed last step runs again", []step{failed(KindWorktree), ok(KindCommand), caught}, []end{failedBy(threw), retried}, 2},
+		{"a failure with allowFailure before the last step stays", []step{caught, ok(KindCommand)}, []end{failedBy(threw), retried}, 2},
+		{"a failed last step runs again", []step{ok(KindCommand), failed(KindCommand)}, []end{failedBy(threw), retried}, 1},
+		{"a failed last step with allowFailure runs again", []step{ok(KindCommand), caught}, []end{failedBy(threw), retried}, 1},
+		{"finished steps stay when none failed", []step{ok(KindCommand), ok(KindCommand)}, []end{failedBy(threw), retried}, 2},
+		{"a job the server failed resumes after a recovered failure", []step{failed(KindCommand), ok(KindCommand)}, []end{failedBy(limit), retried}, 2},
+		{"a canceled job resumes at the step in flight after a recovered failure", []step{failed(KindCommand), ok(KindAgent), inFlight}, []end{canceled, retried}, 2},
+		{"a failure from an older server without thrown resumes after a recovered failure", []step{failed(KindCommand), ok(KindCommand)}, []end{failedBy(FailedData{Reason: "x"}), retried}, 2},
+		{"a second retry with no step in between keeps the steps of the first", []step{failed(KindCommand), ok(KindCommand), failed(KindCommand)}, []end{failedBy(threw), retried, failedBy(FailedData{Reason: "bundle"}), retried}, 2},
+		{"a second retry after being canceled while queued keeps the steps of the first", []step{failed(KindCommand), ok(KindCommand), failed(KindCommand)}, []end{failedBy(threw), retried, canceled, retried}, 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			at := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC)
 			var evs []ledger.EventCommit
+			ev := func(typ string, d any) {
+				b, _ := json.Marshal(d)
+				at = at.Add(time.Second)
+				evs = append(evs, ledger.EventCommit{Event: &ledger.Event{Type: typ, Data: b}, Time: at})
+			}
 			for seq, s := range tt.steps {
-				args, _ := json.Marshal(CommandArgs{Argv: []string{"true"}, AllowFailure: s.allowFailure})
-				evs = append(evs, ev(ledger.EvStepStarted, StartedData{Seq: seq, Kind: KindCommand, Args: args}))
+				var args any = WorktreeArgs{Branch: "b"}
+				switch s.kind {
+				case KindCommand, KindPoll:
+					args = CommandArgs{Argv: []string{"true"}, AllowFailure: s.allowFailure}
+				case KindAgent:
+					args = AgentArgs{Prompt: "p", AllowFailure: s.allowFailure}
+				}
+				b, _ := json.Marshal(args)
+				ev(ledger.EvStepStarted, StartedData{Seq: seq, Kind: s.kind, Args: b})
 				if s.status != "" {
-					evs = append(evs, ev(ledger.EvStepFinished, FinishedData{Seq: seq, Status: s.status}))
+					ev(ledger.EvStepFinished, FinishedData{Seq: seq, Status: s.status})
 				}
 			}
-			evs = append(evs, ev(ledger.EvIssueRetried, struct{}{}))
+			for _, e := range tt.ends {
+				ev(e.typ, e.data)
+			}
 			v := Build(&ledger.Issue{}, "", "", evs)
 			if len(v.Steps) != tt.want {
 				t.Fatalf("want %d steps kept, got %d", tt.want, len(v.Steps))

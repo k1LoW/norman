@@ -394,7 +394,8 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 	}
 	out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), outputs)
 	if out.Err != nil {
-		return false, s.failJob(ctx, v, out.Err.Error())
+		_, mismatch := errors.AsType[*workflow.MismatchError](out.Err)
+		return false, s.failJobWith(ctx, v, job.FailedData{Reason: out.Err.Error(), Thrown: !mismatch})
 	}
 	if out.Next == nil || out.Next.Seq != st.Seq || out.Next.Until == nil {
 		return false, s.failJob(ctx, v, "replay did not reach the poll in flight")

@@ -64,6 +64,13 @@ type FinishedData struct {
 	Reason string          `json:"reason,omitempty"`
 }
 
+// FailedData is the data of issue.failed. Thrown is set when the workflow threw, by fail() or
+// by an uncaught exception, as opposed to the server ending the job for its own reason.
+type FailedData struct {
+	Reason string `json:"reason"`
+	Thrown bool   `json:"thrown,omitempty"`
+}
+
 type PolledData struct {
 	Seq      int             `json:"seq"`
 	Outputs  json.RawMessage `json:"outputs,omitempty"`
@@ -188,6 +195,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 	v := &View{Issue: is, Ref: ref, Head: head, Events: evs, LastWaitingIdx: -1, lastAnsweredIdx: -1, lastAskedBackIdx: -1}
 	steps := map[int]*Step{}
 	qs := map[string]*QState{}
+	thrown := false // whether the job last ended because its workflow threw
 	for i, e := range evs {
 		switch e.Type {
 		case ledger.EvIssueStarted:
@@ -253,13 +261,21 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				}
 				v.lastAskedBack, v.lastAskedBackIdx = e.Time, i
 			}
+		case ledger.EvIssueFailed:
+			var d FailedData
+			thrown = e.Decode(&d) == nil && d.Thrown
+		case ledger.EvIssueCanceled:
+			thrown = false
 		case ledger.EvIssueRetried:
 			v.RetriedAt = e.Time
 			// The step that failed the job, the steps after it and any step left in flight run
 			// again. The last step is not always the one that failed the job, because a workflow
 			// may catch a step's error and run more steps before it fails, and keeping the failed
-			// record would only throw the same error again on replay.
-			from := rewindFrom(steps)
+			// record would only throw the same error again on replay. That only holds when the
+			// workflow threw: a job stopped or failed by the server resumes where it was, even
+			// after a step failure the workflow recovered from.
+			from := rewindFrom(steps, thrown)
+			thrown = false
 			for seq, s := range steps {
 				if s.Finished == nil || (from >= 0 && seq >= from) {
 					delete(steps, seq)
@@ -289,38 +305,46 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 }
 
 // rewindFrom returns the seq a retry runs again from, or -1 when every finished step stays.
-func rewindFrom(steps map[int]*Step) int {
+// workflowThrew tells whether the job ended because its workflow threw.
+func rewindFrom(steps map[int]*Step, workflowThrew bool) int {
 	maxSeq := -1
 	for seq := range steps {
 		maxSeq = max(maxSeq, seq)
 	}
 	from := -1
-	for seq, s := range steps {
-		if s.Finished != nil && s.Finished.Status == "failed" && threw(s) && seq > from {
-			from = seq
+	if workflowThrew {
+		for seq, s := range steps {
+			if s.Finished != nil && s.Finished.Status == "failed" && threw(s) && seq > from {
+				from = seq
+			}
 		}
 	}
 	if from >= 0 {
 		return from
 	}
-	// A failed step with allowFailure did not throw, but when it is the last one it is still
-	// what the job stopped on.
+	// A failed last step is what the job stopped on even when it did not throw, such as one
+	// with allowFailure.
 	if s := steps[maxSeq]; s != nil && s.Finished != nil && s.Finished.Status == "failed" {
 		return maxSeq
 	}
 	return -1
 }
 
-// threw reports whether the step's failure was thrown into the workflow, that is whether the step
-// was called without allowFailure. ask, worktree and session steps have no allowFailure.
+// threw reports whether the step's failure was thrown into the workflow, following sdk.js: agent
+// and command throw unless called with allowFailure, poll always throws, and worktree, ask and
+// session return their result without throwing.
 func threw(s *Step) bool {
-	var a struct {
-		AllowFailure bool `json:"allowFailure"`
+	switch s.Kind {
+	case KindPoll:
+		return true
+	case KindAgent, KindCommand:
+		var a struct {
+			AllowFailure bool `json:"allowFailure"`
+		}
+		return len(s.Args) == 0 || json.Unmarshal(s.Args, &a) != nil || !a.AllowFailure
+	default:
+		return false
 	}
-	if len(s.Args) > 0 && json.Unmarshal(s.Args, &a) == nil {
-		return !a.AllowFailure
-	}
-	return true
 }
 
 // Records turns the steps into replay records.
