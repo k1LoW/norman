@@ -379,3 +379,34 @@ func TestHooksCountAsExecutableOnlyWhenThisUserMayRunThem(t *testing.T) {
 		t.Fatalf("pre-receive %q", got)
 	}
 }
+
+func TestRepairHooksWithNewlinesInPaths(t *testing.T) {
+	for _, legacyFormat := range []bool{false, true} {
+		dir := filepath.Join(t.TempDir(), "pan\ntry's.git")
+		if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		gone := filepath.Join(t.TempDir(), "gone\nnorman")
+		for _, h := range []string{"pre-receive", "post-receive"} {
+			script := hookScript(dir, gone, h)
+			if legacyFormat {
+				script = legacyHookScript(dir, gone, h)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "hooks", h), []byte(script), 0o755); err != nil { //nolint:gosec // an executable test hook
+				t.Fatal(err)
+			}
+		}
+		changed, err := RepairHooks(dir, "/new/bin/norman")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !changed {
+			t.Fatalf("legacy %v: hooks whose paths hold a newline must be repaired", legacyFormat)
+		}
+		for _, h := range []string{"pre-receive", "post-receive"} {
+			if got, _ := os.ReadFile(filepath.Join(dir, "hooks", h)); string(got) != hookScript(dir, "/new/bin/norman", h) {
+				t.Fatalf("legacy %v: %s %q", legacyFormat, h, got)
+			}
+		}
+	}
+}

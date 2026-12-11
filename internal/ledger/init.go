@@ -142,32 +142,27 @@ func syncHook(dir, named, normanExe, name string) (bool, error) {
 // that is this ledger. A custom hook that merely has an exe= or exec line of the same shape must
 // never be taken for norman's and replaced.
 func hookExe(script, ledgerPath, name string) (string, string, bool) {
-	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
-	if len(lines) < 2 {
-		return "", "", false
-	}
-	last := lines[len(lines)-1]
-	var exe, prefix string
-	var write func(ledgerPath, normanExe, name string) string
-	switch second := lines[1]; {
-	case strings.HasPrefix(second, "exe="):
-		exe, _, _ = shellUnquote(strings.TrimPrefix(second, "exe="))
-		prefix = `exec "$exe" hook ` + name + " --ledger "
-		write = hookScript
-	case strings.HasPrefix(second, "exec "):
-		exe, _, _ = shellUnquote(strings.TrimPrefix(second, "exec "))
-		prefix = "exec " + shellQuote(exe) + " hook " + name + " --ledger "
+	// The script is read from its start rather than by lines, since either path may hold a newline.
+	var exe, rest string
+	var ok bool
+	write := hookScript
+	if rest, ok = strings.CutPrefix(script, "#!/bin/sh\nexe="); ok {
+		exe, rest, ok = shellUnquote(rest)
+		if ok {
+			rest, ok = strings.CutPrefix(rest, "\n[ -x \"$exe\" ] || exe=norman\nexec \"$exe\" hook "+name+" --ledger ")
+		}
+	} else if rest, ok = strings.CutPrefix(script, "#!/bin/sh\nexec "); ok {
 		write = legacyHookScript
+		exe, rest, ok = shellUnquote(rest)
+		if ok {
+			rest, ok = strings.CutPrefix(rest, " hook "+name+" --ledger ")
+		}
 	}
-	if exe == "" {
-		return "", "", false
-	}
-	rest, ok := strings.CutPrefix(last, prefix)
 	if !ok {
 		return "", "", false
 	}
 	named, tail, ok := shellUnquote(rest)
-	if !ok || tail != "" || script != write(named, exe, name) {
+	if !ok || tail != "\n" || script != write(named, exe, name) {
 		return "", "", false
 	}
 	if named != ledgerPath {
