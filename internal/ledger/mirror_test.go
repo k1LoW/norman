@@ -176,30 +176,33 @@ func TestRepairHooksRewritesOnlyHooksWhoseNormanIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	gone := filepath.Join(t.TempDir(), "gone it's", "norman")
-	oldFormat := func(exe, h, dir string) string {
-		return "#!/bin/sh\nexec " + shellQuote(exe) + " hook " + h + " --ledger " + shellQuote(dir) + "\n"
+	const newExe = "/new/bin/norman"
+	current := func(exe string) func(dir, h string) string {
+		return func(dir, h string) string { return hookScript(dir, exe, h) }
+	}
+	legacy := func(exe string) func(dir, h string) string {
+		return func(dir, h string) string {
+			return "#!/bin/sh\nexec " + shellQuote(exe) + " hook " + h + " --ledger " + shellQuote(dir) + "\n"
+		}
+	}
+	fixed := func(script string) func(dir, h string) string {
+		return func(string, string) string { return script }
 	}
 	tests := []struct {
-		name    string
-		write   func(dir string) error
-		changed bool
+		name string
+		// pre and post give each hook's content; nil leaves the hook missing.
+		pre, post func(dir, h string) string
+		// rewritten tells, per hook, whether it must end up naming newExe.
+		preRewritten, postRewritten bool
 	}{
-		{"current hooks naming a removed norman", func(dir string) error { return WriteHooks(dir, gone) }, true},
-		{"hooks from before the PATH fallback naming a removed norman", func(dir string) error {
-			for _, h := range []string{"pre-receive", "post-receive"} {
-				if err := os.WriteFile(filepath.Join(dir, "hooks", h), []byte(oldFormat(gone, h, dir)), 0o755); err != nil { //nolint:gosec // an executable test hook
-					return err
-				}
-			}
-			return nil
-		}, true},
-		{"hooks naming a working norman", func(dir string) error { return WriteHooks(dir, working) }, false},
-		{"a missing hook", func(dir string) error {
-			return os.Remove(filepath.Join(dir, "hooks", "post-receive"))
-		}, false},
-		{"hooks norman did not write", func(dir string) error {
-			return os.WriteFile(filepath.Join(dir, "hooks", "pre-receive"), []byte("#!/bin/sh\nexec /gone/custom\n"), 0o755) //nolint:gosec // an executable test hook
-		}, false},
+		{"current hooks naming a removed norman", current(gone), current(gone), true, true},
+		{"hooks from before the PATH fallback naming a removed norman", legacy(gone), legacy(gone), true, true},
+		{"hooks naming a working norman", current(working), current(working), false, false},
+		{"a sync interrupted after the first hook", current(working), current(gone), false, true},
+		{"a missing hook next to a stale one", nil, current(gone), false, true},
+		{"a custom hook with an exe line", fixed("#!/bin/sh\nexe='/removed/custom-validator'\nexec \"$exe\" --strict\n"), current(gone), false, true},
+		{"a custom hook with an exec line", fixed("#!/bin/sh\nexec /gone/custom\n"), current(gone), false, true},
+		{"hooks written for another ledger", func(_, h string) string { return hookScript("/other.git", gone, h) }, current(gone), false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -207,26 +210,37 @@ func TestRepairHooksRewritesOnlyHooksWhoseNormanIsGone(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
 				t.Fatal(err)
 			}
-			if err := WriteHooks(dir, gone); err != nil {
-				t.Fatal(err)
+			before := map[string]string{}
+			for h, f := range map[string]func(dir, h string) string{"pre-receive": tt.pre, "post-receive": tt.post} {
+				if f == nil {
+					continue
+				}
+				before[h] = f(dir, h)
+				if err := os.WriteFile(filepath.Join(dir, "hooks", h), []byte(before[h]), 0o755); err != nil { //nolint:gosec // an executable test hook
+					t.Fatal(err)
+				}
 			}
-			if err := tt.write(dir); err != nil {
-				t.Fatal(err)
-			}
-			before, _ := os.ReadFile(filepath.Join(dir, "hooks", "pre-receive"))
-			changed, err := RepairHooks(dir, "/new/bin/norman")
+			changed, err := RepairHooks(dir, newExe)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if changed != tt.changed {
-				t.Fatalf("changed %v, want %v", changed, tt.changed)
+			if want := tt.preRewritten || tt.postRewritten; changed != want {
+				t.Fatalf("changed %v, want %v", changed, want)
 			}
-			after, _ := os.ReadFile(filepath.Join(dir, "hooks", "pre-receive"))
-			if tt.changed && !strings.Contains(string(after), "'/new/bin/norman'") {
-				t.Fatalf("hook %q", after)
-			}
-			if !tt.changed && string(after) != string(before) {
-				t.Fatalf("hook rewritten: %q", after)
+			for h, rewritten := range map[string]bool{"pre-receive": tt.preRewritten, "post-receive": tt.postRewritten} {
+				after, err := os.ReadFile(filepath.Join(dir, "hooks", h))
+				switch {
+				case rewritten:
+					if string(after) != hookScript(dir, newExe, h) {
+						t.Fatalf("%s %q, want it to name %s", h, after, newExe)
+					}
+				case before[h] == "":
+					if err == nil {
+						t.Fatalf("a missing %s was created: %q", h, after)
+					}
+				case string(after) != before[h]:
+					t.Fatalf("%s rewritten: %q", h, after)
+				}
 			}
 		})
 	}
