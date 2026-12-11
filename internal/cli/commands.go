@@ -38,7 +38,6 @@ func runServer(ctx context.Context, app *App) error {
 	app.Ledger.Log = log
 	h := herdr.NewClient(herdr.SocketPath(app.Config.Herdr.Session), log)
 	s := server.New(app.Ledger, app.Config, app.StateDir, app.Exe, h, log)
-	s.OwnHooks = true
 	log.Info("server started", "ledger", app.Ledger.Path, "herdr", h.Socket)
 	return s.Run(ctx)
 }

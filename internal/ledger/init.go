@@ -103,13 +103,13 @@ func SyncHooks(ledgerPath, normanExe string) (bool, error) {
 
 // RepairHooks points the ledger's hooks at normanExe only when the norman they name is no longer
 // executable, and reports whether it did. Hooks that name a working norman are left to the server
-// that wrote them, and hooks it cannot read as norman's are not touched.
+// that wrote them, and hooks it cannot read as norman's, missing ones included, are not touched.
 func RepairHooks(ledgerPath, normanExe string) (bool, error) {
 	stale := false
 	for _, h := range []string{"pre-receive", "post-receive"} {
 		b, err := os.ReadFile(filepath.Join(ledgerPath, "hooks", h))
 		if err != nil {
-			return false, err
+			return false, nil
 		}
 		exe, ok := hookExe(string(b), h)
 		if !ok {

@@ -107,7 +107,6 @@ func TestRunRefusedAsASecondServerLeavesTheHooksAlone(t *testing.T) {
 	}
 	e.srv.Paths.State = fakePing(t, e.l.Path, IssueFormat)
 	e.srv.Exe = "/elsewhere/norman"
-	e.srv.OwnHooks = true
 	if err := e.srv.Run(e.ctx); err == nil || !strings.Contains(err.Error(), "already running") {
 		t.Fatalf("want the second server refused, got %v", err)
 	}

@@ -194,6 +194,9 @@ func TestRepairHooksRewritesOnlyHooksWhoseNormanIsGone(t *testing.T) {
 			return nil
 		}, true},
 		{"hooks naming a working norman", func(dir string) error { return WriteHooks(dir, working) }, false},
+		{"a missing hook", func(dir string) error {
+			return os.Remove(filepath.Join(dir, "hooks", "post-receive"))
+		}, false},
 		{"hooks norman did not write", func(dir string) error {
 			return os.WriteFile(filepath.Join(dir, "hooks", "pre-receive"), []byte("#!/bin/sh\nexec /gone/custom\n"), 0o755) //nolint:gosec // an executable test hook
 		}, false},

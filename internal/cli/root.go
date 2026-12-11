@@ -38,8 +38,9 @@ func (a *App) Sock() string { return server.SocketPath(a.StateDir) }
 func (a *App) EnsureServer(ctx context.Context) error {
 	// A server started by a norman that a reinstall has since removed keeps running and is reused
 	// below, so it never gets to rewrite the hooks that still name the removed binary.
+	// A failure here only affects pushes, so it must not stop the command itself.
 	if _, err := ledger.RepairHooks(a.Ledger.Path, a.Exe); err != nil {
-		return fmt.Errorf("repair the ledger's hooks: %w", err)
+		fmt.Fprintf(os.Stderr, "norman: repairing the ledger's hooks failed: %v\n", err)
 	}
 	return server.Ensure(ctx, a.Exe, a.Ledger.Path, a.StateDir)
 }
