@@ -255,15 +255,13 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			}
 		case ledger.EvIssueRetried:
 			v.RetriedAt = e.Time
-			// The step that failed the job and any step left in flight run again.
-			maxSeq := -1
-			for seq := range steps {
-				if seq > maxSeq {
-					maxSeq = seq
-				}
-			}
+			// The step that failed the job, the steps after it and any step left in flight run
+			// again. The last step is not always the one that failed the job, because a workflow
+			// may catch a step's error and run more steps before it fails, and keeping the failed
+			// record would only throw the same error again on replay.
+			from := rewindFrom(steps)
 			for seq, s := range steps {
-				if s.Finished == nil || (seq == maxSeq && s.Finished.Status == "failed") {
+				if s.Finished == nil || (from >= 0 && seq >= from) {
 					delete(steps, seq)
 				}
 			}
@@ -288,6 +286,41 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 		v.Steps = append(v.Steps, steps[s])
 	}
 	return v
+}
+
+// rewindFrom returns the seq a retry runs again from, or -1 when every finished step stays.
+func rewindFrom(steps map[int]*Step) int {
+	maxSeq := -1
+	for seq := range steps {
+		maxSeq = max(maxSeq, seq)
+	}
+	from := -1
+	for seq, s := range steps {
+		if s.Finished != nil && s.Finished.Status == "failed" && threw(s) && seq > from {
+			from = seq
+		}
+	}
+	if from >= 0 {
+		return from
+	}
+	// A failed step with allowFailure did not throw, but when it is the last one it is still
+	// what the job stopped on.
+	if s := steps[maxSeq]; s != nil && s.Finished != nil && s.Finished.Status == "failed" {
+		return maxSeq
+	}
+	return -1
+}
+
+// threw reports whether the step's failure was thrown into the workflow, that is whether the step
+// was called without allowFailure. ask, worktree and session steps have no allowFailure.
+func threw(s *Step) bool {
+	var a struct {
+		AllowFailure bool `json:"allowFailure"`
+	}
+	if len(s.Args) > 0 && json.Unmarshal(s.Args, &a) == nil {
+		return !a.AllowFailure
+	}
+	return true
 }
 
 // Records turns the steps into replay records.

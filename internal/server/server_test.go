@@ -502,6 +502,49 @@ export default function (w: Workflow) {
 	}
 }
 
+func TestRetryRunsAgainTheStepsAfterACaughtFailure(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/f/main.ts": `
+import { fail, type Workflow } from "norman";
+export default function (w: Workflow) {
+  w.command(["true"]);
+  try {
+    w.command(["sh", "-c", "test -e " + String(w.params.flag)]);
+  } catch (e) {
+    w.command(["true"], { label: "hand off", allowFailure: true });
+    fail("handed off");
+  }
+}`})
+	flag := filepath.Join(t.TempDir(), "flag")
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "f", Params: map[string]any{"flag": flag}, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if e.state_(is.ID) != ledger.StateFailed {
+		t.Fatalf("want failed, got %s", e.state_(is.ID))
+	}
+	_ = os.WriteFile(flag, nil, 0o600)
+	if err := ops.Retry(e.ctx, e.l, is.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if e.state_(is.ID) != ledger.StateDone {
+		e.dump(is.ID)
+		t.Fatalf("want done after retry, got %s", e.state_(is.ID))
+	}
+	evs, _ := e.l.JobEvents(e.ctx, is.ID)
+	started := 0
+	for _, ev := range evs {
+		if ev.Type == ledger.EvStepStarted {
+			started++
+		}
+	}
+	if started != 4 {
+		t.Fatalf("only the failed step must run again, after the first run's 3 steps: %d step.started", started)
+	}
+}
+
 func TestWorkflowLoopsUntilATime(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/until/main.ts": `
