@@ -98,10 +98,7 @@ func SyncHooks(ledgerPath, normanExe string) (bool, error) {
 // names a working norman is left to the server that wrote it even when the other one is stale,
 // and a hook it cannot read as norman's, a missing one included, is not touched.
 func RepairHooks(ledgerPath, normanExe string) (bool, error) {
-	return rewriteHooks(ledgerPath, normanExe, func(exe string) bool {
-		fi, err := os.Stat(exe) //nolint:gosec // only checks whether the norman a hook of the ledger names still exists
-		return err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0
-	})
+	return rewriteHooks(ledgerPath, normanExe, func(exe string) bool { return !executable(exe) })
 }
 
 // rewriteHooks points each hook of norman's for this ledger whose norman matches at normanExe.
@@ -131,10 +128,8 @@ func rewriteHooks(ledgerPath, normanExe string, match func(exe string) bool) (bo
 func syncHook(dir, named, normanExe, name string) (bool, error) {
 	script := hookScript(named, normanExe, name)
 	p := filepath.Join(dir, "hooks", name)
-	if b, err := os.ReadFile(p); err == nil && string(b) == script {
-		if fi, err := os.Stat(p); err == nil && fi.Mode().Perm()&0o111 != 0 {
-			return false, nil
-		}
+	if b, err := os.ReadFile(p); err == nil && string(b) == script && executable(p) {
+		return false, nil
 	}
 	if err := replaceFile(p, []byte(script), 0o755); err != nil {
 		return false, err

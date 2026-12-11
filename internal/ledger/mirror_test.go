@@ -336,3 +336,46 @@ func TestRepairHooksThroughAnotherPathToTheLedger(t *testing.T) {
 		}
 	}
 }
+
+func TestHooksCountAsExecutableOnlyWhenThisUserMayRunThem(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pantry.git")
+	if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(t.TempDir(), "norman")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // an executable test script
+		t.Fatal(err)
+	}
+	if err := WriteHooks(dir, exe); err != nil {
+		t.Fatal(err)
+	}
+	// Execute bits for the group and others only: git, run as the owner, skips such a hook.
+	p := filepath.Join(dir, "hooks", "pre-receive")
+	if err := os.Chmod(p, 0o611); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := SyncHooks(dir, exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("a hook the owner cannot run must be rewritten")
+	}
+	if !executable(p) {
+		t.Fatal("the rewritten hook is not executable")
+	}
+
+	if err := os.Chmod(exe, 0o611); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = RepairHooks(dir, "/new/bin/norman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("hooks naming a norman this user cannot run must be repaired")
+	}
+	if got, _ := os.ReadFile(p); string(got) != hookScript(dir, "/new/bin/norman", "pre-receive") {
+		t.Fatalf("pre-receive %q", got)
+	}
+}
