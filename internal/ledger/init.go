@@ -75,17 +75,30 @@ func InitBare(ctx context.Context, abs, normanExe string) (*gitx.Repo, error) {
 	return r, nil
 }
 
-// WriteHooks places pre-receive and post-receive scripts that call back into norman.
+// WriteHooks places pre-receive and post-receive scripts that call back into norman, replacing
+// whatever hooks are there.
 func WriteHooks(ledgerPath, normanExe string) error {
-	_, err := SyncHooks(ledgerPath, normanExe)
-	return err
+	for _, h := range []string{"pre-receive", "post-receive"} {
+		if _, err := syncHook(ledgerPath, normanExe, h); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// SyncHooks makes the ledger's hooks call normanExe, and reports whether it had to rewrite any
-// of them. A hook that already matches is left untouched.
+// SyncHooks makes the ledger's hooks that norman wrote call normanExe, and reports whether it had
+// to rewrite any of them. A hook that already matches is left untouched, and so is a hook norman
+// did not write, a missing one included, since replacing it would drop whatever it checks.
 func SyncHooks(ledgerPath, normanExe string) (bool, error) {
 	changed := false
 	for _, h := range []string{"pre-receive", "post-receive"} {
+		b, err := os.ReadFile(filepath.Join(ledgerPath, "hooks", h))
+		if err != nil {
+			continue
+		}
+		if _, ok := hookExe(string(b), ledgerPath, h); !ok {
+			continue
+		}
 		c, err := syncHook(ledgerPath, normanExe, h)
 		changed = changed || c
 		if err != nil {

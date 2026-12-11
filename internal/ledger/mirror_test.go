@@ -285,3 +285,27 @@ func TestSyncHooksNeverLeavesAPartialHook(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncHooksLeavesHooksNormanDidNotWrite(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pantry.git")
+	if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	custom := "#!/bin/sh\nexe='/old/bin/norman'\nexec \"$exe\" hook pre-receive --ledger " + shellQuote(dir) + " && ./extra-check\n"
+	if err := os.WriteFile(filepath.Join(dir, "hooks", "pre-receive"), []byte(custom), 0o755); err != nil { //nolint:gosec // an executable test hook
+		t.Fatal(err)
+	}
+	changed, err := SyncHooks(dir, "/new/bin/norman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Fatal("a custom hook and a missing hook must be left alone")
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "hooks", "pre-receive")); string(got) != custom {
+		t.Fatalf("custom hook rewritten: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "hooks", "post-receive")); err == nil {
+		t.Fatal("a missing hook was created")
+	}
+}
