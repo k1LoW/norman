@@ -195,7 +195,8 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 	v := &View{Issue: is, Ref: ref, Head: head, Events: evs, LastWaitingIdx: -1, lastAnsweredIdx: -1, lastAskedBackIdx: -1}
 	steps := map[int]*Step{}
 	qs := map[string]*QState{}
-	thrown := false // whether the job last ended because its workflow threw
+	thrown := false  // whether the job last ended because its workflow threw
+	stepped := false // whether a step started since the last retry
 	for i, e := range evs {
 		switch e.Type {
 		case ledger.EvIssueStarted:
@@ -207,6 +208,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			var d StartedData
 			if e.Decode(&d) == nil {
 				steps[d.Seq] = &Step{StartedData: d, Started: e.Time, StartedIdx: i}
+				stepped = true
 			}
 		case ledger.EvStepDelivered:
 			var d DeliveredData
@@ -273,9 +275,14 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			// may catch a step's error and run more steps before it fails, and keeping the failed
 			// record would only throw the same error again on replay. That only holds when the
 			// workflow threw: a job stopped or failed by the server resumes where it was, even
-			// after a step failure the workflow recovered from.
-			from := rewindFrom(steps, thrown)
-			thrown = false
+			// after a step failure the workflow recovered from. A retry that follows another
+			// with no step in between keeps what the earlier one kept, because what is left
+			// already ends just before the step the job stopped on.
+			from := -1
+			if stepped {
+				from = rewindFrom(steps, thrown)
+			}
+			thrown, stepped = false, false
 			for seq, s := range steps {
 				if s.Finished == nil || (from >= 0 && seq >= from) {
 					delete(steps, seq)

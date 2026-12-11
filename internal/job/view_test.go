@@ -65,6 +65,8 @@ func TestRetryRewindsToTheLastThrownFailure(t *testing.T) {
 		{"a failure from an older server without thrown resumes after a recovered failure", []step{failed(KindCommand), ok(KindCommand)}, []end{failedBy(FailedData{Reason: "x"}), retried}, 2},
 		{"a second retry with no step in between keeps the steps of the first", []step{failed(KindCommand), ok(KindCommand), failed(KindCommand)}, []end{failedBy(threw), retried, failedBy(FailedData{Reason: "bundle"}), retried}, 2},
 		{"a second retry after being canceled while queued keeps the steps of the first", []step{failed(KindCommand), ok(KindCommand), failed(KindCommand)}, []end{failedBy(threw), retried, canceled, retried}, 2},
+		{"a second retry with no step in between keeps a failed last step of the first", []step{failed(KindCommand), failed(KindCommand)}, []end{failedBy(threw), retried, canceled, retried}, 1},
+		{"a second retry with no step in between keeps a failed allowFailure step of the first", []step{caught, caught}, []end{failedBy(limit), retried, failedBy(FailedData{Reason: "bundle"}), retried}, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
