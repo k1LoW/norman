@@ -36,12 +36,6 @@ func (a *App) Sock() string { return server.SocketPath(a.StateDir) }
 
 // EnsureServer is called first by every command that writes.
 func (a *App) EnsureServer(ctx context.Context) error {
-	// A server started by a norman that a reinstall has since removed keeps running and is reused
-	// below, so it never gets to rewrite the hooks that still name the removed binary.
-	// A failure here only affects pushes, so it must not stop the command itself.
-	if _, err := ledger.RepairHooks(a.Ledger.Path, a.Exe); err != nil {
-		fmt.Fprintf(os.Stderr, "norman: repairing the ledger's hooks failed: %v\n", err)
-	}
 	return server.Ensure(ctx, a.Exe, a.Ledger.Path, a.StateDir)
 }
 
@@ -91,6 +85,13 @@ func loadApp(ctx context.Context) (*App, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
+	}
+	// A server started by a norman that a reinstall has since removed keeps running and is reused,
+	// so it never gets to rewrite the hooks that still name the removed binary. Repairing here
+	// rather than where a server is ensured also covers commands that never start one, such as
+	// norman types. A failure only affects pushes, so it must not stop the command itself.
+	if _, err := ledger.RepairHooks(l.Path, exe); err != nil {
+		fmt.Fprintf(os.Stderr, "norman: repairing the ledger's hooks failed: %v\n", err)
 	}
 	return &App{Config: cfg, Ledger: l, StateDir: sd, Exe: exe}, nil
 }
