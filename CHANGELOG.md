@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.4.1](https://github.com/k1LoW/norman/compare/v0.4.0...v0.4.1) - 2026-12-11
+
+### Fix bug 🐛
+- fix: rewind a retry to the step failure the workflow caught before it failed by @k1LoW in https://github.com/k1LoW/norman/pull/26
+
 ## [v0.4.0](https://github.com/k1LoW/norman/compare/v0.3.0...v0.4.0) - 2026-12-10
 
 ### New Features 🎉
