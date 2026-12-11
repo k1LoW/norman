@@ -40,6 +40,9 @@ type Server struct {
 	Grace time.Duration
 	// NoResult is how long an agent stays idle without a result before the human is asked.
 	NoResult time.Duration
+	// OwnHooks makes Run point the ledger's hooks at Exe once it holds the socket. Tests leave it
+	// off because their Exe is the test binary, which cannot run a hook.
+	OwnHooks bool
 
 	wake chan struct{}
 
@@ -104,6 +107,15 @@ func (s *Server) Run(ctx context.Context) error {
 	defer os.Remove(sock)
 	defer ln.Close()
 	go s.serve(ctx, ln)
+	if s.OwnHooks {
+		// Only after the socket is ours: a norman refused as a second server must not take the
+		// hooks from the one that keeps running.
+		if changed, err := ledger.SyncHooks(s.L.Path, s.Exe); err != nil {
+			s.logf(slog.LevelWarn, "rewrite ledger hooks", "err", err)
+		} else if changed {
+			s.logf(slog.LevelInfo, "rewrote ledger hooks", "exe", s.Exe)
+		}
+	}
 
 	proto, ver, err := s.H.Ping(ctx)
 	if err != nil {

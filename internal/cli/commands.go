@@ -36,15 +36,9 @@ func runServer(ctx context.Context, app *App) error {
 	}
 	log := slog.New(slog.NewJSONHandler(io.MultiWriter(f, os.Stderr), &slog.HandlerOptions{Level: level}))
 	app.Ledger.Log = log
-	// The ledger's hooks name the binary that wrote them, which a reinstall can move or remove,
-	// so the server points them at itself each time it starts.
-	if changed, err := ledger.SyncHooks(app.Ledger.Path, app.Exe); err != nil {
-		log.Warn("rewrite ledger hooks", "ledger", app.Ledger.Path, "err", err)
-	} else if changed {
-		log.Info("rewrote ledger hooks", "ledger", app.Ledger.Path, "exe", app.Exe)
-	}
 	h := herdr.NewClient(herdr.SocketPath(app.Config.Herdr.Session), log)
 	s := server.New(app.Ledger, app.Config, app.StateDir, app.Exe, h, log)
+	s.OwnHooks = true
 	log.Info("server started", "ledger", app.Ledger.Path, "herdr", h.Socket)
 	return s.Run(ctx)
 }

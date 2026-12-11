@@ -93,16 +93,101 @@ func SyncHooks(ledgerPath, normanExe string) (bool, error) {
 				continue
 			}
 		}
-		if err := os.WriteFile(p, []byte(script), 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
-			return changed, err
-		}
-		// WriteFile keeps the mode of an existing file.
-		if err := os.Chmod(p, 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
+		if err := replaceFile(p, []byte(script), 0o755); err != nil {
 			return changed, err
 		}
 		changed = true
 	}
 	return changed, nil
+}
+
+// RepairHooks points the ledger's hooks at normanExe only when the norman they name is no longer
+// executable, and reports whether it did. Hooks that name a working norman are left to the server
+// that wrote them, and hooks it cannot read as norman's are not touched.
+func RepairHooks(ledgerPath, normanExe string) (bool, error) {
+	stale := false
+	for _, h := range []string{"pre-receive", "post-receive"} {
+		b, err := os.ReadFile(filepath.Join(ledgerPath, "hooks", h))
+		if err != nil {
+			return false, err
+		}
+		exe, ok := hookExe(string(b), h)
+		if !ok {
+			return false, nil
+		}
+		if fi, err := os.Stat(exe); err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
+			stale = true
+		}
+	}
+	if !stale {
+		return false, nil
+	}
+	return SyncHooks(ledgerPath, normanExe)
+}
+
+// hookExe reads the norman a hook written by hookScript, or by norman before the PATH fallback,
+// calls.
+func hookExe(script, name string) (string, bool) {
+	for line := range strings.SplitSeq(script, "\n") {
+		if rest, ok := strings.CutPrefix(line, "exe="); ok {
+			if exe, tail, ok := shellUnquote(rest); ok && tail == "" {
+				return exe, true
+			}
+			return "", false
+		}
+		if rest, ok := strings.CutPrefix(line, "exec "); ok {
+			if exe, tail, ok := shellUnquote(rest); ok && strings.HasPrefix(tail, " hook "+name+" ") {
+				return exe, true
+			}
+		}
+	}
+	return "", false
+}
+
+// shellUnquote reads one word quoted by shellQuote from the start of s and returns it with the
+// rest of s.
+func shellUnquote(s string) (string, string, bool) {
+	var b strings.Builder
+	for {
+		switch {
+		case strings.HasPrefix(s, "'"):
+			end := strings.IndexByte(s[1:], '\'')
+			if end < 0 {
+				return "", "", false
+			}
+			b.WriteString(s[1 : 1+end])
+			s = s[2+end:]
+		case strings.HasPrefix(s, `\'`):
+			b.WriteByte('\'')
+			s = s[2:]
+		default:
+			return b.String(), s, b.Len() > 0
+		}
+	}
+}
+
+// replaceFile writes data next to path and renames it over path. git runs a hook as it finds it,
+// so truncating a live hook in place would let a push that lands mid-write run an empty script,
+// which exits 0 and skips norman's check.
+func replaceFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 // hookScript falls back to norman on PATH when normanExe is gone, because the binary that wrote

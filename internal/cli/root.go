@@ -36,6 +36,11 @@ func (a *App) Sock() string { return server.SocketPath(a.StateDir) }
 
 // EnsureServer is called first by every command that writes.
 func (a *App) EnsureServer(ctx context.Context) error {
+	// A server started by a norman that a reinstall has since removed keeps running and is reused
+	// below, so it never gets to rewrite the hooks that still name the removed binary.
+	if _, err := ledger.RepairHooks(a.Ledger.Path, a.Exe); err != nil {
+		return fmt.Errorf("repair the ledger's hooks: %w", err)
+	}
 	return server.Ensure(ctx, a.Exe, a.Ledger.Path, a.StateDir)
 }
 

@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -166,5 +167,104 @@ func TestSyncHooksPointsStaleHooksAtExe(t *testing.T) {
 	}
 	if changed, err := SyncHooks(dir, "/new/bin/norman"); err != nil || changed {
 		t.Fatalf("hooks that already match must be left alone: %v %v", changed, err)
+	}
+}
+
+func TestRepairHooksRewritesOnlyHooksWhoseNormanIsGone(t *testing.T) {
+	working, err := exec.LookPath("true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(t.TempDir(), "gone it's", "norman")
+	oldFormat := func(exe, h, dir string) string {
+		return "#!/bin/sh\nexec " + shellQuote(exe) + " hook " + h + " --ledger " + shellQuote(dir) + "\n"
+	}
+	tests := []struct {
+		name    string
+		write   func(dir string) error
+		changed bool
+	}{
+		{"current hooks naming a removed norman", func(dir string) error { return WriteHooks(dir, gone) }, true},
+		{"hooks from before the PATH fallback naming a removed norman", func(dir string) error {
+			for _, h := range []string{"pre-receive", "post-receive"} {
+				if err := os.WriteFile(filepath.Join(dir, "hooks", h), []byte(oldFormat(gone, h, dir)), 0o755); err != nil { //nolint:gosec // an executable test hook
+					return err
+				}
+			}
+			return nil
+		}, true},
+		{"hooks naming a working norman", func(dir string) error { return WriteHooks(dir, working) }, false},
+		{"hooks norman did not write", func(dir string) error {
+			return os.WriteFile(filepath.Join(dir, "hooks", "pre-receive"), []byte("#!/bin/sh\nexec /gone/custom\n"), 0o755) //nolint:gosec // an executable test hook
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "pantry.git")
+			if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := WriteHooks(dir, gone); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.write(dir); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := os.ReadFile(filepath.Join(dir, "hooks", "pre-receive"))
+			changed, err := RepairHooks(dir, "/new/bin/norman")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed != tt.changed {
+				t.Fatalf("changed %v, want %v", changed, tt.changed)
+			}
+			after, _ := os.ReadFile(filepath.Join(dir, "hooks", "pre-receive"))
+			if tt.changed && !strings.Contains(string(after), "'/new/bin/norman'") {
+				t.Fatalf("hook %q", after)
+			}
+			if !tt.changed && string(after) != string(before) {
+				t.Fatalf("hook rewritten: %q", after)
+			}
+		})
+	}
+}
+
+func TestSyncHooksNeverLeavesAPartialHook(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pantry.git")
+	if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteHooks(dir, "/old/bin/norman"); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "hooks", "pre-receive")
+	want, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A push that already opened the hook keeps reading a whole script.
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := SyncHooks(dir, "/new/bin/norman"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("the open hook changed under its reader: %q", got)
+	}
+	ents, err := os.ReadDir(filepath.Join(dir, "hooks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Name(), ".") {
+			t.Fatalf("left %s behind", ent.Name())
+		}
 	}
 }
