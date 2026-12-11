@@ -223,10 +223,11 @@ func (s *Server) reconcileJob(ctx context.Context, id string) error {
 		switch {
 		case out.Err != nil:
 			reason := out.Err.Error()
-			if me, ok := errors.AsType[*workflow.MismatchError](out.Err); ok {
+			me, mismatch := errors.AsType[*workflow.MismatchError](out.Err)
+			if mismatch {
 				reason += " (at " + b.OriginalSite(me.Site) + ")"
 			}
-			return s.failJob(ctx, v, reason)
+			return s.failJobWith(ctx, v, job.FailedData{Reason: reason, Thrown: !mismatch})
 		case out.Done:
 			return s.completeJob(ctx, v)
 		case out.Next == nil:
@@ -570,8 +571,13 @@ func (s *Server) Clean(ctx context.Context, id string, before time.Time) error {
 
 // failJob records failed on the job branch; panes and worktrees stay for a human to look at.
 func (s *Server) failJob(ctx context.Context, v *job.View, reason string) error {
-	is := v.Issue
-	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueFailed, is.ID, is.Subject, map[string]any{"reason": reason}, func(tx *ledger.Tx, cur *ledger.Issue) error {
+	return s.failJobWith(ctx, v, job.FailedData{Reason: reason})
+}
+
+// failJobWith is failJob with the whole issue.failed data, for a failure the workflow threw.
+func (s *Server) failJobWith(ctx context.Context, v *job.View, d job.FailedData) error {
+	is, reason := v.Issue, d.Reason
+	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueFailed, is.ID, is.Subject, d, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
 			return ledger.ErrAbort
 		}

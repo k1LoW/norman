@@ -64,6 +64,13 @@ type FinishedData struct {
 	Reason string          `json:"reason,omitempty"`
 }
 
+// FailedData is the data of issue.failed. Thrown is set when the workflow threw, by fail() or
+// by an uncaught exception, as opposed to the server ending the job for its own reason.
+type FailedData struct {
+	Reason string `json:"reason"`
+	Thrown bool   `json:"thrown,omitempty"`
+}
+
 type PolledData struct {
 	Seq      int             `json:"seq"`
 	Outputs  json.RawMessage `json:"outputs,omitempty"`
@@ -188,6 +195,8 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 	v := &View{Issue: is, Ref: ref, Head: head, Events: evs, LastWaitingIdx: -1, lastAnsweredIdx: -1, lastAskedBackIdx: -1}
 	steps := map[int]*Step{}
 	qs := map[string]*QState{}
+	thrown := false  // whether the job last ended because its workflow threw
+	stepped := false // whether a step started since the last retry
 	for i, e := range evs {
 		switch e.Type {
 		case ledger.EvIssueStarted:
@@ -199,6 +208,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			var d StartedData
 			if e.Decode(&d) == nil {
 				steps[d.Seq] = &Step{StartedData: d, Started: e.Time, StartedIdx: i}
+				stepped = true
 			}
 		case ledger.EvStepDelivered:
 			var d DeliveredData
@@ -253,17 +263,28 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				}
 				v.lastAskedBack, v.lastAskedBackIdx = e.Time, i
 			}
+		case ledger.EvIssueFailed:
+			var d FailedData
+			thrown = e.Decode(&d) == nil && d.Thrown
+		case ledger.EvIssueCanceled:
+			thrown = false
 		case ledger.EvIssueRetried:
 			v.RetriedAt = e.Time
-			// The step that failed the job and any step left in flight run again.
-			maxSeq := -1
-			for seq := range steps {
-				if seq > maxSeq {
-					maxSeq = seq
-				}
+			// The step that failed the job, the steps after it and any step left in flight run
+			// again. The last step is not always the one that failed the job, because a workflow
+			// may catch a step's error and run more steps before it fails, and keeping the failed
+			// record would only throw the same error again on replay. That only holds when the
+			// workflow threw: a job stopped or failed by the server resumes where it was, even
+			// after a step failure the workflow recovered from. A retry that follows another
+			// with no step in between keeps what the earlier one kept, because what is left
+			// already ends just before the step the job stopped on.
+			from := -1
+			if stepped {
+				from = rewindFrom(steps, thrown)
 			}
+			thrown, stepped = false, false
 			for seq, s := range steps {
-				if s.Finished == nil || (seq == maxSeq && s.Finished.Status == "failed") {
+				if s.Finished == nil || (from >= 0 && seq >= from) {
 					delete(steps, seq)
 				}
 			}
@@ -288,6 +309,49 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 		v.Steps = append(v.Steps, steps[s])
 	}
 	return v
+}
+
+// rewindFrom returns the seq a retry runs again from, or -1 when every finished step stays.
+// workflowThrew tells whether the job ended because its workflow threw.
+func rewindFrom(steps map[int]*Step, workflowThrew bool) int {
+	maxSeq := -1
+	for seq := range steps {
+		maxSeq = max(maxSeq, seq)
+	}
+	from := -1
+	if workflowThrew {
+		for seq, s := range steps {
+			if s.Finished != nil && s.Finished.Status == "failed" && threw(s) && seq > from {
+				from = seq
+			}
+		}
+	}
+	if from >= 0 {
+		return from
+	}
+	// A failed last step is what the job stopped on even when it did not throw, such as one
+	// with allowFailure.
+	if s := steps[maxSeq]; s != nil && s.Finished != nil && s.Finished.Status == "failed" {
+		return maxSeq
+	}
+	return -1
+}
+
+// threw reports whether the step's failure was thrown into the workflow, following sdk.js: agent
+// and command throw unless called with allowFailure, poll always throws, and worktree, ask and
+// session return their result without throwing.
+func threw(s *Step) bool {
+	switch s.Kind {
+	case KindPoll:
+		return true
+	case KindAgent, KindCommand:
+		var a struct {
+			AllowFailure bool `json:"allowFailure"`
+		}
+		return len(s.Args) == 0 || json.Unmarshal(s.Args, &a) != nil || !a.AllowFailure
+	default:
+		return false
+	}
 }
 
 // Records turns the steps into replay records.
