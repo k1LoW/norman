@@ -309,3 +309,30 @@ func TestSyncHooksLeavesHooksNormanDidNotWrite(t *testing.T) {
 		t.Fatal("a missing hook was created")
 	}
 }
+
+func TestRepairHooksThroughAnotherPathToTheLedger(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "data", "pantry.git")
+	if err := os.MkdirAll(filepath.Join(real, "hooks"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "data"), filepath.Join(base, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteHooks(real, filepath.Join(base, "gone", "norman")); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := RepairHooks(filepath.Join(base, "link", "pantry.git"), "/new/bin/norman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("hooks of the same ledger opened through a symlink must be repaired")
+	}
+	for _, h := range []string{"pre-receive", "post-receive"} {
+		got, _ := os.ReadFile(filepath.Join(real, "hooks", h))
+		if string(got) != hookScript(real, "/new/bin/norman", h) {
+			t.Fatalf("%s %q, want it to name the new norman and keep the ledger path it had", h, got)
+		}
+	}
+}

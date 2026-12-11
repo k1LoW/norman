@@ -79,7 +79,7 @@ func InitBare(ctx context.Context, abs, normanExe string) (*gitx.Repo, error) {
 // whatever hooks are there.
 func WriteHooks(ledgerPath, normanExe string) error {
 	for _, h := range []string{"pre-receive", "post-receive"} {
-		if _, err := syncHook(ledgerPath, normanExe, h); err != nil {
+		if _, err := syncHook(ledgerPath, ledgerPath, normanExe, h); err != nil {
 			return err
 		}
 	}
@@ -90,16 +90,35 @@ func WriteHooks(ledgerPath, normanExe string) error {
 // to rewrite any of them. A hook that already matches is left untouched, and so is a hook norman
 // did not write, a missing one included, since replacing it would drop whatever it checks.
 func SyncHooks(ledgerPath, normanExe string) (bool, error) {
+	return rewriteHooks(ledgerPath, normanExe, func(string) bool { return true })
+}
+
+// RepairHooks points each of the ledger's hooks whose norman is no longer executable at
+// normanExe, and reports whether it rewrote any. Each hook is judged on its own, so a hook that
+// names a working norman is left to the server that wrote it even when the other one is stale,
+// and a hook it cannot read as norman's, a missing one included, is not touched.
+func RepairHooks(ledgerPath, normanExe string) (bool, error) {
+	return rewriteHooks(ledgerPath, normanExe, func(exe string) bool {
+		fi, err := os.Stat(exe) //nolint:gosec // only checks whether the norman a hook of the ledger names still exists
+		return err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0
+	})
+}
+
+// rewriteHooks points each hook of norman's for this ledger whose norman matches at normanExe.
+// The ledger path the hook already names is kept, since the same ledger can be opened through
+// another path, such as one under a symlink, and the hook would otherwise flip between them.
+func rewriteHooks(ledgerPath, normanExe string, match func(exe string) bool) (bool, error) {
 	changed := false
 	for _, h := range []string{"pre-receive", "post-receive"} {
 		b, err := os.ReadFile(filepath.Join(ledgerPath, "hooks", h))
 		if err != nil {
 			continue
 		}
-		if _, ok := hookExe(string(b), ledgerPath, h); !ok {
+		exe, named, ok := hookExe(string(b), ledgerPath, h)
+		if !ok || !match(exe) {
 			continue
 		}
-		c, err := syncHook(ledgerPath, normanExe, h)
+		c, err := syncHook(ledgerPath, named, normanExe, h)
 		changed = changed || c
 		if err != nil {
 			return changed, err
@@ -108,9 +127,10 @@ func SyncHooks(ledgerPath, normanExe string) (bool, error) {
 	return changed, nil
 }
 
-func syncHook(ledgerPath, normanExe, name string) (bool, error) {
-	script := hookScript(ledgerPath, normanExe, name)
-	p := filepath.Join(ledgerPath, "hooks", name)
+// syncHook writes the hook name into the ledger at dir, naming the ledger as named.
+func syncHook(dir, named, normanExe, name string) (bool, error) {
+	script := hookScript(named, normanExe, name)
+	p := filepath.Join(dir, "hooks", name)
 	if b, err := os.ReadFile(p); err == nil && string(b) == script {
 		if fi, err := os.Stat(p); err == nil && fi.Mode().Perm()&0o111 != 0 {
 			return false, nil
@@ -122,54 +142,50 @@ func syncHook(ledgerPath, normanExe, name string) (bool, error) {
 	return true, nil
 }
 
-// RepairHooks points each of the ledger's hooks whose norman is no longer executable at
-// normanExe, and reports whether it rewrote any. Each hook is judged on its own, so a hook that
-// names a working norman is left to the server that wrote it even when the other one is stale,
-// and a hook it cannot read as norman's, a missing one included, is not touched.
-func RepairHooks(ledgerPath, normanExe string) (bool, error) {
-	changed := false
-	for _, h := range []string{"pre-receive", "post-receive"} {
-		b, err := os.ReadFile(filepath.Join(ledgerPath, "hooks", h))
-		if err != nil {
-			continue
-		}
-		exe, ok := hookExe(string(b), ledgerPath, h)
-		if !ok {
-			continue
-		}
-		if fi, err := os.Stat(exe); err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 { //nolint:gosec // only checks whether the norman a hook of the ledger names still exists
-			continue
-		}
-		c, err := syncHook(ledgerPath, normanExe, h)
-		changed = changed || c
-		if err != nil {
-			return changed, err
-		}
+// hookExe reads the norman that a hook calls and the ledger path it names, accepting only a hook
+// that is exactly what hookScript, or legacyHookScript before the PATH fallback, writes for a path
+// that is this ledger. A custom hook that merely has an exe= or exec line of the same shape must
+// never be taken for norman's and replaced.
+func hookExe(script, ledgerPath, name string) (string, string, bool) {
+	lines := strings.Split(strings.TrimSuffix(script, "\n"), "\n")
+	if len(lines) < 2 {
+		return "", "", false
 	}
-	return changed, nil
-}
-
-// hookExe reads the norman that a hook calls, accepting only a hook that is exactly what
-// hookScript, or legacyHookScript before the PATH fallback, writes for this ledger. A custom hook
-// that merely has an exe= or exec line of the same shape must never be taken for norman's and
-// replaced.
-func hookExe(script, ledgerPath, name string) (string, bool) {
-	_, second, _ := strings.Cut(script, "\n")
-	line, _, _ := strings.Cut(second, "\n")
-	var exe string
-	switch {
-	case strings.HasPrefix(line, "exe="):
-		exe, _, _ = shellUnquote(strings.TrimPrefix(line, "exe="))
-	case strings.HasPrefix(line, "exec "):
-		exe, _, _ = shellUnquote(strings.TrimPrefix(line, "exec "))
+	last := lines[len(lines)-1]
+	var exe, prefix string
+	var write func(ledgerPath, normanExe, name string) string
+	switch second := lines[1]; {
+	case strings.HasPrefix(second, "exe="):
+		exe, _, _ = shellUnquote(strings.TrimPrefix(second, "exe="))
+		prefix = `exec "$exe" hook ` + name + " --ledger "
+		write = hookScript
+	case strings.HasPrefix(second, "exec "):
+		exe, _, _ = shellUnquote(strings.TrimPrefix(second, "exec "))
+		prefix = "exec " + shellQuote(exe) + " hook " + name + " --ledger "
+		write = legacyHookScript
 	}
 	if exe == "" {
-		return "", false
+		return "", "", false
 	}
-	if script != hookScript(ledgerPath, exe, name) && script != legacyHookScript(ledgerPath, exe, name) {
-		return "", false
+	rest, ok := strings.CutPrefix(last, prefix)
+	if !ok {
+		return "", "", false
 	}
-	return exe, true
+	named, tail, ok := shellUnquote(rest)
+	if !ok || tail != "" || script != write(named, exe, name) {
+		return "", "", false
+	}
+	if named != ledgerPath {
+		a, err := os.Stat(named) //nolint:gosec // compares the ledger a hook names with the one it sits in
+		if err != nil {
+			return "", "", false
+		}
+		b, err := os.Stat(ledgerPath)
+		if err != nil || !os.SameFile(a, b) {
+			return "", "", false
+		}
+	}
+	return exe, named, true
 }
 
 // shellUnquote reads one word quoted by shellQuote from the start of s and returns it with the
