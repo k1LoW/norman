@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -109,5 +110,61 @@ func TestHooksPassPathsLiterally(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(run.Dir, "INJECTED")); err == nil {
 		t.Fatal("the path was run as a command")
+	}
+}
+
+func TestHooksFallBackToNormanOnPathWhenExeIsGone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pantry.git")
+	if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "args")
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "norman"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \""+out+"\"\n"), 0o700); err != nil { //nolint:gosec // an executable test script
+		t.Fatal(err)
+	}
+	if err := WriteHooks(dir, filepath.Join(t.TempDir(), "gone", "norman")); err != nil {
+		t.Fatal(err)
+	}
+	run := exec.Command("sh", filepath.Join(dir, "hooks", "pre-receive")) //nolint:gosec // a hook written by the test
+	run.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if b, err := run.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+	if got, _ := os.ReadFile(out); string(got) != "hook\npre-receive\n--ledger\n"+dir+"\n" {
+		t.Fatalf("args %q", got)
+	}
+}
+
+func TestSyncHooksPointsStaleHooksAtExe(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pantry.git")
+	if err := os.MkdirAll(filepath.Join(dir, "hooks"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteHooks(dir, "/old/bin/norman"); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := SyncHooks(dir, "/new/bin/norman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("hooks that name another binary must be rewritten")
+	}
+	for _, h := range []string{"pre-receive", "post-receive"} {
+		p := filepath.Join(dir, "hooks", h)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "'/new/bin/norman'") || strings.Contains(string(b), "/old/bin/norman") {
+			t.Fatalf("%s %q", h, b)
+		}
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("%s is not executable", h)
+		}
+	}
+	if changed, err := SyncHooks(dir, "/new/bin/norman"); err != nil || changed {
+		t.Fatalf("hooks that already match must be left alone: %v %v", changed, err)
 	}
 }

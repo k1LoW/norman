@@ -77,13 +77,39 @@ func InitBare(ctx context.Context, abs, normanExe string) (*gitx.Repo, error) {
 
 // WriteHooks places pre-receive and post-receive scripts that call back into norman.
 func WriteHooks(ledgerPath, normanExe string) error {
+	_, err := SyncHooks(ledgerPath, normanExe)
+	return err
+}
+
+// SyncHooks makes the ledger's hooks call normanExe, and reports whether it had to rewrite any
+// of them. A hook that already matches is left untouched.
+func SyncHooks(ledgerPath, normanExe string) (bool, error) {
+	changed := false
 	for _, h := range []string{"pre-receive", "post-receive"} {
-		script := fmt.Sprintf("#!/bin/sh\nexec %s hook %s --ledger %s\n", shellQuote(normanExe), h, shellQuote(ledgerPath))
-		if err := os.WriteFile(filepath.Join(ledgerPath, "hooks", h), []byte(script), 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
-			return err
+		script := hookScript(ledgerPath, normanExe, h)
+		p := filepath.Join(ledgerPath, "hooks", h)
+		if b, err := os.ReadFile(p); err == nil && string(b) == script {
+			if fi, err := os.Stat(p); err == nil && fi.Mode().Perm()&0o111 != 0 {
+				continue
+			}
 		}
+		if err := os.WriteFile(p, []byte(script), 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
+			return changed, err
+		}
+		// WriteFile keeps the mode of an existing file.
+		if err := os.Chmod(p, 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
+			return changed, err
+		}
+		changed = true
 	}
-	return nil
+	return changed, nil
+}
+
+// hookScript falls back to norman on PATH when normanExe is gone, because the binary that wrote
+// the hook can be removed or moved by a reinstall long before the server next rewrites it.
+func hookScript(ledgerPath, normanExe, name string) string {
+	return fmt.Sprintf("#!/bin/sh\nexe=%s\n[ -x \"$exe\" ] || exe=norman\nexec \"$exe\" hook %s --ledger %s\n",
+		shellQuote(normanExe), name, shellQuote(ledgerPath))
 }
 
 // shellQuote quotes s for sh. Go's %q is not enough: sh still expands $(...) and backquotes inside
