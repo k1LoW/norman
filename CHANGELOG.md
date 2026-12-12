@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.4.2](https://github.com/k1LoW/norman/compare/v0.4.1...v0.4.2) - 2026-12-12
+
+### Fix bug 🐛
+- fix: keep the ledger's hooks pointing at a norman that exists by @k1LoW in https://github.com/k1LoW/norman/pull/28
+
 ## [v0.4.1](https://github.com/k1LoW/norman/compare/v0.4.0...v0.4.1) - 2026-12-11
 
 ### Fix bug 🐛
