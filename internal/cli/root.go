@@ -86,6 +86,13 @@ func loadApp(ctx context.Context) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A server started by a norman that a reinstall has since removed keeps running and is reused,
+	// so it never gets to rewrite the hooks that still name the removed binary. Repairing here
+	// rather than where a server is ensured also covers commands that never start one, such as
+	// norman types. A failure only affects pushes, so it must not stop the command itself.
+	if _, err := ledger.RepairHooks(l.Path, exe); err != nil {
+		fmt.Fprintf(os.Stderr, "norman: repairing the ledger's hooks failed: %v\n", err)
+	}
 	return &App{Config: cfg, Ledger: l, StateDir: sd, Exe: exe}, nil
 }
 

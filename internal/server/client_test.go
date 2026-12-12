@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -94,5 +95,22 @@ func TestEnsureRefusesAnOlderServerThatAnswersOnlyAfterTheStart(t *testing.T) {
 	}
 	if err == nil || !strings.Contains(err.Error(), "norman server restart") {
 		t.Fatalf("want the older server refused with a hint, got %v", err)
+	}
+}
+
+func TestRunRefusedAsASecondServerLeavesTheHooksAlone(t *testing.T) {
+	e := newEnv(t)
+	hook := filepath.Join(e.l.Path, "hooks", "pre-receive")
+	before, err := os.ReadFile(hook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.Paths.State = fakePing(t, e.l.Path, IssueFormat)
+	e.srv.Exe = "/elsewhere/norman"
+	if err := e.srv.Run(e.ctx); err == nil || !strings.Contains(err.Error(), "already running") {
+		t.Fatalf("want the second server refused, got %v", err)
+	}
+	if after, _ := os.ReadFile(hook); string(after) != string(before) {
+		t.Fatalf("hook rewritten by a refused server: %q", after)
 	}
 }

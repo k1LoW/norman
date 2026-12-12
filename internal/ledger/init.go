@@ -75,15 +75,166 @@ func InitBare(ctx context.Context, abs, normanExe string) (*gitx.Repo, error) {
 	return r, nil
 }
 
-// WriteHooks places pre-receive and post-receive scripts that call back into norman.
+// WriteHooks places pre-receive and post-receive scripts that call back into norman, replacing
+// whatever hooks are there.
 func WriteHooks(ledgerPath, normanExe string) error {
 	for _, h := range []string{"pre-receive", "post-receive"} {
-		script := fmt.Sprintf("#!/bin/sh\nexec %s hook %s --ledger %s\n", shellQuote(normanExe), h, shellQuote(ledgerPath))
-		if err := os.WriteFile(filepath.Join(ledgerPath, "hooks", h), []byte(script), 0o755); err != nil { //nolint:gosec // git runs hooks only when they are executable
+		if _, err := syncHook(ledgerPath, ledgerPath, normanExe, h); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// SyncHooks makes the ledger's hooks that norman wrote call normanExe, and reports whether it had
+// to rewrite any of them. A hook that already matches is left untouched, and so is a hook norman
+// did not write, a missing one included, since replacing it would drop whatever it checks.
+func SyncHooks(ledgerPath, normanExe string) (bool, error) {
+	return rewriteHooks(ledgerPath, normanExe, func(string) bool { return true })
+}
+
+// RepairHooks points each of the ledger's hooks whose norman is no longer executable at
+// normanExe, and reports whether it rewrote any. Each hook is judged on its own, so a hook that
+// names a working norman is left to the server that wrote it even when the other one is stale,
+// and a hook it cannot read as norman's, a missing one included, is not touched.
+func RepairHooks(ledgerPath, normanExe string) (bool, error) {
+	return rewriteHooks(ledgerPath, normanExe, func(exe string) bool { return !executable(exe) })
+}
+
+// rewriteHooks points each hook of norman's for this ledger whose norman matches at normanExe.
+// The ledger path the hook already names is kept, since the same ledger can be opened through
+// another path, such as one under a symlink, and the hook would otherwise flip between them.
+func rewriteHooks(ledgerPath, normanExe string, match func(exe string) bool) (bool, error) {
+	changed := false
+	for _, h := range []string{"pre-receive", "post-receive"} {
+		b, err := os.ReadFile(filepath.Join(ledgerPath, "hooks", h))
+		if err != nil {
+			continue
+		}
+		exe, named, ok := hookExe(string(b), ledgerPath, h)
+		if !ok || !match(exe) {
+			continue
+		}
+		c, err := syncHook(ledgerPath, named, normanExe, h)
+		changed = changed || c
+		if err != nil {
+			return changed, err
+		}
+	}
+	return changed, nil
+}
+
+// syncHook writes the hook name into the ledger at dir, naming the ledger as named.
+func syncHook(dir, named, normanExe, name string) (bool, error) {
+	script := hookScript(named, normanExe, name)
+	p := filepath.Join(dir, "hooks", name)
+	if b, err := os.ReadFile(p); err == nil && string(b) == script && executable(p) {
+		return false, nil
+	}
+	if err := replaceFile(p, []byte(script), 0o755); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// hookExe reads the norman that a hook calls and the ledger path it names, accepting only a hook
+// that is exactly what hookScript, or legacyHookScript before the PATH fallback, writes for a path
+// that is this ledger. A custom hook that merely has an exe= or exec line of the same shape must
+// never be taken for norman's and replaced.
+func hookExe(script, ledgerPath, name string) (string, string, bool) {
+	// The script is read from its start rather than by lines, since either path may hold a newline.
+	var exe, rest string
+	var ok bool
+	write := hookScript
+	if rest, ok = strings.CutPrefix(script, "#!/bin/sh\nexe="); ok {
+		exe, rest, ok = shellUnquote(rest)
+		if ok {
+			rest, ok = strings.CutPrefix(rest, "\n[ -x \"$exe\" ] || exe=norman\nexec \"$exe\" hook "+name+" --ledger ")
+		}
+	} else if rest, ok = strings.CutPrefix(script, "#!/bin/sh\nexec "); ok {
+		write = legacyHookScript
+		exe, rest, ok = shellUnquote(rest)
+		if ok {
+			rest, ok = strings.CutPrefix(rest, " hook "+name+" --ledger ")
+		}
+	}
+	if !ok {
+		return "", "", false
+	}
+	named, tail, ok := shellUnquote(rest)
+	if !ok || tail != "\n" || script != write(named, exe, name) {
+		return "", "", false
+	}
+	if named != ledgerPath {
+		a, err := os.Stat(named) //nolint:gosec // compares the ledger a hook names with the one it sits in
+		if err != nil {
+			return "", "", false
+		}
+		b, err := os.Stat(ledgerPath)
+		if err != nil || !os.SameFile(a, b) {
+			return "", "", false
+		}
+	}
+	return exe, named, true
+}
+
+// shellUnquote reads one word quoted by shellQuote from the start of s and returns it with the
+// rest of s.
+func shellUnquote(s string) (string, string, bool) {
+	var b strings.Builder
+	for {
+		switch {
+		case strings.HasPrefix(s, "'"):
+			end := strings.IndexByte(s[1:], '\'')
+			if end < 0 {
+				return "", "", false
+			}
+			b.WriteString(s[1 : 1+end])
+			s = s[2+end:]
+		case strings.HasPrefix(s, `\'`):
+			b.WriteByte('\'')
+			s = s[2:]
+		default:
+			return b.String(), s, b.Len() > 0
+		}
+	}
+}
+
+// replaceFile writes data next to path and renames it over path. git runs a hook as it finds it,
+// so truncating a live hook in place would let a push that lands mid-write run an empty script,
+// which exits 0 and skips norman's check.
+func replaceFile(path string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// hookScript falls back to norman on PATH when normanExe is gone, because the binary that wrote
+// the hook can be removed or moved by a reinstall long before the server next rewrites it.
+func hookScript(ledgerPath, normanExe, name string) string {
+	return fmt.Sprintf("#!/bin/sh\nexe=%s\n[ -x \"$exe\" ] || exe=norman\nexec \"$exe\" hook %s --ledger %s\n",
+		shellQuote(normanExe), name, shellQuote(ledgerPath))
+}
+
+// legacyHookScript is the hook norman wrote before hookScript gained the PATH fallback, kept so
+// that ledgers set up then can still be recognized and repaired.
+func legacyHookScript(ledgerPath, normanExe, name string) string {
+	return fmt.Sprintf("#!/bin/sh\nexec %s hook %s --ledger %s\n", shellQuote(normanExe), name, shellQuote(ledgerPath))
 }
 
 // shellQuote quotes s for sh. Go's %q is not enough: sh still expands $(...) and backquotes inside

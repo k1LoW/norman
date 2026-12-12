@@ -104,6 +104,13 @@ func (s *Server) Run(ctx context.Context) error {
 	defer os.Remove(sock)
 	defer ln.Close()
 	go s.serve(ctx, ln)
+	// The hooks are rewritten only once the socket is ours, so that a norman refused as a second
+	// server does not take them from the one that keeps running.
+	if changed, err := ledger.SyncHooks(s.L.Path, s.Exe); err != nil {
+		s.logf(slog.LevelWarn, "rewrite ledger hooks", "err", err)
+	} else if changed {
+		s.logf(slog.LevelInfo, "rewrote ledger hooks", "exe", s.Exe)
+	}
 
 	proto, ver, err := s.H.Ping(ctx)
 	if err != nil {
