@@ -237,6 +237,11 @@ With `auto`, Claude Code's classifier decides calls that `settings/factory.json`
 
 Durations take Go units plus `d` for days. The ledger is chosen from `--ledger`, then `NORMAN_LEDGER`, then the config file. Set `NORMAN_DEBUG` to log Herdr events. If you want notifications to show, enable toast delivery under `[ui.toast]` in your Herdr config. norman warns once in its log when Herdr does not show them.
 
+## About the name
+
+The name is a nod to Norman, the reliable, multi-talented butler in the anime series *The Big O*.
+norman is an independent, unofficial open-source project and is not affiliated with or endorsed by the rights holders of *The Big O*.
+
 ## License
 
 [MIT](LICENSE)
