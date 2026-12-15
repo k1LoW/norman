@@ -28,7 +28,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 
 | Call | What it does |
 |---|---|
-| `w.agent({ prompt, outputs?, session?, label?, timeout?, cwd?, addDirs?, allowFailure? })` | Runs claude in a Herdr pane with the prompt and returns `{ ok, status, summary, dir, outputs }` |
+| `w.agent({ prompt, outputs?, session?, label?, timeout?, cwd?, addDirs?, model?, allowFailure? })` | Runs claude in a Herdr pane with the prompt and returns `{ ok, status, summary, dir, outputs }` |
 | `w.command(argv, { label?, timeout?, cwd?, allowFailure? })` | Runs a command without an LLM. `outputs` is stdout parsed as JSON |
 | `w.poll(argv, { every, timeout, until, label?, state?, cwd? })` | Runs the command every `every` until `until(outputs)` returns true |
 | `w.ask(question, options?)` | Asks a human and returns the answer |

@@ -2004,6 +2004,57 @@ func (e *env) claudes() int {
 	return n
 }
 
+func TestAgentModelIsPassedToClaude(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/m/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const s = w.session();
+  w.agent({ label: "plan", prompt: "plan", session: s, model: "opus" });
+  w.agent({ label: "impl", prompt: "impl", session: s });
+  w.agent({ label: "other", prompt: "other", model: "sonnet" });
+}`})
+	var launched []string
+	e.reply = func(dir, prompt string) any {
+		for _, p := range e.fake.Panes {
+			if p.Kind == "claude" {
+				launched = append(launched, strings.Join(p.Args, " "))
+			}
+		}
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("m", "")
+	e.passes(8)
+	if e.state_(id) != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("a later step of a session may leave the model out: got %s", e.state_(id))
+	}
+	all := strings.Join(launched, "\n")
+	if !strings.Contains(all, "--model opus") || !strings.Contains(all, "--model sonnet") {
+		t.Fatalf("want --model opus and --model sonnet among the launches: %s", all)
+	}
+}
+
+func TestSharedSessionCannotChangeModel(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/m/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const s = w.session();
+  w.agent({ label: "plan", prompt: "plan", session: s, model: "opus" });
+  w.agent({ label: "impl", prompt: "impl", session: s, model: "sonnet" });
+}`})
+	e.reply = func(dir, prompt string) any {
+		return map[string]any{"status": "succeeded", "summary": "done"}
+	}
+	id := e.file("m", "")
+	e.passes(6)
+	if e.state_(id) != ledger.StateFailed {
+		e.dump(id)
+		t.Fatalf("want failed, got %s", e.state_(id))
+	}
+}
+
 func TestFailedLookupDoesNotCloseASharedSessionsClaude(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/sh/main.ts": `

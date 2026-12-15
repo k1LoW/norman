@@ -36,13 +36,19 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	if err := os.MkdirAll(a.dir, 0o755); err != nil {
 		return false, err
 	}
-	// A session keeps the cwd and add-dirs it was started with.
+	// A session keeps the cwd, add-dirs and model it was started with. A later step reuses the
+	// running claude without restarting it, so a model of its own would silently not apply.
 	if first := v.SessionFirstStep(st.Session); first != nil && first.Seq != st.Seq {
 		var fa job.AgentArgs
 		_ = json.Unmarshal(first.Args, &fa)
 		if s.cwd(v, fa.Cwd) != a.cwd || strings.Join(fa.AddDirs, "\x00") != strings.Join(a.args.AddDirs, "\x00") {
 			return true, s.finishAgent(ctx, a, "failed", nil, "a shared session cannot change cwd or addDirs")
 		}
+		if a.args.Model != "" && a.args.Model != fa.Model {
+			return true, s.finishAgent(ctx, a, "failed", nil, "a shared session cannot change model")
+		}
+		// A claude resumed for this step, after the first one exited, keeps the session's model.
+		a.args.Model = fa.Model
 	}
 
 	pane := s.agentPane(ctx, a)
@@ -639,6 +645,9 @@ func (s *Server) claudeArgs(a *agentCtx, settings string, resume bool) []string 
 	)
 	for _, d := range a.args.AddDirs {
 		args = append(args, "--add-dir", d)
+	}
+	if a.args.Model != "" {
+		args = append(args, "--model", a.args.Model)
 	}
 	args = append(args,
 		"--permission-mode", s.Cfg.Claude.PermissionMode,
