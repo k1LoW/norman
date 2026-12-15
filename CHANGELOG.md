@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.5.0](https://github.com/k1LoW/norman/compare/v0.4.2...v0.5.0) - 2026-12-15
+
+### New Features 🎉
+- feat: let an agent step choose its claude model by @k1LoW in https://github.com/k1LoW/norman/pull/30
+
 ## [v0.4.2](https://github.com/k1LoW/norman/compare/v0.4.1...v0.4.2) - 2026-12-12
 
 ### Fix bug 🐛
