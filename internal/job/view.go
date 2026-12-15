@@ -621,6 +621,7 @@ type AgentArgs struct {
 	Timeout      string          `json:"timeout,omitempty"`
 	Cwd          string          `json:"cwd,omitempty"`
 	AddDirs      []string        `json:"addDirs,omitempty"`
+	Model        string          `json:"model,omitempty"`
 	AllowFailure bool            `json:"allowFailure,omitempty"`
 }
 

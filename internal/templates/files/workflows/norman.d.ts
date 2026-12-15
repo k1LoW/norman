@@ -1,4 +1,4 @@
-// norman-sdk-version: 3
+// norman-sdk-version: 4
 // Type definitions for the norman workflow SDK. Placed by `norman init` / `norman types`.
 // Do not edit: `norman types` overwrites this file.
 
@@ -60,6 +60,12 @@ export interface AgentOptions<T> {
   timeout?: string;
   cwd?: string;
   addDirs?: string[];
+  /**
+   * Passed to claude as --model, an alias such as "opus" or a full model id. A session keeps
+   * the model it was started with: a later step of the session may leave it out, and naming
+   * another one fails the step.
+   */
+  model?: string;
   allowFailure?: boolean;
 }
 

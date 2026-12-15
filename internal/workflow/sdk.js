@@ -81,6 +81,7 @@
           timeout: str(opts.timeout, "timeout"),
           cwd: str(opts.cwd, "cwd"),
           addDirs: opts.addDirs ? opts.addDirs.map(String) : undefined,
+          model: str(opts.model, "model"),
           allowFailure: !!opts.allowFailure,
         };
         var r = call("agent", args);
