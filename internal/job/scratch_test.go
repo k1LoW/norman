@@ -193,3 +193,126 @@ func TestRemoveScratchKeepsLinkedWorktrees(t *testing.T) {
 		t.Fatalf("no stale registration: %v %s", err, out)
 	}
 }
+
+func addWorktree(t *testing.T, repo, wt string) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"init", "-q", repo},
+		{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"-C", repo, "worktree", "add", "-q", "-b", "b", wt},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wt, "work"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemoveScratchRefusesAJobDirThatIsALink(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "f"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(p.JobDir("j")), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, p.JobDir("j")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RemoveScratch("j"); err == nil {
+		t.Fatal("a job directory that is a symlink must be refused")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "f")); err != nil {
+		t.Fatalf("the link's target must not be touched: %v", err)
+	}
+}
+
+func TestRemoveScratchKeepsTheRepositoryHoldingAKeptWorktree(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	repo := filepath.Join(dir, "clone")
+	wt := filepath.Join(repo, ".worktrees", "wt")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	addWorktree(t, repo, wt)
+	if err := os.WriteFile(filepath.Join(dir, "junk"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RemoveScratch("j"); err != nil {
+		t.Fatal(err)
+	}
+	for _, kept := range []string{filepath.Join(repo, ".git", "HEAD"), filepath.Join(wt, "work")} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("%s must be kept: %v", kept, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "junk")); err == nil {
+		t.Fatal("scratch outside the repository must be removed")
+	}
+	if out, err := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain").CombinedOutput(); err != nil || strings.Contains(string(out), "prunable") {
+		t.Fatalf("no stale registration: %v %s", err, out)
+	}
+}
+
+func TestRemoveScratchKeepsAWorktreeWhoseMarkerCannotBeRead(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	wt := filepath.Join(dir, "wt")
+	addWorktree(t, t.TempDir(), wt)
+	marker := filepath.Join(wt, ".git")
+	if err := os.Chmod(marker, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(marker, 0o600) })
+	if err := p.RemoveScratch("j"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "work")); err != nil {
+		t.Fatalf("a checkout whose marker cannot be read must be kept: %v", err)
+	}
+}
+
+func TestRemoveScratchKeepsAWorktreeBelowAnUnreadableDirectory(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	hidden := filepath.Join(dir, "hidden")
+	wt := filepath.Join(hidden, "wt")
+	if err := os.MkdirAll(hidden, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	addWorktree(t, t.TempDir(), wt)
+	if err := os.Chmod(hidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hidden, 0o755) })
+	if err := p.RemoveScratch("j"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "work")); err != nil {
+		t.Fatalf("a checkout below an unreadable directory must be kept: %v", err)
+	}
+}
+
+func TestDiskUsageReportsAFileSharedWithStepsAsSteps(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	for _, d := range []string{"build", "steps/0"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "steps", "0", "bin"), make([]byte, 500), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, "steps", "0", "bin"), filepath.Join(dir, "build", "bin")); err != nil {
+		t.Fatal(err)
+	}
+	scratch, steps, err := p.DiskUsage("j")
+	if err != nil || scratch != 0 || steps != 500 {
+		t.Fatalf("scratch=%d steps=%d err=%v; want 0, 500", scratch, steps, err)
+	}
+}

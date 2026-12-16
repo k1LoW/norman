@@ -14,9 +14,11 @@ import (
 const stepsDir = "steps"
 
 // RemoveScratch removes everything in job id's directory except steps/, and keeps the directory.
-// A linked git worktree found in it is kept with the directories leading to it, because
-// teardown leaves one that is dirty or that another job claims, and removing its files would
-// destroy uncommitted work or leave a stale registration in the user's repository.
+// Linked git worktrees found in it are kept with the directories leading to them, and so is the
+// repository holding their metadata when it lives in the job directory too, because teardown
+// leaves a worktree that is dirty or that another job claims, and removing its files would
+// destroy uncommitted work or leave a stale registration in the user's repository. A subtree
+// that cannot be read is kept as well, since nothing proves it holds no worktree.
 // A missing directory is not an error.
 func (p Paths) RemoveScratch(id string) error { //nostyle:recvtype
 	// An empty or nested id would name the jobs directory itself or another job's.
@@ -24,41 +26,51 @@ func (p Paths) RemoveScratch(id string) error { //nostyle:recvtype
 		return fmt.Errorf("invalid job id %q", id)
 	}
 	dir := p.JobDir(id)
-	entries, err := os.ReadDir(dir)
+	info, err := os.Lstat(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	// ReadDir and RemoveAll would follow a link here and empty whatever it points at.
+	if !info.IsDir() {
+		return fmt.Errorf("job directory %s is not a directory", dir)
+	}
 	// A directory a worker left without write permission would refuse every removal in it.
-	if info, err := os.Stat(dir); err == nil && info.Mode().Perm()&0o700 != 0o700 {
+	if info.Mode().Perm()&0o700 != 0o700 {
 		_ = os.Chmod(dir, info.Mode().Perm()|0o700) //nolint:gosec // the job directory belongs to norman and the job
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	keep := protectedPaths(dir)
 	var errs []error
 	for _, e := range entries {
 		if e.Name() == stepsDir {
 			continue
 		}
-		if err := removeKeepingWorktrees(filepath.Join(dir, e.Name())); err != nil {
+		if err := removeExcept(filepath.Join(dir, e.Name()), keep); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// removeKeepingWorktrees removes path except for linked worktrees below it and the directories
-// that lead to them.
-func removeKeepingWorktrees(path string) error {
-	if !holdsWorktree(path) {
+// removeExcept removes path except for the subtrees in keep and the directories leading to them.
+func removeExcept(path string, keep []string) error {
+	descend := false
+	for _, k := range keep {
+		if k == path || strings.HasPrefix(path, k+string(filepath.Separator)) {
+			return nil
+		}
+		if strings.HasPrefix(k, path+string(filepath.Separator)) {
+			descend = true
+		}
+	}
+	if !descend {
 		return removeAll(path)
-	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if isWorktree(path) || !info.IsDir() {
-		return nil
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -66,42 +78,113 @@ func removeKeepingWorktrees(path string) error {
 	}
 	var errs []error
 	for _, e := range entries {
-		if err := removeKeepingWorktrees(filepath.Join(path, e.Name())); err != nil {
+		if err := removeExcept(filepath.Join(path, e.Name()), keep); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// isWorktree reports whether dir is a linked git worktree, whose .git is a file that points into
-// the repository's worktrees directory. A submodule's .git file points elsewhere.
-func isWorktree(dir string) bool {
+// protectedPaths returns the subtrees of dir that must survive: each linked worktree, the
+// repository whose metadata a worktree points at when that is inside dir, and each directory
+// that cannot be read even after making it readable. Symlinks are not followed.
+func protectedPaths(dir string) []string {
+	var keep []string
+	fixed := map[string]bool{}
+	for {
+		keep = keep[:0]
+		retry := false
+		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if d != nil && d.IsDir() {
+					// Read and search are added, as removeAll does, so that the walk can look inside.
+					if info, ierr := os.Lstat(p); ierr == nil && !fixed[p] && info.Mode().Perm()&0o500 != 0o500 {
+						fixed[p] = true
+						if os.Chmod(p, info.Mode().Perm()|0o700) == nil { //nolint:gosec // see removeAll
+							retry = true
+							return filepath.SkipAll
+						}
+					}
+					keep = append(keep, p)
+				}
+				return nil
+			}
+			if !d.IsDir() {
+				return nil
+			}
+			if p == filepath.Join(dir, stepsDir) {
+				return filepath.SkipDir
+			}
+			gitdir, ok := worktreeGitDir(p)
+			if !ok {
+				return nil
+			}
+			keep = append(keep, p)
+			if repo, ok := repoInside(dir, gitdir); ok {
+				keep = append(keep, repo)
+			}
+			return filepath.SkipDir
+		})
+		if !retry {
+			return keep
+		}
+	}
+}
+
+// worktreeGitDir reports whether dir is a linked git worktree, whose .git is a file that points
+// into the repository's worktrees directory, and returns that directory. A submodule's .git file
+// points elsewhere. A .git file that cannot be read is taken for a worktree, because deleting
+// a checkout by mistake loses work and keeping one only costs disk.
+func worktreeGitDir(dir string) (string, bool) {
 	f := filepath.Join(dir, ".git")
 	info, err := os.Lstat(f)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > 4096 {
-		return false
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
 	}
 	b, err := os.ReadFile(f) //nolint:gosec // inside the job directory
 	if err != nil {
-		return false
+		return "", true
 	}
-	return strings.HasPrefix(string(b), "gitdir:") && strings.Contains(string(b), "/worktrees/")
+	rest, ok := strings.CutPrefix(string(b), "gitdir:")
+	if !ok {
+		return "", false
+	}
+	gitdir := filepath.Clean(strings.TrimSpace(rest))
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(dir, gitdir)
+	}
+	if !strings.Contains(gitdir, string(filepath.Separator)+"worktrees"+string(filepath.Separator)) {
+		return "", false
+	}
+	return gitdir, true
 }
 
-// holdsWorktree reports whether path is, or contains, a linked git worktree. Symlinks are not followed.
-func holdsWorktree(path string) bool {
-	found := false
-	_ = filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || found || !d.IsDir() {
-			return nil
-		}
-		if isWorktree(p) {
-			found = true
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	return found
+// repoInside returns the repository that holds the metadata gitdir (<common>/worktrees/<name>)
+// when it is inside dir. That is the directory holding the .git directory, so that the
+// repository's own working files are not deleted out from under the worktree, or the common
+// directory itself when it is a bare repository or dir itself is the repository.
+func repoInside(dir, gitdir string) (string, bool) {
+	if gitdir == "" {
+		return "", false
+	}
+	common := filepath.Dir(filepath.Dir(gitdir))
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", false
+	}
+	realCommon, err := filepath.EvalSymlinks(common)
+	if err != nil {
+		return "", false
+	}
+	target := realCommon
+	if filepath.Base(realCommon) == ".git" && filepath.Dir(realCommon) != realDir {
+		target = filepath.Dir(realCommon)
+	}
+	rel, err := filepath.Rel(realDir, target)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", false
+	}
+	return filepath.Join(dir, rel), true
 }
 
 // removeAll is os.RemoveAll that also removes trees whose directories are not writable, such as
@@ -134,33 +217,41 @@ func (p Paths) DiskUsage(id string) (scratch, steps int64, err error) { //nostyl
 	dir := p.JobDir(id)
 	stepsPath := filepath.Join(dir, stepsDir)
 	seen := map[fileID]bool{}
-	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if path == dir {
-				return err
-			}
-			return nil
-		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil //nolint:nilerr // a file removed during the walk is not counted
-		}
-		// A hard-linked file, as cargo lays out target/, takes its disk once however many names it has.
-		if id, multi := linkedID(info); multi {
-			if seen[id] {
+	// Files in steps/ are counted first, so that a hard link shared with scratch is reported as
+	// the kept bytes it is, and not as bytes that removing scratch would free.
+	count := func(root string, total *int64, skip string) error {
+		return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if path == dir {
+					return err
+				}
 				return nil
 			}
-			seen[id] = true
-		}
-		if rel, _ := filepath.Rel(stepsPath, path); filepath.IsLocal(rel) {
-			steps += info.Size()
-		} else {
-			scratch += info.Size()
-		}
-		return nil
-	})
+			if d.IsDir() && path == skip {
+				return filepath.SkipDir
+			}
+			if !d.Type().IsRegular() {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return nil //nolint:nilerr // a file removed during the walk is not counted
+			}
+			// A hard-linked file, as cargo lays out target/, takes its disk once however many names it has.
+			if id, multi := linkedID(info); multi {
+				if seen[id] {
+					return nil
+				}
+				seen[id] = true
+			}
+			*total += info.Size()
+			return nil
+		})
+	}
+	if _, serr := os.Lstat(dir); serr != nil {
+		return 0, 0, serr
+	}
+	_ = count(stepsPath, &steps, "")
+	err = count(dir, &scratch, stepsPath)
 	return scratch, steps, err
 }
