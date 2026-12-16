@@ -133,12 +133,19 @@ func protectedPaths(dir string) []string {
 
 // worktreeGitDir reports whether dir is a linked git worktree, whose .git is a file that points
 // into the repository's worktrees directory, and returns that directory. A submodule's .git file
-// points elsewhere. A .git file that cannot be read is taken for a worktree, because deleting
+// points elsewhere. A .git file that cannot be looked up or read is taken for a worktree, because deleting
 // a checkout by mistake loses work and keeping one only costs disk.
 func worktreeGitDir(dir string) (string, bool) {
 	f := filepath.Join(dir, ".git")
 	info, err := os.Lstat(f)
-	if err != nil || !info.Mode().IsRegular() {
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false
+	}
+	if err != nil {
+		// A directory that can be listed but not searched hides its marker, such as mode 0400.
+		return "", true
+	}
+	if !info.Mode().IsRegular() {
 		return "", false
 	}
 	b, err := os.ReadFile(f) //nolint:gosec // inside the job directory

@@ -292,6 +292,9 @@ func TestRemoveScratchKeepsAWorktreeBelowAnUnreadableDirectory(t *testing.T) {
 	if err := p.RemoveScratch("j"); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(hidden, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stat(filepath.Join(wt, "work")); err != nil {
 		t.Fatalf("a checkout below an unreadable directory must be kept: %v", err)
 	}
@@ -314,5 +317,26 @@ func TestDiskUsageReportsAFileSharedWithStepsAsSteps(t *testing.T) {
 	scratch, steps, err := p.DiskUsage("j")
 	if err != nil || scratch != 0 || steps != 500 {
 		t.Fatalf("scratch=%d steps=%d err=%v; want 0, 500", scratch, steps, err)
+	}
+}
+
+func TestRemoveScratchKeepsAWorktreeInADirectoryThatCannotBeSearched(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	wt := filepath.Join(dir, "wt")
+	addWorktree(t, t.TempDir(), wt)
+	// Mode 0400 lets the directory be listed but not searched, so its .git cannot be looked up.
+	if err := os.Chmod(wt, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(wt, 0o755) })
+	if err := p.RemoveScratch("j"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "work")); err != nil {
+		t.Fatalf("a checkout that cannot be searched must be kept: %v", err)
 	}
 }
