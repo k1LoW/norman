@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.5.1](https://github.com/k1LoW/norman/compare/v0.5.0...v0.5.1) - 2026-12-16
+
+### Dependency Updates ⬆️
+- chore(deps): bump github.com/hajimehoshi/ekuma from 0.5.0 to 0.5.2 in the dependencies group by @dependabot[bot] in https://github.com/k1LoW/norman/pull/32
+### Other Changes
+- fix: reclaim a finished job's scratch files by @k1LoW in https://github.com/k1LoW/norman/pull/35
+
 ## [v0.5.0](https://github.com/k1LoW/norman/compare/v0.4.2...v0.5.0) - 2026-12-15
 
 ### New Features 🎉
