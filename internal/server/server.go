@@ -125,6 +125,9 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.watchRefs(ctx)
 	go s.subscribeGlobal(ctx)
 	s.recover(ctx)
+	// In the background, because the first start after an upgrade may delete gigabytes, and the
+	// jobs it touches are over, so no pass acts on them.
+	go s.sweepScratch(ctx)
 
 	t := time.NewTicker(s.Tick)
 	defer t.Stop()

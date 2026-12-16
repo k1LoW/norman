@@ -2428,6 +2428,144 @@ export default function (w: Workflow) {
 	}
 }
 
+// writeScratch leaves scratch at the top of job id's directory as an agent would, including a
+// tree without write permission like a Go module cache, and returns its path.
+func (e *env) writeScratch(id string) string {
+	e.t.Helper()
+	target := filepath.Join(e.srv.Paths.JobDir(id), "target")
+	ro := filepath.Join(target, "ro")
+	if err := os.MkdirAll(ro, 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(target, "x"), filepath.Join(ro, "y")} {
+		if err := os.WriteFile(f, []byte("scratch"), 0o600); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(ro, 0o555); err != nil {
+		e.t.Fatal(err)
+	}
+	// Scratch that is meant to survive would otherwise make t.TempDir's cleanup fail.
+	e.t.Cleanup(func() { _ = os.Chmod(ro, 0o755) })
+	return target
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func TestDoneJobLosesScratchAndKeepsSteps(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/subj/main.ts": subjectEcho})
+	id := e.file("subj", "")
+	e.passes(3)
+	if got := e.state_(id); got != ledger.StateWaiting {
+		e.dump(id)
+		t.Fatalf("want waiting, got %s", got)
+	}
+	scratch := e.writeScratch(id)
+	result := filepath.Join(e.srv.Paths.StepDir(id, 0), "result.json")
+	if !exists(result) {
+		t.Fatalf("%s must exist while the job runs", result)
+	}
+	e.passes(1)
+	if !exists(filepath.Join(scratch, "x")) {
+		t.Fatal("a running job keeps its scratch")
+	}
+	e.finish(id)
+	if exists(scratch) {
+		t.Fatal("a done job's scratch must be removed")
+	}
+	if !exists(result) {
+		t.Fatalf("a done job's step files must be kept: %s", result)
+	}
+}
+
+func TestCleanRemovesScratchOfAFailedJob(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/f/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.command(["false"]);
+}`})
+	id := e.file("f", "")
+	e.passes(4)
+	if e.state_(id) != ledger.StateFailed {
+		t.Fatalf("want failed, got %s", e.state_(id))
+	}
+	scratch := e.writeScratch(id)
+	result := filepath.Join(e.srv.Paths.StepDir(id, 0), "result.json")
+	e.passes(2)
+	if !exists(filepath.Join(scratch, "ro", "y")) || !exists(result) {
+		t.Fatal("a failed job that can still be retried keeps everything")
+	}
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if exists(scratch) {
+		t.Fatal("a cleaned job's scratch must be removed")
+	}
+	if !exists(result) {
+		t.Fatalf("a cleaned job's step files must be kept: %s", result)
+	}
+}
+
+func TestStartupSweepRemovesOnlyTheScratchOfJobsThatAreOver(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{
+		"workflows/subj/main.ts": subjectEcho,
+		"workflows/f/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.command(["false"]);
+}`,
+		"workflows/ext/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.poll(["echo", "{\"state\":\"OPEN\"}"], { every: "1h", timeout: "24h", state: "external", until: (o: { state: string }) => o.state === "MERGED" });
+}`,
+	})
+	done := e.file("subj", "")
+	failed := e.file("f", "")
+	cleaned := e.file("f", "")
+	external := e.file("ext", "")
+	e.passes(4)
+	e.finish(done)
+	for id, want := range map[string]string{failed: ledger.StateFailed, cleaned: ledger.StateFailed, external: ledger.StateExternal} {
+		if got := e.state_(id); got != want {
+			e.dump(id)
+			t.Fatalf("want %s, got %s", want, got)
+		}
+	}
+	if err := e.srv.Clean(e.ctx, cleaned, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	// Scratch written now stands for what jobs left before norman removed it on done and on clean.
+	unknown := uuid.NewString()
+	scratch := map[string]string{}
+	for _, id := range []string{done, failed, cleaned, external, unknown} {
+		scratch[id] = e.writeScratch(id)
+	}
+	doneResult := filepath.Join(e.srv.Paths.StepDir(done, 0), "result.json")
+
+	e.srv.sweepScratch(e.ctx)
+
+	for _, id := range []string{done, cleaned} {
+		if exists(scratch[id]) {
+			t.Fatalf("the scratch of %s, which is over, must be removed", e.state_(id))
+		}
+	}
+	if !exists(doneResult) {
+		t.Fatal("the sweep must keep step files")
+	}
+	for id, what := range map[string]string{failed: "a failed job that can be retried", external: "an external job", unknown: "a directory of no known job"} {
+		if !exists(filepath.Join(scratch[id], "ro", "y")) {
+			t.Fatalf("the scratch of %s must be kept", what)
+		}
+	}
+}
+
 // stoppedJob files a one-agent job, stops it and waits until its branch is merged.
 func stoppedJob(e *env) string {
 	e.t.Helper()
