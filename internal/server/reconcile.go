@@ -501,7 +501,11 @@ func (s *Server) sweepScratch(ctx context.Context) {
 			continue
 		}
 		st := v.Issue.State
-		if st == ledger.StateDone || (st == ledger.StateFailed || st == ledger.StateCanceled) && v.Cleaned {
+		// A cleaned job whose teardown failed still records the panes, tab or worktrees it left,
+		// and clean keeps its scratch for the same reason, so the sweep does too.
+		is := v.Issue
+		left := len(is.Panes) > 0 || is.Tab != "" || len(is.Worktrees) > 0
+		if st == ledger.StateDone || (st == ledger.StateFailed || st == ledger.StateCanceled) && v.Cleaned && !left {
 			s.removeScratch(e.Name())
 		}
 	}

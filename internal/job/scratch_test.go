@@ -2,7 +2,9 @@ package job
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -110,5 +112,84 @@ func TestRemoveScratchRefusesAnIDThatIsNotOneJob(t *testing.T) {
 	}
 	if _, err := os.Stat(keep); err != nil {
 		t.Fatalf("another job's files must be kept: %v", err)
+	}
+}
+
+func TestDiskUsageCountsAHardLinkedFileOnce(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	deps := filepath.Join(dir, "target", "debug", "deps")
+	if err := os.MkdirAll(deps, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deps, "bin"), make([]byte, 1000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(deps, "bin"), filepath.Join(dir, "target", "debug", "bin")); err != nil {
+		t.Fatal(err)
+	}
+	if scratch, _, err := p.DiskUsage("j"); err != nil || scratch != 1000 {
+		t.Fatalf("scratch = %d, %v; want 1000", scratch, err)
+	}
+}
+
+func TestRemoveScratchOfAJobDirWithoutWritePermission(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	if err := os.MkdirAll(filepath.Join(dir, "target"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if err := p.RemoveScratch("j"); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("left: %v", entries)
+	}
+}
+
+func TestRemoveScratchKeepsLinkedWorktrees(t *testing.T) {
+	p := Paths{State: t.TempDir()}
+	dir := p.JobDir("j")
+	repo := t.TempDir()
+	wt := filepath.Join(dir, "nest", "wt")
+	for _, args := range [][]string{
+		{"init", "-q", repo},
+		{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"},
+		{"-C", repo, "worktree", "add", "-q", "-b", "b", wt},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wt, "work"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "nest", "junk")
+	if err := os.WriteFile(other, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "target"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RemoveScratch("j"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "work")); err != nil {
+		t.Fatalf("uncommitted work in a worktree must survive: %v", err)
+	}
+	for _, gone := range []string{other, filepath.Join(dir, "target")} {
+		if _, err := os.Stat(gone); err == nil {
+			t.Fatalf("%s must be removed", gone)
+		}
+	}
+	if out, err := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain").CombinedOutput(); err != nil || strings.Contains(string(out), "prunable") {
+		t.Fatalf("no stale registration: %v %s", err, out)
 	}
 }

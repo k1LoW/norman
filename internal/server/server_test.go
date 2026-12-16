@@ -3506,3 +3506,27 @@ export default function (w: Workflow) {
 		t.Fatalf("want a split to the right, got %v", e.fake.Calls)
 	}
 }
+
+func TestStartupSweepKeepsTheScratchOfACleanedJobWhoseTeardownFailed(t *testing.T) {
+	e := newEnv(t)
+	id := stoppedJob(e)
+	// Another job in the same workspace makes clean close the pane and tab one by one.
+	e.file("one", "")
+	e.passes(2)
+	scratch := e.writeScratch(id)
+	e.fake.CloseErr = errors.New("herdr is down")
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err == nil {
+		t.Fatal("clean must fail when the pane cannot be closed")
+	}
+	e.srv.sweepScratch(e.ctx)
+	if !exists(filepath.Join(scratch, "ro", "y")) {
+		t.Fatal("the sweep must keep the scratch while a pane of the job is still recorded")
+	}
+	e.fake.CloseErr = nil
+	if err := e.srv.Clean(e.ctx, id, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if exists(scratch) {
+		t.Fatal("scratch must go once the clean completes")
+	}
+}
