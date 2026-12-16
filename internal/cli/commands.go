@@ -104,7 +104,7 @@ func newCleanCmd() *cobra.Command {
 	var olderThan string
 	cmd := &cobra.Command{
 		Use:   "clean [<id>]",
-		Short: "Close a failed or canceled job's panes and tab and remove its worktrees",
+		Short: "Close a failed or canceled job's panes and tab and remove its worktrees and scratch files",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if (len(args) == 1) == (olderThan != "") {

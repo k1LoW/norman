@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/k1LoW/norman/internal/config"
+	"github.com/k1LoW/norman/internal/job"
 	"github.com/k1LoW/norman/internal/ledger"
 	"github.com/k1LoW/norman/internal/ops"
 	"github.com/spf13/cobra"
@@ -270,6 +271,8 @@ func newShowCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			paths := job.Paths{State: app.StateDir}
+			scratch, steps, duErr := paths.DiskUsage(id)
 			if asJSON {
 				type ev struct {
 					Type   string          `json:"type"`
@@ -281,9 +284,16 @@ func newShowCmd() *cobra.Command {
 					*ledger.Issue
 					Ref    string `json:"ref"`
 					Events []ev   `json:"events"`
+					JobDir string `json:"job_dir,omitempty"`
+					// Pointers, so that 0 bytes is shown for a directory that exists.
+					ScratchBytes *int64 `json:"scratch_bytes,omitempty"`
+					StepsBytes   *int64 `json:"steps_bytes,omitempty"`
 				}{Issue: is, Ref: ref, Events: []ev{}}
 				for _, e := range evs {
 					out.Events = append(out.Events, ev{e.Type, ledger.Timestamp(e.Time), e.SHA, e.Data})
+				}
+				if duErr == nil {
+					out.JobDir, out.ScratchBytes, out.StepsBytes = paths.JobDir(id), &scratch, &steps
 				}
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 			}
@@ -298,11 +308,27 @@ func newShowCmd() *cobra.Command {
 			for _, e := range evs {
 				fmt.Fprintf(w, "%s %-16s %s\n", ledger.Timestamp(e.Time), e.Type, string(e.Data))
 			}
+			if duErr == nil {
+				fmt.Fprintf(w, "\n# job directory\n%s (scratch %s, steps %s)\n", paths.JobDir(id), humanBytes(scratch), humanBytes(steps))
+			}
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "output JSON")
 	return cmd
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
 }
 
 func newTypesCmd() *cobra.Command {

@@ -464,7 +464,51 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 		return err
 	}
 	s.finalize(ctx, cur)
+	// The commit is skipped when a stop landed first, and that job can still be retried into its
+	// directory, so only a job recorded as done loses its scratch.
+	if cur.State == ledger.StateDone {
+		s.removeScratch(is.ID)
+	}
 	return nil
+}
+
+// removeScratch frees the disk a finished job's scratch files take. A failure is only logged,
+// because the job's record is already final and a leftover file costs nothing but disk.
+func (s *Server) removeScratch(id string) {
+	if err := s.Paths.RemoveScratch(id); err != nil {
+		s.logf(slog.LevelWarn, "remove job scratch", "job", ledger.ShortID(id), "err", err)
+	}
+}
+
+// sweepScratch runs once at start and removes the scratch left by jobs that ended before norman
+// removed it on done and on clean. Only a job known to be over is touched. A failed or
+// canceled job that is not cleaned can be retried into its directory, and a directory whose job
+// cannot be read is left alone, since nothing proves it is over.
+func (s *Server) sweepScratch(ctx context.Context) {
+	entries, err := os.ReadDir(filepath.Join(s.Paths.State, "jobs"))
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		if !e.IsDir() {
+			continue
+		}
+		v, err := job.Load(ctx, s.L, e.Name())
+		if err != nil {
+			continue
+		}
+		st := v.Issue.State
+		// A cleaned job whose teardown failed still records the panes, tab or worktrees it left,
+		// and clean keeps its scratch for the same reason, so the sweep does too.
+		is := v.Issue
+		left := len(is.Panes) > 0 || is.Tab != "" || len(is.Worktrees) > 0
+		if st == ledger.StateDone || (st == ledger.StateFailed || st == ledger.StateCanceled) && v.Cleaned && !left {
+			s.removeScratch(e.Name())
+		}
+	}
 }
 
 // teardown closes the panes and tab recorded on is, removes its worktrees and releases their
@@ -565,6 +609,7 @@ func (s *Server) Clean(ctx context.Context, id string, before time.Time) error {
 	err := ops.Clean(ctx, s.L, id, before, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
 	if err == nil {
 		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
+		s.removeScratch(id)
 	}
 	return err
 }

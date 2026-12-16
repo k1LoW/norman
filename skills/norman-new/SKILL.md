@@ -45,7 +45,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question. It replaces the question with a new one |
 | `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean` |
 | `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
-| `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
+| `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them, and remove the scratch files in its job directory. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
 | `norman approve <id>` | Move a proposed issue to queued |
 | `norman board` | Show the server's log, queue and running jobs |
 | `norman server status` | Tell whether the server runs, and the ledger it serves |
@@ -66,7 +66,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 
 **`norman ls --json`** is an array of `{id, short, state, workflow, subject, request}`.
 
-**`norman show <id> --json`** is the issue (`id`, `workflow`, `subject`, `params`, `state`, `sessions`, `panes`, `worktrees`, `body`) with `ref`, the ledger ref that holds it, and `events`, each `{type, time, commit, data}`.
+**`norman show <id> --json`** is the issue (`id`, `workflow`, `subject`, `params`, `state`, `sessions`, `panes`, `worktrees`, `body`) with `ref`, the ledger ref that holds it, and `events`, each `{type, time, commit, data}`. While the job directory exists, `job_dir` is its path, and `scratch_bytes` and `steps_bytes` are the sizes of its scratch files and of its `steps/`.
 
 - The body has a `## Decisions` section with what norman did and why a step failed, and `## Questions` and `## Answers` sections. Questions there number their options from 1 and mark the recommended one.
 - `issue.waiting` holds the questions in `data.questions`, each with `qid`, `question`, `options`, `recommended` and `reason`. `recommended` counts from 0 there, while `norman answer` counts from 1.
