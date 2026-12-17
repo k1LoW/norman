@@ -22,6 +22,7 @@ const (
 	EvIssueWaiting   = "issue.waiting"
 	EvIssueAnswered  = "issue.answered"
 	EvIssueAskedBack = "issue.asked_back"
+	EvIssueTold      = "issue.told"
 	EvIssueDone      = "issue.done"
 	EvIssueFailed    = "issue.failed"
 	EvIssueCanceled  = "issue.canceled"

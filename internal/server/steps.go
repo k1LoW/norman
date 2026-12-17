@@ -32,6 +32,8 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 		return true, s.finishStep(ctx, v, st, "succeeded", map[string]any{"id": st.Seq}, "", nil)
 	case job.KindWorktree:
 		return true, s.stepWorktree(ctx, v, st)
+	case job.KindMessages:
+		return true, s.finishStep(ctx, v, st, "succeeded", v.PendingMessages(), "", nil)
 	case job.KindAsk:
 		return s.stepAsk(ctx, v, st)
 	case job.KindPoll:
@@ -319,6 +321,8 @@ type CommandResult struct {
 	StderrTail string          `json:"stderr_tail"`
 	Dir        string          `json:"dir"`
 	Outputs    json.RawMessage `json:"outputs"`
+	// Messages is set on a poll that ended because messages were told to the job.
+	Messages []job.Message `json:"messages,omitempty"`
 }
 
 func tail(b []byte, n int) string {
@@ -353,6 +357,22 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 	_ = json.Unmarshal(st.Args, &a)
 	key := v.Issue.ID + "/" + strconv.Itoa(st.Seq)
 	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
+	// Any pending message wakes the poll, not only one told after it started, so that a message
+	// told while an earlier step ran is not left waiting for the poll to end on its own.
+	if ms := v.PendingMessages(); a.WakeOnMessage && len(ms) > 0 {
+		outputs := json.RawMessage("{}")
+		if st.HasPolled {
+			outputs = st.Polled
+		}
+		r := CommandResult{OK: true, Status: "succeeded", Dir: dir, Outputs: outputs, Messages: ms}
+		if err := writeJSON(filepath.Join(dir, "result.json"), r); err != nil {
+			return false, err
+		}
+		s.mu.Lock()
+		delete(s.pollLast, key)
+		s.mu.Unlock()
+		return true, s.finishStep(ctx, v, st, "succeeded", r, "", nil)
+	}
 	now := s.Now()
 	if now.Sub(st.Started) > s.timeout(a.Timeout, s.Cfg.Timeouts.Poll) {
 		r := CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}

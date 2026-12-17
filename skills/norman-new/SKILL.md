@@ -43,6 +43,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 | `norman wait [--json] [--known <id>] [--since <time>]` | Block until something needs a human or a job finishes |
 | `norman answer <id> <qid> <answer>` | Answer an open question with an option number (from 1) or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question. It replaces the question with a new one |
+| `norman tell <id> <message>` | Tell a running job something new, such as an afterthought for its PR. What the job does with it is up to its workflow |
 | `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean` |
 | `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
 | `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them, and remove the scratch files in its job directory. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
@@ -66,12 +67,12 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 
 **`norman ls --json`** is an array of `{id, short, state, workflow, subject, request}`.
 
-**`norman show <id> --json`** is the issue (`id`, `workflow`, `subject`, `params`, `state`, `sessions`, `panes`, `worktrees`, `body`) with `ref`, the ledger ref that holds it, and `events`, each `{type, time, commit, data}`. While the job directory exists, `job_dir` is its path, and `scratch_bytes` and `steps_bytes` are the sizes of its scratch files and of its `steps/`.
+**`norman show <id> --json`** is the issue (`id`, `workflow`, `subject`, `params`, `state`, `sessions`, `panes`, `worktrees`, `body`) with `ref`, the ledger ref that holds it, and `events`, each `{type, time, commit, data}`. While the job directory exists, `job_dir` is its path, and `scratch_bytes` and `steps_bytes` are the sizes of its scratch files and of its `steps/`. `pending_messages` lists the messages told with `norman tell` that the workflow has not received yet, each `{id, text}`.
 
 - The body has a `## Decisions` section with what norman did and why a step failed, and `## Questions` and `## Answers` sections. Questions there number their options from 1 and mark the recommended one.
 - `issue.waiting` holds the questions in `data.questions`, each with `qid`, `question`, `options`, `recommended` and `reason`. `recommended` counts from 0 there, while `norman answer` counts from 1.
 - `step.started` has the step's `seq`, `kind` and `session`. `step.finished` has its `status` and, in `result`, its `summary`, `outputs` and `dir`.
-- Other events are `issue.created`, `issue.started`, `issue.answered`, `issue.asked_back`, `issue.failed`, `issue.canceled`, `issue.retried`, `issue.done`, `step.delivered` and `step.polled`.
+- Other events are `issue.created`, `issue.started`, `issue.answered`, `issue.asked_back`, `issue.told`, `issue.failed`, `issue.canceled`, `issue.retried`, `issue.done`, `step.delivered` and `step.polled`.
 
 **Step files.** A finished step's `result.json` and the files its worker wrote are in the ledger at `jobs/<id>/steps/<seq>/` on `ref`, without logs. Read them with `git --git-dir "$LEDGER" show <ref>:jobs/<id>/steps/<seq>/result.json`. While the step runs they are in its `dir` on disk. A worker's transcript is `projects/*/<session>.jsonl` in Claude Code's config directory, `$CLAUDE_CONFIG_DIR` when it is set and `~/.claude` otherwise, with the session from `step.started`. If it is not found there, say so rather than guess.
 

@@ -216,6 +216,38 @@ func AskBack(ctx context.Context, l *ledger.Ledger, id, qid, text string) error 
 	return err
 }
 
+// Tell records a message for a running job. The workflow receives it with w.messages(), or from a
+// poll that wakes on messages; it returns the message's ID.
+func Tell(ctx context.Context, l *ledger.Ledger, id, text string) (string, error) {
+	if strings.TrimSpace(text) == "" {
+		return "", errors.New("the message is empty")
+	}
+	ref := ledger.JobRef(id)
+	// A message committed on main before the job branch exists could miss the branch, so a
+	// queued job is refused rather than told.
+	if sha, _ := l.Repo.Resolve(ctx, ref); sha == "" {
+		return "", fmt.Errorf("issue %s has no running job", id)
+	}
+	var mid string
+	_, err := l.Commit(ctx, ref, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+		is, err := tx.Issue(id)
+		if err != nil {
+			return err
+		}
+		if !ledger.Active(is.State) {
+			return fmt.Errorf("issue %s is %s", id, is.State)
+		}
+		ev, err := ledger.NewEvent(ledger.EvIssueTold, id, is.Subject, job.ToldData{Text: text})
+		if err != nil {
+			return err
+		}
+		mid = ev.ID
+		tx.SetEvent(ev)
+		return nil
+	})
+	return mid, err
+}
+
 // Stop cancels an issue. A running job is canceled on its branch; the server then interrupts the
 // agent or command and merges the branch. Other states are canceled on main.
 func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {

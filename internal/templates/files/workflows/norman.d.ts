@@ -1,4 +1,4 @@
-// norman-sdk-version: 4
+// norman-sdk-version: 5
 // Type definitions for the norman workflow SDK. Placed by `norman init` / `norman types`.
 // Do not edit: `norman types` overwrites this file.
 
@@ -33,6 +33,12 @@ export interface AgentResult<T> {
   outputs: T;
 }
 
+/** A message told to the job with `norman tell`. */
+export interface Message {
+  readonly id: string;
+  readonly text: string;
+}
+
 export interface CommandResult<T = unknown> {
   ok: boolean;
   status: "succeeded" | "failed";
@@ -42,6 +48,11 @@ export interface CommandResult<T = unknown> {
   dir: string;
   /** stdout parsed as JSON, or {} when stdout is not JSON. */
   outputs: T;
+  /**
+   * Set on a poll with wakeOnMessage that ended because messages were told to the job, which it
+   * received. outputs is then the last check's, and until did not return true.
+   */
+  messages?: Message[];
 }
 
 export interface WorktreeResult {
@@ -83,6 +94,8 @@ export interface PollOptions<T> {
   label?: string;
   state?: "external";
   cwd?: string;
+  /** End the poll as soon as a message told to the job waits to be received, and receive it. */
+  wakeOnMessage?: boolean;
 }
 
 export interface Workflow {
@@ -90,6 +103,8 @@ export interface Workflow {
   command<T = unknown>(argv: string[], opts?: CommandOptions): CommandResult<T>;
   poll<T = any>(argv: string[], opts: PollOptions<T>): CommandResult<T>;
   ask(question: string, options?: string[]): string;
+  /** The messages told to the job that the workflow has not received yet, oldest first. */
+  messages(): Message[];
   worktree(opts: { branch: string; repo?: string; existing?: boolean }): WorktreeResult;
   session(): Session;
   /**

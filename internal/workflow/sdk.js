@@ -113,6 +113,9 @@
           label: str(opts.label, "label"),
           state: str(opts.state, "state"),
           cwd: str(opts.cwd, "cwd"),
+          // Left out when unset, so that the args hash of polls recorded before the option existed
+          // still matches.
+          wakeOnMessage: opts.wakeOnMessage ? true : undefined,
         };
         var until = opts.until;
         var r = call("poll", args, function (outputsJSON) {
@@ -124,6 +127,9 @@
       ask: function (question, options) {
         if (typeof question !== "string") throw new TypeError("ask: question must be a string");
         return call("ask", { question: question, options: (options || []).map(String) });
+      },
+      messages: function () {
+        return call("messages", {});
       },
       worktree: function (opts) {
         if (!opts || typeof opts.branch !== "string") throw new TypeError("worktree: branch is required");

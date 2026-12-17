@@ -5,7 +5,7 @@
   "required": ["seq", "kind", "args_hash", "site", "attempt"],
   "properties": {
     "seq": {"type": "integer", "minimum": 0},
-    "kind": {"enum": ["agent", "command", "poll", "ask", "session", "worktree"]},
+    "kind": {"enum": ["agent", "command", "poll", "ask", "session", "worktree", "messages"]},
     "args_hash": {"type": "string"},
     "site": {"type": "string"},
     "attempt": {"type": "string"},

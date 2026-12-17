@@ -88,6 +88,17 @@ func newAskbackCmd() *cobra.Command {
 	})
 }
 
+func newTellCmd() *cobra.Command {
+	return writeCmd("tell <id> <message>", "Tell a running job something new; its workflow receives it with w.messages()", 2, func(ctx context.Context, app *App, id string, args []string, cmd *cobra.Command) error {
+		mid, err := ops.Tell(ctx, app.Ledger, id, strings.Join(args, " "))
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", ledger.ShortID(id), mid)
+		return nil
+	})
+}
+
 func newStopCmd() *cobra.Command {
 	return writeCmd("stop <id>", "Cancel an issue (panes and worktrees are kept)", 1, func(ctx context.Context, app *App, id string, args []string, cmd *cobra.Command) error {
 		return ops.Stop(ctx, app.Ledger, id, "norman stop")

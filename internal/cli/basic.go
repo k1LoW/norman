@@ -273,6 +273,7 @@ func newShowCmd() *cobra.Command {
 			}
 			paths := job.Paths{State: app.StateDir}
 			scratch, steps, duErr := paths.DiskUsage(id)
+			pending := job.Build(is, ref, "", evs).PendingMessages()
 			if asJSON {
 				type ev struct {
 					Type   string          `json:"type"`
@@ -284,11 +285,13 @@ func newShowCmd() *cobra.Command {
 					*ledger.Issue
 					Ref    string `json:"ref"`
 					Events []ev   `json:"events"`
-					JobDir string `json:"job_dir,omitempty"`
+					// Messages told to the job that its workflow has not received.
+					PendingMessages []job.Message `json:"pending_messages"`
+					JobDir          string        `json:"job_dir,omitempty"`
 					// Pointers, so that 0 bytes is shown for a directory that exists.
 					ScratchBytes *int64 `json:"scratch_bytes,omitempty"`
 					StepsBytes   *int64 `json:"steps_bytes,omitempty"`
-				}{Issue: is, Ref: ref, Events: []ev{}}
+				}{Issue: is, Ref: ref, Events: []ev{}, PendingMessages: pending}
 				for _, e := range evs {
 					out.Events = append(out.Events, ev{e.Type, ledger.Timestamp(e.Time), e.SHA, e.Data})
 				}
@@ -307,6 +310,12 @@ func newShowCmd() *cobra.Command {
 			fmt.Fprintln(w, "\n# events")
 			for _, e := range evs {
 				fmt.Fprintf(w, "%s %-16s %s\n", ledger.Timestamp(e.Time), e.Type, string(e.Data))
+			}
+			if len(pending) > 0 {
+				fmt.Fprintln(w, "\n# messages not received yet")
+				for _, m := range pending {
+					fmt.Fprintf(w, "%s %s\n", m.ID, m.Text)
+				}
 			}
 			if duErr == nil {
 				fmt.Fprintf(w, "\n# job directory\n%s (scratch %s, steps %s)\n", paths.JobDir(id), humanBytes(scratch), humanBytes(steps))
