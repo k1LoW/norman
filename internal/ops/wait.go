@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -119,7 +120,7 @@ func viewItems(v *job.View) []WaitItem {
 		}
 		it := base
 		it.ID, it.Kind = is.ID, is.State
-		if ev := enteringEvent(v); ev != "" {
+		if ev := EnteringEvent(v); ev != "" {
 			it.ID = is.ID + "@" + ev
 		}
 		return []WaitItem{it}
@@ -127,9 +128,11 @@ func viewItems(v *job.View) []WaitItem {
 	return nil
 }
 
-// enteringEvent returns the id of the event that put the job in its current failed or external
-// state, the last issue.failed or the step.started of the poll step in flight.
-func enteringEvent(v *job.View) string {
+// EnteringEvent returns the id of the event that put the job in its current failed or external
+// state, the last issue.failed or the step.started of the poll step in flight. A poll that
+// started after an external poll was woken by a message belongs to the same wait, since telling
+// the job something needs no human, so it keeps the id of the poll that began the wait.
+func EnteringEvent(v *job.View) string {
 	switch v.Issue.State {
 	case ledger.StateFailed:
 		for _, e := range slices.Backward(v.Events) {
@@ -138,9 +141,32 @@ func enteringEvent(v *job.View) string {
 			}
 		}
 	case ledger.StateExternal:
-		if st := v.InFlight(); st != nil && st.StartedIdx < len(v.Events) {
-			return v.Events[st.StartedIdx].ID
+		st := v.InFlight()
+		if st == nil || st.StartedIdx >= len(v.Events) {
+			return ""
 		}
+		id := v.Events[st.StartedIdx].ID
+		// A retry runs the workflow from its history again, so a wait begun before it is over.
+		retried := -1
+		for i, e := range v.Events {
+			if e.Type == ledger.EvIssueRetried {
+				retried = i
+			}
+		}
+		for i := len(v.Steps) - 2; i >= 0; i-- {
+			p := v.Steps[i]
+			if p.Kind != job.KindPoll {
+				continue
+			}
+			var a job.CommandArgs
+			_ = json.Unmarshal(p.Args, &a)
+			// A question asked after the poll started needed the human, so the wait it began is over.
+			if a.State != ledger.StateExternal || !p.WokenByMessage() || p.StartedIdx >= len(v.Events) || v.LastWaitingIdx > p.StartedIdx || retried > p.StartedIdx {
+				break
+			}
+			id = v.Events[p.StartedIdx].ID
+		}
+		return id
 	}
 	return ""
 }

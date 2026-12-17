@@ -123,7 +123,7 @@ func NewRoot() *cobra.Command {
 	root.AddCommand(
 		newInitCmd(), newNewCmd(), newEmitCmd(), newLsCmd(), newShowCmd(),
 		newHookCmd(), newTypesCmd(), newApproveCmd(),
-		newAnswerCmd(), newAskbackCmd(), newStopCmd(), newRetryCmd(), newCleanCmd(),
+		newAnswerCmd(), newAskbackCmd(), newTellCmd(), newStopCmd(), newRetryCmd(), newCleanCmd(),
 		newWaitCmd(), newBoardCmd(), newServerCmd(), newMirrorCmd(),
 	)
 	return root

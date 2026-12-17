@@ -25,6 +25,7 @@ const (
 	KindAsk      = "ask"
 	KindSession  = "session"
 	KindWorktree = "worktree"
+	KindMessages = "messages"
 )
 
 // Delivery kinds recorded in step.delivered.
@@ -103,6 +104,32 @@ type AskedBackData struct {
 	Text string `json:"text"`
 }
 
+// ToldData is the data of issue.told.
+type ToldData struct {
+	Text string `json:"text"`
+}
+
+// Message is one message told to a job, as the workflow receives it. ID is the issue.told
+// event's ID.
+type Message struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// MessagesResult is the part of a poll result that carries the messages it received.
+type MessagesResult struct {
+	Messages []Message `json:"messages,omitempty"`
+	// Woken is set on a poll that a message ended before until returned true. A poll can also
+	// receive messages on the check that ended it, which is not a wake.
+	Woken bool `json:"woken,omitempty"`
+}
+
+// MState tracks one message.
+type MState struct {
+	Message
+	Received bool
+}
+
 type Delivery struct {
 	DeliveredData
 	Time time.Time
@@ -160,6 +187,8 @@ type View struct {
 	Steps  []*Step
 	// Questions in the order they were asked.
 	Questions []*QState
+	// Messages in the order they were told.
+	Messages []*MState
 
 	StartedAt      time.Time // last issue.started
 	RetriedAt      time.Time
@@ -263,6 +292,11 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				}
 				v.lastAskedBack, v.lastAskedBackIdx = e.Time, i
 			}
+		case ledger.EvIssueTold:
+			var d ToldData
+			if e.Decode(&d) == nil {
+				v.Messages = append(v.Messages, &MState{ID: e.ID, Text: d.Text})
+			}
 		case ledger.EvIssueFailed:
 			var d FailedData
 			thrown = e.Decode(&d) == nil && d.Thrown
@@ -308,7 +342,59 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 		}
 		v.Steps = append(v.Steps, steps[s])
 	}
+	// Received is decided by the step results that replay will return, not by event order, so
+	// that a message told while its receiving step was being finished stays pending, and a
+	// retry that runs that step again delivers it again.
+	received := map[string]bool{}
+	for _, s := range v.Steps {
+		for _, m := range s.ReceivedMessages() {
+			received[m.ID] = true
+		}
+	}
+	for _, m := range v.Messages {
+		m.Received = received[m.ID]
+	}
 	return v
+}
+
+// ReceivedMessages returns the messages the step's result handed to the workflow.
+func (s *Step) ReceivedMessages() []Message {
+	if s.Finished == nil || len(s.Finished.Result) == 0 {
+		return nil
+	}
+	switch s.Kind {
+	case KindMessages:
+		var ms []Message
+		_ = json.Unmarshal(s.Finished.Result, &ms)
+		return ms
+	case KindPoll:
+		var r MessagesResult
+		_ = json.Unmarshal(s.Finished.Result, &r)
+		return r.Messages
+	}
+	return nil
+}
+
+// WokenByMessage reports whether a message ended the poll step before until returned true.
+func (s *Step) WokenByMessage() bool {
+	if s.Kind != KindPoll || s.Finished == nil || len(s.Finished.Result) == 0 {
+		return false
+	}
+	var r MessagesResult
+	_ = json.Unmarshal(s.Finished.Result, &r)
+	return r.Woken
+}
+
+// PendingMessages returns the messages told to the job that the workflow has not received, oldest
+// first. It is never nil, so that it encodes as an empty list.
+func (v *View) PendingMessages() []Message {
+	out := []Message{}
+	for _, m := range v.Messages {
+		if !m.Received {
+			out = append(out, m.Message)
+		}
+	}
+	return out
 }
 
 // rewindFrom returns the seq a retry runs again from, or -1 when every finished step stays.
@@ -633,6 +719,8 @@ type CommandArgs struct {
 	AllowFailure bool     `json:"allowFailure,omitempty"`
 	Every        string   `json:"every,omitempty"`
 	State        string   `json:"state,omitempty"`
+	// WakeOnMessage ends a poll early when a message waits to be received.
+	WakeOnMessage bool `json:"wakeOnMessage,omitempty"`
 }
 
 type AskArgs struct {

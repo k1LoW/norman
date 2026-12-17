@@ -30,8 +30,9 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 |---|---|
 | `w.agent({ prompt, outputs?, session?, label?, timeout?, cwd?, addDirs?, model?, allowFailure? })` | Runs claude in a Herdr pane with the prompt and returns `{ ok, status, summary, dir, outputs }` |
 | `w.command(argv, { label?, timeout?, cwd?, allowFailure? })` | Runs a command without an LLM. `outputs` is stdout parsed as JSON |
-| `w.poll(argv, { every, timeout, until, label?, state?, cwd? })` | Runs the command every `every` until `until(outputs)` returns true |
+| `w.poll(argv, { every, timeout, until, label?, state?, cwd?, wakeOnMessage? })` | Runs the command every `every` until `until(outputs)` returns true. With `wakeOnMessage`, it also ends as soon as a message from `norman tell` waits, and returns it in `messages` |
 | `w.ask(question, options?)` | Asks a human and returns the answer |
+| `w.messages()` | Returns the messages told to the job with `norman tell` that it has not received yet, each `{ id, text }` |
 | `w.worktree({ branch, repo?, existing? })` | Makes a worktree of the repo (found with ghq) and returns `{ repo, branch, path, claimed }` |
 | `w.session()` | A value that lets several `w.agent()` calls share one claude conversation |
 | `fail(reason)` | Fails the job. It cannot be caught |

@@ -32,6 +32,8 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 		return true, s.finishStep(ctx, v, st, "succeeded", map[string]any{"id": st.Seq}, "", nil)
 	case job.KindWorktree:
 		return true, s.stepWorktree(ctx, v, st)
+	case job.KindMessages:
+		return true, s.finishStep(ctx, v, st, "succeeded", v.PendingMessages(), "", nil)
 	case job.KindAsk:
 		return s.stepAsk(ctx, v, st)
 	case job.KindPoll:
@@ -319,6 +321,10 @@ type CommandResult struct {
 	StderrTail string          `json:"stderr_tail"`
 	Dir        string          `json:"dir"`
 	Outputs    json.RawMessage `json:"outputs"`
+	// Messages is set on a poll that ended because messages were told to the job.
+	Messages []job.Message `json:"messages,omitempty"`
+	// Woken is set when a message ended the poll before until returned true.
+	Woken bool `json:"woken,omitempty"`
 }
 
 func tail(b []byte, n int) string {
@@ -351,8 +357,15 @@ func writeJSON(path string, v any) error {
 func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
 	var a job.CommandArgs
 	_ = json.Unmarshal(st.Args, &a)
-	key := v.Issue.ID + "/" + strconv.Itoa(st.Seq)
+	// Keyed by attempt, so that a poll run again after a retry checks at once instead of waiting
+	// out the interval of the run it replaces.
+	key := v.Issue.ID + "/" + strconv.Itoa(st.Seq) + "/" + st.Attempt
 	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
+	// A message wakes the poll only once a check has produced outputs, so that a woken poll never
+	// hands the workflow outputs that no check made. Until then the first check runs as usual.
+	if ms := v.PendingMessages(); a.WakeOnMessage && st.HasPolled && len(ms) > 0 {
+		return true, s.finishPollWithMessages(ctx, v, st, key, dir, st.Polled, ms)
+	}
 	now := s.Now()
 	if now.Sub(st.Started) > s.timeout(a.Timeout, s.Cfg.Timeouts.Poll) {
 		r := CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
@@ -402,6 +415,17 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 	}
 	if *out.Next.Until {
 		r := CommandResult{OK: true, Status: "succeeded", ExitCode: 0, StdoutTail: tail(stdout.Bytes(), 4000), StderrTail: tail(stderr.Bytes(), 4000), Dir: dir, Outputs: outputs}
+		if a.WakeOnMessage {
+			// A message told while the check ran would otherwise be accepted and never delivered.
+			// A failed read leaves the step in flight so that the next pass retries the delivery.
+			fresh, err := job.Load(ctx, s.L, v.Issue.ID)
+			if err != nil {
+				return false, err
+			}
+			if ms := fresh.PendingMessages(); len(ms) > 0 {
+				r.Messages = ms
+			}
+		}
 		if err := writeJSON(filepath.Join(dir, "result.json"), r); err != nil {
 			return false, err
 		}
@@ -416,6 +440,18 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 		return false, err
 	}
 	return false, nil
+}
+
+// finishPollWithMessages ends a poll that was woken by messages. outputs is the last check's.
+func (s *Server) finishPollWithMessages(ctx context.Context, v *job.View, st *job.Step, key, dir string, outputs json.RawMessage, ms []job.Message) error {
+	r := CommandResult{OK: true, Status: "succeeded", Dir: dir, Outputs: outputs, Messages: ms, Woken: true}
+	if err := writeJSON(filepath.Join(dir, "result.json"), r); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	delete(s.pollLast, key)
+	s.mu.Unlock()
+	return s.finishStep(ctx, v, st, "succeeded", r, "", nil)
 }
 
 func jsonEqual(a, b json.RawMessage) bool {

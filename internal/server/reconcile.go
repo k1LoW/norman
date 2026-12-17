@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -117,9 +118,13 @@ func (s *Server) notifyState(ctx context.Context, id string) {
 	if err != nil {
 		return
 	}
+	// issue.told does not move the job, so a tell must not make an old state look newly entered.
 	last := time.Time{}
-	if n := len(v.Events); n > 0 {
-		last = v.Events[n-1].Time
+	for _, e := range slices.Backward(v.Events) {
+		if e.Type != ledger.EvIssueTold {
+			last = e.Time
+			break
+		}
 	}
 	if last.Before(s.started.Add(-time.Second)) {
 		return // entered before this server started; already notified then
@@ -137,7 +142,7 @@ func (s *Server) notifyState(ctx context.Context, id string) {
 	case ledger.StateFailed:
 		s.notifyOnce(ctx, "f:"+id+":"+last.String(), "norman "+short+" failed", v.Issue.Workflow+" "+v.Issue.Subject)
 	case ledger.StateExternal:
-		s.notifyOnce(ctx, "r:"+id+":"+v.LastWaiting.String()+fmt.Sprint(len(v.Steps)), "norman "+short+" external", externalBody(v))
+		s.notifyOnce(ctx, "r:"+id+":"+v.LastWaiting.String()+ops.EnteringEvent(v), "norman "+short+" external", externalBody(v))
 	}
 }
 
