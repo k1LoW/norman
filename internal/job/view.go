@@ -119,6 +119,9 @@ type Message struct {
 // MessagesResult is the part of a poll result that carries the messages it received.
 type MessagesResult struct {
 	Messages []Message `json:"messages,omitempty"`
+	// Woken is set on a poll that a message ended before until returned true. A poll can also
+	// receive messages on the check that ended it, which is not a wake.
+	Woken bool `json:"woken,omitempty"`
 }
 
 // MState tracks one message.
@@ -370,6 +373,16 @@ func (s *Step) ReceivedMessages() []Message {
 		return r.Messages
 	}
 	return nil
+}
+
+// WokenByMessage reports whether a message ended the poll step before until returned true.
+func (s *Step) WokenByMessage() bool {
+	if s.Kind != KindPoll || s.Finished == nil || len(s.Finished.Result) == 0 {
+		return false
+	}
+	var r MessagesResult
+	_ = json.Unmarshal(s.Finished.Result, &r)
+	return r.Woken
 }
 
 // PendingMessages returns the messages told to the job that the workflow has not received, oldest

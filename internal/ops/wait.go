@@ -153,7 +153,8 @@ func EnteringEvent(v *job.View) string {
 			}
 			var a job.CommandArgs
 			_ = json.Unmarshal(p.Args, &a)
-			if a.State != ledger.StateExternal || len(p.ReceivedMessages()) == 0 || p.StartedIdx >= len(v.Events) {
+			// A question asked after the poll started needed the human, so the wait it began is over.
+			if a.State != ledger.StateExternal || !p.WokenByMessage() || p.StartedIdx >= len(v.Events) || v.LastWaitingIdx > p.StartedIdx {
 				break
 			}
 			id = v.Events[p.StartedIdx].ID

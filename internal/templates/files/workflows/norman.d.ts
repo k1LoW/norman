@@ -54,6 +54,8 @@ export interface CommandResult<T = unknown> {
    * one that ended the poll, and has not returned true if a message woke it.
    */
   messages?: Message[];
+  /** True when a message ended the poll before until returned true. */
+  woken?: boolean;
 }
 
 export interface WorktreeResult {
