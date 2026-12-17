@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.6.0](https://github.com/k1LoW/norman/compare/v0.5.1...v0.6.0) - 2026-12-17
+
+### New Features 🎉
+- feat: let a running job be told something new with norman tell by @k1LoW in https://github.com/k1LoW/norman/pull/37
+
 ## [v0.5.1](https://github.com/k1LoW/norman/compare/v0.5.0...v0.5.1) - 2026-12-16
 
 ### Dependency Updates ⬆️
