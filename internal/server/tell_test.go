@@ -212,3 +212,51 @@ export default function (w: Workflow) {
 		t.Fatal("a done job must be refused")
 	}
 }
+
+func TestWokenPollReturnsTheOutputsOfACheck(t *testing.T) {
+	e := newEnv(t)
+	dir := t.TempDir()
+	marker, log := filepath.Join(dir, "state"), filepath.Join(dir, "log")
+	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o600)
+	e.push(map[string]string{"workflows/p/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.ask("go?", ["yes"]);
+  const r = w.poll(["cat", String(w.params.f)], { every: "1m", timeout: "1h", state: "external", wakeOnMessage: true, until: (o: { state: string }) => o.state === "MERGED" });
+  w.command(["sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", JSON.stringify({ outputs: r.outputs, n: (r.messages || []).length }), String(w.params.log)]);
+}`})
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "p", Params: map[string]any{"f": marker, "log": log}, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	if _, err := ops.Tell(e.ctx, e.l, is.ID, "m1"); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := job.Load(e.ctx, e.l, is.ID)
+	if _, err := ops.Answer(e.ctx, e.l, is.ID, v.OpenQuestions()[0].QID, "yes"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(5)
+	if got := readLog(t, log); got != `{"outputs":{"state":"OPEN"},"n":1}` {
+		e.dump(is.ID)
+		t.Fatalf("a poll woken before its first check must wait for that check: %q", got)
+	}
+}
+
+func TestTellDoesNotNotifyTheHumanAgain(t *testing.T) {
+	e := newEnv(t)
+	id, _, log := e.tellJob(map[string]any{})
+	e.passes(2)
+	notices := len(e.fake.Notices)
+	if _, err := ops.Tell(e.ctx, e.l, id, "rename that flag"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	if got := readLog(t, log); got != "rename that flag\n" {
+		t.Fatalf("not received: %q", got)
+	}
+	if got := e.fake.Notices[notices:]; len(got) != 0 {
+		t.Fatalf("a message needs no human, got notices %q", got)
+	}
+}

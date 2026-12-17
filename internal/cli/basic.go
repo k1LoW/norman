@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -314,7 +315,8 @@ func newShowCmd() *cobra.Command {
 			if len(pending) > 0 {
 				fmt.Fprintln(w, "\n# messages not received yet")
 				for _, m := range pending {
-					fmt.Fprintf(w, "%s %s\n", m.ID, m.Text)
+					// Quoted, so that a multi-line message stays on one row like in the events above.
+					fmt.Fprintf(w, "%s %s\n", m.ID, strconv.Quote(m.Text))
 				}
 			}
 			if duErr == nil {

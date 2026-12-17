@@ -49,8 +49,9 @@ export interface CommandResult<T = unknown> {
   /** stdout parsed as JSON, or {} when stdout is not JSON. */
   outputs: T;
   /**
-   * Set on a poll with wakeOnMessage that ended because messages were told to the job, which it
-   * received. outputs is then the last check's, and until did not return true.
+   * Set on a poll with wakeOnMessage that received messages told to the job. outputs is the last
+   * check's, which always ran before the poll ended. until returned true if that check was the
+   * one that ended the poll, and has not returned true if a message woke it.
    */
   messages?: Message[];
 }
