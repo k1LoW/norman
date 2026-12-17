@@ -146,6 +146,13 @@ func EnteringEvent(v *job.View) string {
 			return ""
 		}
 		id := v.Events[st.StartedIdx].ID
+		// A retry runs the workflow from its history again, so a wait begun before it is over.
+		retried := -1
+		for i, e := range v.Events {
+			if e.Type == ledger.EvIssueRetried {
+				retried = i
+			}
+		}
 		for i := len(v.Steps) - 2; i >= 0; i-- {
 			p := v.Steps[i]
 			if p.Kind != job.KindPoll {
@@ -154,7 +161,7 @@ func EnteringEvent(v *job.View) string {
 			var a job.CommandArgs
 			_ = json.Unmarshal(p.Args, &a)
 			// A question asked after the poll started needed the human, so the wait it began is over.
-			if a.State != ledger.StateExternal || !p.WokenByMessage() || p.StartedIdx >= len(v.Events) || v.LastWaitingIdx > p.StartedIdx {
+			if a.State != ledger.StateExternal || !p.WokenByMessage() || p.StartedIdx >= len(v.Events) || v.LastWaitingIdx > p.StartedIdx || retried > p.StartedIdx {
 				break
 			}
 			id = v.Events[p.StartedIdx].ID
