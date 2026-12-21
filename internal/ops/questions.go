@@ -256,6 +256,13 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 	} else if node != "" {
 		return fmt.Errorf("issue %s runs on node %s; stop it there", id, node)
 	}
+	// The server starts no job while this is held, so the job branch read here is still the one
+	// the cancel goes to when it is committed.
+	unlock, err := l.LockStart()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	ref, _, err := l.Head(ctx, id)
 	if err != nil {
 		return err
@@ -266,7 +273,8 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 		// Another node may claim and start the issue before this cancel reaches the mirror, so the
 		// cancel is made under the job claim. The server releases it once main on the mirror has
 		// the cancel. A stop that fails gives back a claim it took, or this node would hold an
-		// issue it may not run, or start the job the stop was meant to prevent.
+		// issue it may not run. No job runs on that claim, since the server starts none while
+		// this holds the start lock, and none on a claim it did not take itself.
 		held, _, _ := l.ClaimOwner(ctx, ledger.JobClaimRef(id))
 		ok, err := l.ClaimShared(ctx, []string{ledger.JobClaimRef(id)}, id)
 		if err != nil {
@@ -282,6 +290,11 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 					_ = l.ReleaseOwned(ctx, ledger.JobClaimRef(id), id)
 				}
 			}()
+		}
+		// The claim may have been free only because another node ran or canceled the issue and
+		// released it, so main on the mirror is read again now that the claim is ours.
+		if err := l.FetchMirror(ctx); err != nil {
+			return err
 		}
 		if err := catchUp(ctx, l); err != nil {
 			return err

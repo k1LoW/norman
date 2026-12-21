@@ -70,6 +70,9 @@ type Ledger struct {
 	claimMu sync.Mutex
 	// fetchMu keeps the fetches of one process from writing the same tracking refs at once.
 	fetchMu sync.Mutex
+	// startMu, with the lock file of LockStart, keeps a job from starting while a stop decides
+	// where to cancel its issue and commits the cancel.
+	startMu sync.Mutex
 }
 
 var ErrNotLedger = errors.New("not a norman ledger") //nostyle:repetition
@@ -564,6 +567,39 @@ func (l *Ledger) MergeJob(ctx context.Context, id string) error {
 		return nil
 	}
 	return fmt.Errorf("gave up merging jobs/%s", id)
+}
+
+// LockStart is held by a stop from reading the issue's job branch until its cancel is committed,
+// and by the server while it starts a job. A stop that read no job branch would otherwise cancel
+// on main while the job starts, and the job branch could never merge.
+func (l *Ledger) LockStart() (func(), error) {
+	l.startMu.Lock()
+	unlock, err := lockFile(filepath.Join(l.Path, "norman-start.lock"))
+	if err != nil {
+		l.startMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		l.startMu.Unlock()
+	}, nil
+}
+
+// TryLockStart is LockStart that returns ok false at once when the lock is held, so that a pass
+// never waits on a stop that is talking to the mirror.
+func (l *Ledger) TryLockStart() (unlock func(), ok bool, err error) {
+	if !l.startMu.TryLock() {
+		return nil, false, nil
+	}
+	unlockFile, ok, err := tryLockFile(filepath.Join(l.Path, "norman-start.lock"))
+	if err != nil || !ok {
+		l.startMu.Unlock()
+		return nil, false, err
+	}
+	return func() {
+		unlockFile()
+		l.startMu.Unlock()
+	}, true, nil
 }
 
 func (l *Ledger) write(ctx context.Context, tx *Tx) (string, error) {

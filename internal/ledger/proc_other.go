@@ -21,3 +21,5 @@ func executable(path string) bool {
 // lockFile takes no lock where flock is not available; the claim changes of one process still
 // take turns on claimMu.
 func lockFile(string) (func(), error) { return func() {}, nil }
+
+func tryLockFile(string) (func(), bool, error) { return func() {}, true, nil }

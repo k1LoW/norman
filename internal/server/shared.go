@@ -26,6 +26,9 @@ type sharedState struct {
 	beat     time.Time
 	claiming string // the issue whose claims are being taken
 	claimErr time.Time
+	// own holds the issues whose job claim claimShared took and stillQueued checked, which are
+	// the only claims startJob starts a job on.
+	own map[string]bool
 }
 
 // syncShared brings main together with the mirror's, and then releases the claims that are no
@@ -153,19 +156,24 @@ func (s *Server) claimShared(ctx context.Context, is *ledger.Issue) {
 		}
 		queued, err := s.stillQueued(ctx, is.ID)
 		if err == nil && queued {
-			// startJob waits for main here to have the mirror's main, so sync now.
 			s.mu.Lock()
+			if s.shared.own == nil {
+				s.shared.own = map[string]bool{}
+			}
+			s.shared.own[is.ID] = true
+			// startJob waits for main here to have the mirror's main, so sync now.
 			s.shared.synced = ""
 			s.shared.last = time.Time{}
 			s.mu.Unlock()
 			return
 		}
-		for _, ref := range refs {
-			_ = s.L.ReleaseOwned(ctx, ref, is.ID)
-		}
+		// The claim is not given back here. The issue ended elsewhere or was stopped here, and
+		// ReleaseFinishedClaims releases the claim once main on the mirror has that end. Given back
+		// now, it could be swept off the mirror before a stop's cancel reaches it, and another node
+		// could act on the issue as still queued.
 		if err != nil {
 			failed = true
-			s.logf(slog.LevelWarn, "checking a claimed issue on the mirror failed; released", "job", ledger.ShortID(is.ID), "err", err)
+			s.logf(slog.LevelWarn, "checking a claimed issue on the mirror failed; retrying", "job", ledger.ShortID(is.ID), "err", err)
 		}
 	}()
 }

@@ -160,18 +160,30 @@ func firstLine(s string) string {
 // startJob takes the subject claim, cuts jobs/<id> from main and records issue.started with the
 // main commit as workflow_rev.
 func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
+	unlock, ok, err := s.L.TryLockStart()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil // a stop is deciding about an issue; the next pass looks again
+	}
+	defer unlock()
 	// On a shared ledger the job claim comes first, so that only the node holding it decides
 	// anything about the issue, even that its workflow is missing.
 	if s.L.Shared(ctx) {
 		s.mu.Lock()
 		claiming := s.shared.claiming == is.ID
+		own := s.shared.own[is.ID]
 		s.mu.Unlock()
 		if claiming {
 			return nil // the claim is taken but not yet checked against the mirror's main
 		}
+		// Only a claim claimShared took and stillQueued checked starts a job. A claim norman stop
+		// took is for canceling the issue, and one a stop left behind when it was killed has not
+		// been checked against the mirror's main.
 		if owner, _, err := s.L.ClaimOwner(ctx, ledger.JobClaimRef(is.ID)); err != nil {
 			return err
-		} else if owner != is.ID {
+		} else if owner != is.ID || !own {
 			s.claimShared(ctx, is)
 			return nil
 		}
@@ -220,15 +232,22 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 	}
 	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
 		ledger.EvIssueStarted, is.ID, is.Subject, startedData(mainHead, s.L.Node), func(tx *ledger.Tx, cur *ledger.Issue) error {
+			// Canceled since the pass listed it, before the start lock was taken.
 			if cur.State != ledger.StateQueued {
-				return fmt.Errorf("issue is %s", cur.State)
+				return ledger.ErrAbort
 			}
 			cur.State = ledger.StateRunning
 			cur.WorkflowRev = mainHead
 			cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s started. Running workflow %s at revision %s", ledger.Timestamp(tx.Time), cur.Workflow, mainHead[:12]))
 			return tx.PutIssue(cur)
 		})
+	if errors.Is(err, ledger.ErrAbort) {
+		return nil
+	}
 	if err == nil {
+		s.mu.Lock()
+		delete(s.shared.own, is.ID)
+		s.mu.Unlock()
 		s.logf(slog.LevelInfo, "started", "job", ledger.ShortID(is.ID), "workflow", is.Workflow, "subject", is.Subject)
 	}
 	return err
