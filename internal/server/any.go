@@ -86,8 +86,13 @@ func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, 
 // leaving such a branch out would let a typo turn a deadline into no deadline.
 func invalidBranch(bs []job.Branch) *job.BranchError {
 	check := func(i int, name, spec string) *job.BranchError {
-		if d, err := config.ParseDuration(spec); err != nil || d <= 0 {
-			return &job.BranchError{Index: i, Reason: fmt.Sprintf("invalid %s %q", name, spec)}
+		r := invalidDuration(name, spec)
+		// An empty spec is invalid here too, because a branch has no default to fall back to.
+		if spec == "" {
+			r = fmt.Sprintf("invalid %s %q", name, spec)
+		}
+		if r != "" {
+			return &job.BranchError{Index: i, Reason: r}
 		}
 		return nil
 	}

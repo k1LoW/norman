@@ -51,6 +51,13 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		a.args.Model = fa.Model
 	}
 
+	// Checked only before anything reached claude, so that a step already working is not ended
+	// under it, and before the pane is looked at, since a later step of a session finds one.
+	if len(st.Deliveries) == 0 {
+		if reason := invalidDuration("timeout", a.args.Timeout); reason != "" {
+			return true, s.finishAgent(ctx, a, "failed", nil, reason)
+		}
+	}
 	pane := s.agentPane(ctx, a)
 	if pane == "" {
 		return false, s.launch(ctx, a, false)
