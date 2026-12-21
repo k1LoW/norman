@@ -17,29 +17,30 @@ import (
 	"github.com/k1LoW/norman/internal/ops"
 )
 
-// stepAny advances a w.any() step. Branches are checked in order and the first one found done
-// wins, so when several are done in one pass the lowest index wins. A poll is not checked once
-// a branch before it has won.
+// stepAny advances a w.any() step. An answered question wins over every other branch, since an
+// answer that norman answer accepted is the only win that would be lost by losing: messages
+// stay pending, a poll can be checked again and a timer records nothing. Otherwise branches are
+// checked in order and the first one found done wins, so the lowest index wins among those done
+// in one pass. A poll is not checked once a branch before it has won.
 func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
 	var a job.AnyArgs
 	_ = json.Unmarshal(st.Args, &a)
 	if e := invalidBranch(a.Branches); e != nil {
 		return true, s.finishStep(ctx, v, st, "failed", job.AnyResult{Errors: []job.BranchError{*e}}, fmt.Sprintf("branch %d: %s", e.Index, e.Reason), nil)
 	}
-	now := s.Now()
 	qs := anyQuestions(v, st)
+	if i, q := answeredAsk(a, qs); q != nil {
+		return true, s.finishAny(ctx, v, st, a, i, q.Answer)
+	}
+	now := s.Now()
 	var asks []job.Question
 	var failures []job.BranchError
 	for i, b := range a.Branches {
 		switch b.Kind {
 		case job.KindAsk:
-			n := len(asks)
 			var q job.AskArgs
 			_ = json.Unmarshal(b.Args, &q)
 			asks = append(asks, job.Question{Question: q.Question, Options: q.Options})
-			if n < len(qs) && qs[n].Answered {
-				return true, s.finishAny(ctx, v, st, a, i, qs[n].Answer)
-			}
 		case job.KindMessages:
 			if ms := v.PendingMessages(); len(ms) > 0 {
 				return true, s.finishAny(ctx, v, st, a, i, ms)
@@ -127,6 +128,24 @@ func anyQuestions(v *job.View, st *job.Step) []*job.QState {
 	return out
 }
 
+// answeredAsk returns the ask branch whose question was answered first, and its question, or
+// nil when none is answered. The first answer wins, not the lowest index, so that an answer
+// given later never takes the place of one the job already had.
+func answeredAsk(a job.AnyArgs, qs []*job.QState) (int, *job.QState) {
+	branch, n := -1, 0
+	var won *job.QState
+	for i, b := range a.Branches {
+		if b.Kind != job.KindAsk {
+			continue
+		}
+		if n < len(qs) && qs[n].Answered && (won == nil || qs[n].AnsweredIdx < won.AnsweredIdx) {
+			branch, won = i, qs[n]
+		}
+		n++
+	}
+	return branch, won
+}
+
 // anyPoll runs a check of poll branch i when it is due. It returns the result when until
 // returned true, and failed when the branch timed out. stop is set when the job was failed.
 func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, raw json.RawMessage, now time.Time) (r *CommandResult, failed string, stop bool, err error) {
@@ -209,19 +228,13 @@ func (s *Server) forgetPolls(v *job.View, st *job.Step, a job.AnyArgs) {
 // finishAny ends the step with branch index as the winner. The questions of the other ask
 // branches are withdrawn in the same commit, and the job leaves waiting, since nothing it asked
 // is open any more. The questions are read again in the commit, because an answer may land
-// after v was loaded. When that answer belongs to an ask branch before the winner, the commit
-// is dropped, and the next pass finds that branch won, as stepAny would have with the answer.
-// The result is not swapped inside the commit, since finishStep has already built the event.
+// after v was loaded. When answeredAsk then names another branch, the commit is dropped and the
+// next pass finds that branch won, as stepAny would have with the answer. The result is not
+// swapped inside the commit, since finishStep has already built the event.
 func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job.AnyArgs, index int, value any) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
-	}
-	var asks []int
-	for i, b := range a.Branches {
-		if b.Kind == job.KindAsk {
-			asks = append(asks, i)
-		}
 	}
 	err = s.finishStep(ctx, v, st, "succeeded", job.AnyResult{Index: &index, Value: raw}, "", func(tx *ledger.Tx, is *ledger.Issue) error {
 		fresh, err := ops.LoadTx(tx, is.ID)
@@ -229,10 +242,8 @@ func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job
 			return err
 		}
 		qs := anyQuestions(fresh, st)
-		for n, q := range qs {
-			if n < len(asks) && asks[n] < index && q.Answered {
-				return ledger.ErrAbort
-			}
+		if i, q := answeredAsk(a, qs); q != nil && i != index {
+			return ledger.ErrAbort
 		}
 		ts := ledger.Timestamp(tx.Time)
 		for _, q := range qs {

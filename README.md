@@ -156,7 +156,7 @@ export default function count(w: Workflow) {
 }
 ```
 
-To wait for whichever of several things happens first, pass waits made with `w.wait` to `w.any()`. It works like `Promise.any`. The first branch that succeeds wins, a branch that fails (a poll that timed out) drops out, and it throws only when every branch fails. A question that loses is withdrawn, so it no longer shows up in `norman wait`.
+To wait for whichever of several things happens first, pass waits made with `w.wait` to `w.any()`. It works like `Promise.any`. The first branch that succeeds wins, a branch that fails (a poll that timed out) drops out, and it throws only when every branch fails. An answered question wins over every other branch, so an answer `norman answer` accepted is never lost. Otherwise the lowest index wins among the branches done at the same time. A question that loses is withdrawn, so it no longer shows up in `norman wait`.
 
 ```ts
 const r = w.any([

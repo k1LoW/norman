@@ -147,7 +147,10 @@ export interface Workflow {
   readonly wait: WaitBuilders;
   /**
    * Waits for the branches and returns the first that wins, like Promise.any. A branch that
-   * fails drops out and the others keep waiting. It throws when every branch fails.
+   * fails drops out and the others keep waiting. It throws when every branch fails. An answered
+   * question wins over every other branch, so an answer norman answer accepted is never lost,
+   * even one given after a timer's time has passed but before norman noticed. Otherwise the
+   * lowest index wins among the branches done at the same time.
    */
   any<const B extends readonly Wait<unknown>[]>(branches: B): AnyResult<B>;
   /** The messages told to the job that the workflow has not received yet, oldest first. */

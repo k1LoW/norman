@@ -33,7 +33,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 | `w.poll(argv, { every, timeout, until, label?, state?, cwd?, wakeOnMessage? })` | Runs the command every `every` until `until(outputs)` returns true. With `wakeOnMessage`, it also ends as soon as a message from `norman tell` waits, and returns it in `messages` |
 | `w.ask(question, options?)` | Asks a human and returns the answer |
 | `w.messages()` | Returns the messages told to the job with `norman tell` that it has not received yet, each `{ id, text }` |
-| `w.any([w.wait.ask(...), w.wait.poll(argv, { every, until, timeout?, cwd? }), w.wait.messages(), w.wait.timer(after)])` | Waits for the branches and returns the first that wins as `{ index, value }`, like `Promise.any`. A failed branch drops out, a losing question is withdrawn, and it throws only when every branch fails |
+| `w.any([w.wait.ask(...), w.wait.poll(argv, { every, until, timeout?, cwd? }), w.wait.messages(), w.wait.timer(after)])` | Waits for the branches and returns the first that wins as `{ index, value }`, like `Promise.any`. An answered question wins over the other branches, a failed branch drops out, a losing question is withdrawn, and it throws only when every branch fails |
 | `w.worktree({ branch, repo?, existing? })` | Makes a worktree of the repo (found with ghq) and returns `{ repo, branch, path, claimed }` |
 | `w.session()` | A value that lets several `w.agent()` calls share one claude conversation |
 | `fail(reason)` | Fails the job. It cannot be caught |

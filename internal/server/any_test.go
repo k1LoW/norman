@@ -99,6 +99,36 @@ export default function (w: Workflow) {
   w.poll(["true"], { every: "1h", timeout: "10h", until: () => false });
 }`
 
+// timerThenAskFlow puts a timer before a question.
+const timerThenAskFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const r = w.any([w.wait.timer("1h"), w.wait.ask("go?", ["yes"])]);
+  w.command(["sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", r.index + ":" + r.value, String(w.params.log)]);
+}`
+
+// pollThenAskFlow puts a poll before a question.
+const pollThenAskFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const r = w.any([
+    w.wait.poll(["cat", String(w.params.f)], { every: "1m", until: (o: { state: string }) => o.state !== "OPEN" }),
+    w.wait.ask("go?", ["yes"]),
+  ]);
+  const got = r.index === 1 ? r.value : r.value.outputs.state;
+  w.command(["sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", r.index + ":" + got, String(w.params.log)]);
+}`
+
+// messagesThenAskFlow puts messages before a question, and reads the messages afterwards.
+const messagesThenAskFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const r = w.any([w.wait.messages(), w.wait.ask("go?", ["yes"])]);
+  w.command(["sh", "-c", "printf '%s\\n' \"$1\" >> \"$2\"", "sh", "won:" + r.index, String(w.params.log)]);
+  const ms = w.messages();
+  w.command(["sh", "-c", "printf '%s\\n' \"$1\" >> \"$2\"", "sh", "later:" + ms.map((m) => m.text).join(","), String(w.params.log)]);
+}`
+
 func (e *env) anyJob(src string, params map[string]any) (id, marker, log string) {
 	e.t.Helper()
 	dir := e.t.TempDir()
@@ -472,5 +502,83 @@ func TestAnyAnswerToAWithdrawnQuestionSaysSo(t *testing.T) {
 	_, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1")
 	if err == nil || !strings.Contains(err.Error(), "withdrawn") {
 		t.Fatalf("norman answer must say the question was withdrawn, got %v", err)
+	}
+}
+
+func TestAnyAnswerWinsOverATimerBeforeIt(t *testing.T) {
+	e := newEnv(t)
+	id, _, log := e.anyJob(timerThenAskFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatalf("want one open question, got %d", len(qs))
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	e.later(2 * time.Hour)
+	e.passes(3)
+	if got := readLog(t, log); got != "1:yes" {
+		e.dump(id)
+		t.Fatalf("an answered question must win over a timer before it: %q", got)
+	}
+}
+
+func TestAnyAnswerCommittedBeforeTheFinishWinsOverAPollBeforeIt(t *testing.T) {
+	e := newEnv(t)
+	id, _, log := e.anyJob(pollThenAskFlow, map[string]any{})
+	e.passes(2)
+	stale, err := job.Load(e.ctx, e.l, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qs := stale.OpenQuestions()
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatalf("want one open question, got %d", len(qs))
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	st := stale.InFlight()
+	var a job.AnyArgs
+	if err := json.Unmarshal(st.Args, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.finishAny(e.ctx, stale, st, a, 0, CommandResult{OK: true, Status: "succeeded", Outputs: json.RawMessage(`{"state":"MERGED"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	if !v.Steps[0].InFlight() {
+		e.dump(id)
+		t.Fatalf("the poll must not win over an answered question: %s", v.Steps[0].Finished.Result)
+	}
+	e.passes(3)
+	if got := readLog(t, log); got != "1:yes" {
+		e.dump(id)
+		t.Fatalf("the answer must win: %q", got)
+	}
+}
+
+func TestAnyAnswerWinsOverMessagesAndLeavesThemPending(t *testing.T) {
+	e := newEnv(t)
+	id, _, log := e.anyJob(messagesThenAskFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatalf("want one open question, got %d", len(qs))
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ops.Tell(e.ctx, e.l, id, "late note"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(4)
+	if got := readLog(t, log); got != "won:1\nlater:late note\n" {
+		e.dump(id)
+		t.Fatalf("the answer must win and the message must be received once later: %q", got)
 	}
 }
