@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -72,10 +73,35 @@ func NodeAllows(spec, node string) bool {
 
 // FetchMirror copies the mirror's branches and claims into MirrorHeadsPrefix and
 // MirrorClaimsPrefix.
+//
+// Two fetches that write the same tracking ref at once fail one of them with "cannot lock ref",
+// though the mirror answered, so the fetches of a ledger take turns, in this process and with
+// others such as a norman stop.
 func (l *Ledger) FetchMirror(ctx context.Context) error {
-	_, err := l.mirrorGit(ctx, "fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", mirrorRemote,
+	l.fetchMu.Lock()
+	defer l.fetchMu.Unlock()
+	unlock, err := lockFile(filepath.Join(l.Path, "norman-fetch.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = l.mirrorGit(ctx, "fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", mirrorRemote,
 		"+refs/heads/*:"+MirrorHeadsPrefix+"*", "+"+ClaimsPrefix+"*:"+MirrorClaimsPrefix+"*")
 	return err
+}
+
+// lockClaims takes claimMu and the ledger's claim lock file.
+func (l *Ledger) lockClaims() (func(), error) {
+	l.claimMu.Lock()
+	unlock, err := lockFile(filepath.Join(l.Path, "norman-claims.lock"))
+	if err != nil {
+		l.claimMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		l.claimMu.Unlock()
+	}, nil
 }
 
 // rejected reports whether a push failed because a ref on the mirror was not what the push
@@ -103,8 +129,11 @@ func rejected(err error) bool {
 // on its local claim alone. A push that ends without an answer can leave a claim on the mirror and
 // none here, and SweepClaims deletes it.
 func (l *Ledger) ClaimShared(ctx context.Context, refs []string, jobID string) (bool, error) {
-	l.claimMu.Lock()
-	defer l.claimMu.Unlock()
+	unlock, err := l.lockClaims()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	if err := l.FetchMirror(ctx); err != nil {
 		return false, err
 	}
@@ -139,7 +168,10 @@ func (l *Ledger) ClaimShared(ctx context.Context, refs []string, jobID string) (
 			if err != nil {
 				return false, err
 			}
-			if rjob != jobID || rnode != l.Node {
+			// A claim of this node with no local ref was released here, or was pushed by a claim
+			// that never finished, so it is this node's to take again whatever job it names.
+			mine := rnode == l.Node && (rjob == jobID || local == "")
+			if !mine {
 				if local != "" {
 					// The mirror gives it to someone else, so the local copy is stale.
 					_ = l.Repo.DeleteRef(ctx, ref, local)
@@ -162,7 +194,7 @@ func (l *Ledger) ClaimShared(ctx context.Context, refs []string, jobID string) (
 	}
 	if len(specs) > 0 {
 		if _, err := l.mirrorGit(ctx, append(args, specs...)...); err != nil {
-			won, lost, lerr := l.pushOutcome(ctx, refs, func(ref string) string { return plans[ref].next })
+			won, lost, lerr := l.pushOutcome(ctx, refs, func(ref string) (string, string) { return plans[ref].next, plans[ref].remote })
 			switch {
 			case lerr != nil:
 				return false, errors.Join(err, lerr)
@@ -188,9 +220,11 @@ func (l *Ledger) ClaimShared(ctx context.Context, refs []string, jobID string) (
 }
 
 // pushOutcome reads what a failed claim push left on the mirror. The words git prints for a push
-// that lost differ between transports, so the refs themselves say whether the push went through
-// (won), another claim holds one of them (lost), or neither, which is a failure to reach it.
-func (l *Ledger) pushOutcome(ctx context.Context, refs []string, want func(string) string) (won, lost bool, err error) {
+// that lost differ between transports, so the refs themselves say what happened. The push went
+// through (won) when every ref holds the commit it pushed. Another claim took one of them (lost)
+// when a ref holds neither that commit nor the one the push leased against. Anything else means
+// the push did not reach the mirror.
+func (l *Ledger) pushOutcome(ctx context.Context, refs []string, want func(string) (next, lease string)) (won, lost bool, err error) {
 	out, err := l.mirrorGit(ctx, append([]string{"ls-remote", mirrorRemote}, refs...)...)
 	if err != nil {
 		return false, false, err
@@ -203,9 +237,10 @@ func (l *Ledger) pushOutcome(ctx context.Context, refs []string, want func(strin
 	}
 	won = true
 	for _, ref := range refs {
+		next, lease := want(ref)
 		switch got[ref] {
-		case want(ref):
-		case "":
+		case next:
+		case lease:
 			won = false
 		default:
 			won, lost = false, true
@@ -223,8 +258,11 @@ func mustResolveRef(ctx context.Context, l *Ledger, ref string) string {
 // leaves them there, and so does a claim push that ended without an answer. It reads what the
 // last FetchMirror saw.
 func (l *Ledger) SweepClaims(ctx context.Context) error {
-	l.claimMu.Lock()
-	defer l.claimMu.Unlock()
+	unlock, err := l.lockClaims()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	refs, err := l.Repo.ForEachRef(ctx, strings.TrimSuffix(MirrorClaimsPrefix, "/"))
 	if err != nil {
 		return err
@@ -249,7 +287,8 @@ func (l *Ledger) SweepClaims(ctx context.Context) error {
 }
 
 // ReleaseFinishedClaims releases this node's job and subject claims whose job will not run again,
-// including those of an issue that ended before its job started. It does so only once main on the
+// including those of an issue that ended before its job started, and those of a queued issue this
+// node may not run. It does so only once main on the
 // mirror has the issue's end, because the job claim is all that keeps another node, whose main may
 // still show the issue as queued, from starting the job again. Worktree claims are left to the job's
 // own teardown, which keeps them for a failed job until norman clean.
@@ -279,7 +318,11 @@ func (l *Ledger) ReleaseFinishedClaims(ctx context.Context) error {
 			continue
 		}
 		if is, err := l.IssueAt(ctx, head, id); err == nil && Active(is.State) {
-			continue
+			// A queued issue this node may not run is held only by a claim a command took and did
+			// not give back, such as a norman stop cut off before it canceled the issue.
+			if is.State != StateQueued || NodeAllows(is.Node, l.Node) {
+				continue
+			}
 		}
 		if err := l.ReleaseOwned(ctx, r.Name, id); err != nil {
 			errs = append(errs, err)

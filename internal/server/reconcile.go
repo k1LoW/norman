@@ -219,7 +219,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		}
 	}
 	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
-		ledger.EvIssueStarted, is.ID, is.Subject, map[string]any{"workflow_rev": mainHead}, func(tx *ledger.Tx, cur *ledger.Issue) error {
+		ledger.EvIssueStarted, is.ID, is.Subject, startedData(mainHead, s.L.Node), func(tx *ledger.Tx, cur *ledger.Issue) error {
 			if cur.State != ledger.StateQueued {
 				return fmt.Errorf("issue is %s", cur.State)
 			}
@@ -232,6 +232,16 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		s.logf(slog.LevelInfo, "started", "job", ledger.ShortID(is.ID), "workflow", is.Workflow, "subject", is.Subject)
 	}
 	return err
+}
+
+// startedData is the data of issue.started. The node is recorded so that a later retry or clean of
+// the job goes to the node whose disk and Herdr hold what the job left.
+func startedData(rev, node string) map[string]any {
+	d := map[string]any{"workflow_rev": rev}
+	if node != "" {
+		d["node"] = node
+	}
+	return d
 }
 
 // reconcileJob is one reconcile step for a running job.

@@ -134,6 +134,11 @@ func cleanable(ctx context.Context, l *ledger.Ledger, id string) (*ledger.Issue,
 	if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
 		return nil, time.Time{}, false, fmt.Errorf("issue %s is %s; only failed or canceled issues can be cleaned", id, is.State)
 	}
+	if node, err := ranElsewhere(ctx, l, head, id); err != nil {
+		return nil, time.Time{}, false, err
+	} else if node != "" {
+		return nil, time.Time{}, false, fmt.Errorf("issue %s ran on node %s, which holds its panes and worktrees; clean it there", id, node)
+	}
 	last, cleaned, err := lastEvent(ctx, l, head, id)
 	if err != nil {
 		return nil, time.Time{}, false, err

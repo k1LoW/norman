@@ -262,12 +262,41 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 	}
 	// A running job is canceled on its branch, which main has no say in, so it can be stopped even
 	// while main conflicts with the mirror's.
-	if ref == ledger.MainRef {
+	if ref == ledger.MainRef && l.Shared(ctx) {
+		// Another node may claim and start the issue before this cancel reaches the mirror, so the
+		// cancel is made under the job claim. The server releases it once main on the mirror has
+		// the cancel. A stop that fails gives back a claim it took, or this node would hold an
+		// issue it may not run, or start the job the stop was meant to prevent.
+		held, _, _ := l.ClaimOwner(ctx, ledger.JobClaimRef(id))
+		ok, err := l.ClaimShared(ctx, []string{ledger.JobClaimRef(id)}, id)
+		if err != nil {
+			return fmt.Errorf("taking the claim of issue %s on the mirror: %w", id, err)
+		}
+		if !ok {
+			return fmt.Errorf("issue %s is held by another node; stop it there", id)
+		}
+		canceled := false
+		if held != id {
+			defer func() {
+				if !canceled {
+					_ = l.ReleaseOwned(ctx, ledger.JobClaimRef(id), id)
+				}
+			}()
+		}
 		if err := catchUp(ctx, l); err != nil {
 			return err
 		}
+		if err := cancel(ctx, l, ref, id, reason); err != nil {
+			return err
+		}
+		canceled = true
+		return nil
 	}
-	_, err = Emit(ctx, l, ref, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", map[string]any{"reason": reason}, func(tx *ledger.Tx, is *ledger.Issue) error {
+	return cancel(ctx, l, ref, id, reason)
+}
+
+func cancel(ctx context.Context, l *ledger.Ledger, ref, id, reason string) error {
+	_, err := Emit(ctx, l, ref, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", map[string]any{"reason": reason}, func(tx *ledger.Tx, is *ledger.Issue) error {
 		switch is.State {
 		case ledger.StateDone, ledger.StateCanceled:
 			return fmt.Errorf("issue %s is already %s", id, is.State)
@@ -333,6 +362,15 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 			return errCleaned(id)
 		}
 		is.State = ledger.StateQueued
+		// A retry resumes in the job directory, panes and worktrees of the node that ran the job,
+		// so it runs there again.
+		if l.Shared(tx.Context()) {
+			if node, err := ranOn(tx.Context(), l, tx.Base, id); err != nil {
+				return err
+			} else if node != "" {
+				is.Node = node
+			}
+		}
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s retrying", ledger.Timestamp(tx.Time)))
 		return tx.PutIssue(is)
 	})

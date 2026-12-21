@@ -530,3 +530,38 @@ func TestSharedStopDuringAMainConflict(t *testing.T) {
 		t.Fatalf("x is %s, want canceled", got)
 	}
 }
+
+// A stop that fails after taking the job claim, here because main on b and on the mirror have each
+// moved, gives the claim back, so a, which the issue is for, still starts it.
+func TestSharedFailedStopGivesTheClaimBack(t *testing.T) {
+	a, b := newSharedEnvs(t, nil)
+	x, err := ops.New(a.ctx, a.l, ops.NewOptions{Workflow: "ask", Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.sync()
+	b.sync()
+	if _, err := ops.New(b.ctx, b.l, ops.NewOptions{Workflow: "one", Body: "unsynced on b"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ops.New(a.ctx, a.l, ops.NewOptions{Workflow: "one", Body: "pushed by a"}); err != nil {
+		t.Fatal(err)
+	}
+	a.sync()
+	if err := ops.Stop(b.ctx, b.l, x.ID, "from b"); err == nil {
+		t.Fatal("setup: the stop must fail on b's diverged main")
+	}
+	if owner, _, _ := b.l.ClaimOwner(b.ctx, ledger.JobClaimRef(x.ID)); owner != "" {
+		t.Fatal("a failed stop must not keep the job claim")
+	}
+	b.sync()
+	for range 3 {
+		a.sync()
+		a.passes(1)
+		a.settle()
+	}
+	if !a.hasJob(x.ID) {
+		a.dump(x.ID)
+		t.Fatal("a must start x once b's failed stop gave the claim back")
+	}
+}

@@ -28,8 +28,6 @@ func holdNextPush(t *testing.T, mirror string) (release func()) {
 	return func() { _ = os.Remove(filepath.Join(mirror, "gate")) }
 }
 
-
-
 // Stopping, from a node whose main is behind, an issue another node already ran to the end must
 // not leave main unable to sync.
 func TestSharedStopCatchesUpBeforeCanceling(t *testing.T) {
@@ -205,4 +203,3 @@ func TestSingleNodeMissingWorkflowReleasesSubject(t *testing.T) {
 		t.Fatalf("y must run once x failed, got %s", st)
 	}
 }
-

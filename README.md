@@ -79,7 +79,7 @@ An issue runs on the machine it was filed on, unless `norman new --node` says ot
 | `!<name>` | any machine but `<name>` |
 | `!` | any machine but this one |
 
-An issue no machine can take, such as one for `!` when no other machine is running, stays queued. Answer, tell, stop or retry a job on the machine that runs it. The other machines refuse and name that machine. When `main` here and on the mirror change the same file, `main` is not pushed until you merge them. Until then the other machines do not see what changed here, and this machine starts no new job, though the ones it runs go on. Pull both into your working repo, resolve, and `git push origin`.
+An issue no machine can take, such as one for `!` when no other machine is running, stays queued. Answer, tell or stop a job on the machine that runs it. The other machines refuse and name that machine. A retried job runs again on the machine that ran it, where its panes, worktrees and job directory are, and `norman clean` works only there. When `main` here and on the mirror change the same file, `main` is not pushed until you merge them. Until then the other machines do not see what changed here, and this machine starts no new job, though the ones it runs go on. Pull both into your working repo, resolve, and `git push origin`.
 
 `norman init` also records the ledger path in `~/.config/norman/config.yaml`, but only when no ledger is set there yet. If the config already points to another ledger, it is left unchanged and the other commands keep using that one. To use the new ledger, pass `--ledger`, set `NORMAN_LEDGER`, or edit `ledger:` yourself. If your Herdr session is not named `default`, set it there too.
 

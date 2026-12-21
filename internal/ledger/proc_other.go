@@ -17,3 +17,7 @@ func executable(path string) bool {
 	fi, err := os.Stat(path) //nolint:gosec // only checks a hook or the norman a hook names
 	return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
 }
+
+// lockFile takes no lock where flock is not available; the claim changes of one process still
+// take turns on claimMu.
+func lockFile(string) (func(), error) { return func() {}, nil }

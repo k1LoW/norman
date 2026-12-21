@@ -190,8 +190,18 @@ pane、worktree、Claude のセッションは移せないので、自動の引�
 - **`main` の merge が衝突しても、動いている job は止めない。** `main` を push しないだけにする。claim の解放も止まるので、他の node が同じ job を始めることはない。ただし新しい claim は取らない。mirror の `main` を取り込めない node では job を始められないので、claim を抱え込むだけになり、他の node が動かせる issue まで止まってしまうため。直し方は README に書いた (作業用の clone に両方を pull して解決し、`git push origin`)。
 - **他の node が持つ job への操作は断る。** requests (段階4) が入るまで、`stop` と `retry` は mirror を fetch して job claim を確かめ、他の node のものなら断る。`answer`、`askback`、`tell` は「その node でやって」と node 名を出す。`stop` と `retry` は、ローカルの `main` を mirror の `main` まで fast-forward してから issue を変える。他の node で終わった issue を古い `main` の上で取り消すと、`main` の同期が衝突で止まるため。
 - **push の競合に負けたことと、mirror に届かないことを区別する。** 広告された ref が push の途中で変わると、拒否するのは mirror 側で、git が出す文言は transport によって違いうる。そこで文言には頼らず、push が失敗したら mirror の ref を読み直して決める。claim なら、自分の commit があれば取れた、他の claim があれば負け、どちらでもなければ届かなかったとみなす。`main` なら、fetch し直して mirror の `main` が動いていれば負けとして取り込み直す。
+- **claim の無い issue を `stop` するときも claim を取る。** queued の issue を他の node が claim して始めるのと、この node での取り消しが `main` 上で行き違わないよう、`stop` は job ブランチの無い issue を取り消す前に job claim を取る。claim は取り消しを含む `main` が mirror に届いた後、同期が解放する。
+- **job を動かした node を `issue.started` に記録する。** pane、worktree、job ディレクトリはその node にしかないので、`retry` は issue の affinity をその node に固定し、`clean` はその node 以外では断る。
+- **pre-receive は、他の node が claim を持つ issue への手編集を断る。** ローカルに job ブランチがあるときと同じ扱いにする。ただし mirror の `main` を取り込む push は、人が衝突を直しているものなので通す。mirror の `main` と同じ内容になる変更も、mirror から来たものなので通す。
+- **自分の node の claim で、ローカルに ref が無いものは取り直してよい。** 解放した直後で sweep がまだ消していない claim を、同じ node の別の job が取れるようにするため。`pushOutcome` は lease に使った値のままの ref を「負け」と数えない。
+- **mirror からの fetch は ledger ごとに順番に行う。** 同じ追跡用 ref を2つの fetch が同時に書くと、mirror に届いていても片方が `cannot lock ref` で失敗する。fetch も、claim の取得と sweep も、プロセス内は mutex で、他のプロセス (CLI の `stop` など) とは ledger 内のロックファイルで順番にする。mirror に対する git は `LC_ALL=C` で動かし、拒否の判定が翻訳された文言で外れないようにする。
+- **失敗した `stop` は取った claim を返す。** 返さないと、動かせない issue をこの node が持ち続けるか、止めるはずだった job をこの node が始めてしまう。CLI が途中で止められた場合に備え、同期も、この node が動かせない queued の issue の claim を解放する。
 - **既知の穴。** `main` が衝突する前に取った claim は、衝突が直るまで持ったままになる。衝突中はその issue を始められず、他の node にも渡せない。
 - **既知の穴。** `SyncMain` が失敗している間 (mirror に届かない、`main` が衝突している) は、claim の sweep と、動いている job の claim の取り直しも止まる。
+- **既知の穴。** `retry`、`approve`、`clean` は claim を取らずに `main` 上の issue を変える。2台で同時に、片方が `stop` や `clean`、もう片方が `retry` や `approve` をすると、`main` が衝突しうる。
+- **既知の穴。** この変更より前に始まった job の `issue.started` には node が無いので、その `retry` と `clean` は動いた node に固定されない。
+- **既知の穴。** mirror に届かない間、claim が要る step (worktree の取得や引き取り) は在席のまま待ち、その間 slot を使い続ける。
+- **既知の穴。** claim と fetch のロックファイルは context を見ないので、他のプロセスが握ったままだと待ち続ける。
 - **既知の穴。** 同じ `node.name` を2台に付けると、互いの claim を自分のものと見なして消してしまう。名前は台ごとに変えること。
 - **既知の穴。** `norman new` の「同じ workflow と subject の未完了 issue は1つまで」はローカルでしか確かめていない。2台で同時に同じ subject を起票すると issue が2つでき、subject claim のおかげで順番に、ただし両方とも動く。必要になったら、claim を取った後にもう一度確かめる形で塞ぐ。
 

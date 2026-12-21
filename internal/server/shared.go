@@ -201,8 +201,8 @@ func (s *Server) stillQueued(ctx context.Context, id string) (bool, error) {
 
 // claimRunningJobs puts every claim of the jobs running here on the mirror under this node's name.
 // A job started before the ledger was shared has no job claim, and its issue is still queued on
-// main, so another node would start it again. Its subject and worktree claims name no node, so the
-// other nodes would not see them either.
+// main, so another node would start it again. Its subject and worktree claims are not on the
+// mirror either, with or without this node's name.
 func (s *Server) claimRunningJobs(ctx context.Context) error {
 	refs, err := s.L.Repo.ForEachRef(ctx, strings.TrimSuffix(ledger.JobsPrefix, "/"))
 	if err != nil {
@@ -211,7 +211,9 @@ func (s *Server) claimRunningJobs(ctx context.Context) error {
 	want := map[string][]string{}
 	for _, r := range refs {
 		id := strings.TrimPrefix(r.Name, ledger.JobsPrefix)
-		if job, node, _, _ := s.L.ClaimInfo(ctx, ledger.JobClaimRef(id)); job != id || node != s.L.Node {
+		job, node, sha, _ := s.L.ClaimInfo(ctx, ledger.JobClaimRef(id))
+		mirror, _ := s.L.Repo.Resolve(ctx, ledger.MirrorClaimRef(ledger.JobClaimRef(id)))
+		if job != id || node != s.L.Node || mirror != sha {
 			want[id] = append(want[id], ledger.JobClaimRef(id))
 		}
 	}
@@ -221,7 +223,12 @@ func (s *Server) claimRunningJobs(ctx context.Context) error {
 	}
 	for _, c := range claims {
 		job, node, _, err := s.L.ClaimInfo(ctx, c.Name)
-		if err != nil || node == s.L.Node {
+		if err != nil {
+			continue
+		}
+		// A claim taken under this node's name before the mirror was set is not on the mirror
+		// either, so what the last fetch saw there decides, not the name alone.
+		if mirror, _ := s.L.Repo.Resolve(ctx, ledger.MirrorClaimRef(c.Name)); node == s.L.Node && mirror == c.SHA {
 			continue
 		}
 		if sha, _ := s.L.Repo.Resolve(ctx, ledger.JobRef(job)); sha != "" {

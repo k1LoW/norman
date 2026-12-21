@@ -58,6 +58,41 @@ func catchUp(ctx context.Context, l *ledger.Ledger) error {
 	return errors.New("main here and on the mirror both have changes the other lacks; try again once the server has synced, or merge them if it reports a conflict")
 }
 
+// ranOn returns the node that last started issue id's job, as its issue.started at rev records, or
+// "" when no node was named.
+func ranOn(ctx context.Context, l *ledger.Ledger, rev, id string) (string, error) {
+	evs, err := l.EventsAt(ctx, rev, id)
+	if err != nil {
+		return "", err
+	}
+	node := ""
+	for _, ev := range evs {
+		if ev.Type != ledger.EvIssueStarted {
+			continue
+		}
+		var d struct {
+			Node string `json:"node"`
+		}
+		if err := ev.Decode(&d); err == nil {
+			node = d.Node
+		}
+	}
+	return node, nil
+}
+
+// ranElsewhere returns the node that last ran issue id's job when that is another node. The panes,
+// worktrees and job directory the job left are on that node.
+func ranElsewhere(ctx context.Context, l *ledger.Ledger, rev, id string) (string, error) {
+	if !l.Shared(ctx) {
+		return "", nil
+	}
+	node, err := ranOn(ctx, l, rev, id)
+	if err != nil || node == l.Node {
+		return "", err
+	}
+	return node, nil
+}
+
 func noRunningJob(ctx context.Context, l *ledger.Ledger, id string) error {
 	if node, _ := runningElsewhere(ctx, l, id, false); node != "" {
 		return fmt.Errorf("issue %s runs on node %s; do this there", id, node)

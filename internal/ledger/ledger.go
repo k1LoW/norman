@@ -64,9 +64,12 @@ type Ledger struct {
 	// Node names this machine when several machines share the ledger through its mirror. Empty
 	// means the ledger is used from one machine only.
 	Node string
-	// claimMu keeps SweepClaims from running while ClaimShared has pushed a claim and not yet
-	// written it here, which the sweep would take for a claim left behind.
+	// claimMu, with the lock file lockClaims takes for other processes, keeps SweepClaims from
+	// running while ClaimShared has pushed a claim and not yet written it here, which the sweep
+	// would take for a claim left behind.
 	claimMu sync.Mutex
+	// fetchMu keeps the fetches of one process from writing the same tracking refs at once.
+	fetchMu sync.Mutex
 }
 
 var ErrNotLedger = errors.New("not a norman ledger") //nostyle:repetition

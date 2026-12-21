@@ -341,7 +341,7 @@ func TestPushOutcomeReadsTheMirror(t *testing.T) {
 		{"nothing is there", []string{JobClaimRef(newIssue(t).ID)}, mine, false, false},
 	}
 	for _, tt := range tests {
-		won, lost, err := a.pushOutcome(ctx, tt.refs, func(string) string { return tt.want })
+		won, lost, err := a.pushOutcome(ctx, tt.refs, func(string) (string, string) { return tt.want, "" })
 		if err != nil || won != tt.won || lost != tt.lost {
 			t.Errorf("%s: won=%v lost=%v err=%v, want won=%v lost=%v", tt.name, won, lost, err, tt.won, tt.lost)
 		}
