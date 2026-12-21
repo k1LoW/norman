@@ -1,12 +1,14 @@
 package server
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/k1LoW/norman/internal/herdr"
 	"github.com/k1LoW/norman/internal/job"
 	"github.com/k1LoW/norman/internal/ledger"
 	"github.com/k1LoW/norman/internal/ops"
@@ -62,6 +64,39 @@ import type { Workflow } from "norman";
 export default function (w: Workflow) {
   const r = w.any([w.wait.ask("a?", ["a1"]), w.wait.ask("b?", ["b1"])]);
   w.command(["sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", r.index + ":" + r.value, String(w.params.log)]);
+}`
+
+// emptyTimeoutFlow gives a poll branch a timeout that is an empty string.
+const emptyTimeoutFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.any([w.wait.poll(["cat", String(w.params.f)], { every: "1m", timeout: "", until: () => false })]);
+}`
+
+// timerParamFlow races a question against a timer whose duration comes from a param.
+const timerParamFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.any([w.wait.ask("go?"), w.wait.timer(String(w.params.after))]);
+}`
+
+// askThenAgentFlow races a question against messages, then runs an agent with a 1h timeout.
+const askThenAgentFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.any([w.wait.ask("go?", ["yes"]), w.wait.messages()]);
+  w.agent({ prompt: "work", timeout: "1h" });
+}`
+
+// pollThenPollFlow lets a poll win over a question, then keeps running on another poll.
+const pollThenPollFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.any([
+    w.wait.ask("first?", ["yes"]),
+    w.wait.poll(["cat", String(w.params.f)], { every: "1m", until: (o: { state: string }) => o.state !== "OPEN" }),
+  ]);
+  w.poll(["true"], { every: "1h", timeout: "10h", until: () => false });
 }`
 
 func (e *env) anyJob(src string, params map[string]any) (id, marker, log string) {
@@ -317,5 +352,125 @@ func TestAnyAsksAgainAfterARetry(t *testing.T) {
 	if got := readLog(t, log); got != "0:yes" {
 		e.dump(id)
 		t.Fatalf("the answer must win: %q", got)
+	}
+}
+
+func TestAnyAnswerCommittedBeforeTheFinishWins(t *testing.T) {
+	e := newEnv(t)
+	id, marker, log := e.anyJob(askOrPollFlow, map[string]any{})
+	e.passes(2)
+	stale, err := job.Load(e.ctx, e.l, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qs := stale.OpenQuestions()
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatalf("want one open question, got %d", len(qs))
+	}
+	// The answer lands after the server loaded the job, while it decides that the poll won.
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	st := stale.InFlight()
+	var a job.AnyArgs
+	if err := json.Unmarshal(st.Args, &a); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.srv.finishAny(e.ctx, stale, st, a, 1, CommandResult{OK: true, Status: "succeeded", Outputs: json.RawMessage(`{"state":"MERGED"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	if !v.Steps[0].InFlight() {
+		e.dump(id)
+		t.Fatalf("the poll must not win over an answered question with a lower index: %s", v.Steps[0].Finished.Result)
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o600)
+	e.later(2 * time.Minute)
+	e.passes(3)
+	if got := readLog(t, log); got != "0:yes" {
+		e.dump(id)
+		t.Fatalf("the answer must win: %q", got)
+	}
+}
+
+func TestAnyEmptyTimeoutFailsTheStep(t *testing.T) {
+	e := newEnv(t)
+	id, _, _ := e.anyJob(emptyTimeoutFlow, map[string]any{})
+	e.passes(2)
+	if got := e.state_(id); got != ledger.StateFailed {
+		e.dump(id)
+		t.Fatalf("an empty timeout must fail the step, got %s", got)
+	}
+}
+
+func TestAnyDurationWithJunkFailsTheStep(t *testing.T) {
+	for _, after := range []string{"30md", "1h30d", "72hd", "3dd"} {
+		t.Run(after, func(t *testing.T) {
+			e := newEnv(t)
+			id, _, _ := e.anyJob(timerParamFlow, map[string]any{"after": after})
+			e.passes(2)
+			if got := e.state_(id); got != ledger.StateFailed {
+				e.dump(id)
+				t.Fatalf("timer(%q) must fail the step, got %s", after, got)
+			}
+		})
+	}
+}
+
+func TestAnyWithdrawnQuestionDoesNotStopTheNextAgentTimeout(t *testing.T) {
+	e := newEnv(t)
+	e.reply = func(dir, prompt string) any { return nil }
+	e.fake.OnKeys = func(p *herdr.FakePane, keys []string) {
+		if strings.Join(keys, " ") == "ctrl+c ctrl+c" {
+			p.Kind, p.Name, p.Status = "", "", herdr.StatusUnknown
+		}
+	}
+	// Commit times have one-second resolution. The question, its withdrawal and the agent's
+	// start fall in the same second, which is when the withdrawn question used to be counted.
+	base := time.Now().Truncate(time.Second)
+	e.l.Now = func() time.Time { return base }
+	id, _, _ := e.anyJob(askThenAgentFlow, map[string]any{})
+	e.passes(2)
+	if _, err := ops.Tell(e.ctx, e.l, id, "never mind"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	v, _ := job.Load(e.ctx, e.l, id)
+	if st := v.InFlight(); st == nil || st.Kind != job.KindAgent {
+		e.dump(id)
+		t.Fatal("want the agent in flight")
+	}
+	e.l.Now = time.Now
+	now := time.Now()
+	e.srv.Now = func() time.Time { return now.Add(2 * time.Hour) }
+	e.passes(1)
+	e.srv.Now = func() time.Time { return now.Add(2*time.Hour + 5*time.Second) }
+	e.passes(2)
+	if got := e.state_(id); got != ledger.StateFailed {
+		e.dump(id)
+		t.Fatalf("an agent with timeout 1h must time out after 2h, got %s", got)
+	}
+}
+
+func TestAnyAnswerToAWithdrawnQuestionSaysSo(t *testing.T) {
+	e := newEnv(t)
+	id, marker, _ := e.anyJob(pollThenPollFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatal("want one open question")
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o600)
+	e.later(2 * time.Minute)
+	e.passes(2)
+	if got := e.state_(id); got != ledger.StateRunning {
+		e.dump(id)
+		t.Fatalf("want running on the next poll, got %s", got)
+	}
+	_, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1")
+	if err == nil || !strings.Contains(err.Error(), "withdrawn") {
+		t.Fatalf("norman answer must say the question was withdrawn, got %v", err)
 	}
 }

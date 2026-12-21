@@ -125,12 +125,18 @@ export interface WaitBuilders {
   timer(after: string): Wait<null>;
 }
 
-/** The branch that won, by its index in the array given to w.any(). */
-export type AnyResult<B extends readonly Wait<unknown>[]> = {
-  [K in keyof B]: K extends `${infer I extends number}`
-    ? { index: I; value: B[K] extends Wait<infer U> ? U : never }
-    : never;
-}[number];
+/**
+ * The branch that won, by its index in the array given to w.any(). A literal array narrows value
+ * by index. An array whose length is not known, such as one built with map or a spread, gives
+ * index as a number and value as the union of the branches' values.
+ */
+export type AnyResult<B extends readonly Wait<unknown>[]> = number extends B["length"]
+  ? { index: number; value: B[number] extends Wait<infer U> ? U : never }
+  : {
+      [K in keyof B]: K extends `${infer I extends number}`
+        ? { index: I; value: B[K] extends Wait<infer U> ? U : never }
+        : never;
+    }[number];
 
 export interface Workflow {
   agent<T = {}>(opts: AgentOptions<T>): AgentResult<T>;

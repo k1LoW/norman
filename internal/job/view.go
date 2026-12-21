@@ -623,7 +623,15 @@ func (v *View) AwaitingAskedBackAnswer() bool {
 func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 	var total time.Duration
 	var start time.Time
-	open := map[string]bool{}
+	// The seq of each open question asked by an ask, so that the step.finished of an any
+	// closes the questions it withdrew.
+	open := map[string]*int{}
+	closeIfNone := func(at time.Time) {
+		if len(open) == 0 && !start.IsZero() {
+			total += at.Sub(start)
+			start = time.Time{}
+		}
+	}
 	for _, e := range v.Events {
 		if e.Time.Before(since) {
 			continue
@@ -638,8 +646,12 @@ func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 				for _, r := range d.Replaces {
 					delete(open, r)
 				}
+				var seq *int
+				if d.Source == "ask" {
+					seq = d.Seq
+				}
 				for _, q := range d.Questions {
-					open[q.QID] = true
+					open[q.QID] = seq
 				}
 				if start.IsZero() {
 					start = e.Time
@@ -649,10 +661,17 @@ func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 			var d AnsweredData
 			if e.Decode(&d) == nil {
 				delete(open, d.QID)
-				if len(open) == 0 && !start.IsZero() {
-					total += e.Time.Sub(start)
-					start = time.Time{}
+				closeIfNone(e.Time)
+			}
+		case ledger.EvStepFinished:
+			var d FinishedData
+			if e.Decode(&d) == nil {
+				for qid, seq := range open {
+					if seq != nil && *seq == d.Seq {
+						delete(open, qid)
+					}
 				}
+				closeIfNone(e.Time)
 			}
 		}
 	}

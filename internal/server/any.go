@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -100,8 +102,8 @@ func invalidBranch(bs []job.Branch) *job.BranchError {
 			if r := check(i, "every", c.Every); r != nil {
 				return r
 			}
-			if c.Timeout != "" {
-				if r := check(i, "timeout", c.Timeout); r != nil {
+			if spec, ok := pollTimeout(b.Args); ok {
+				if r := check(i, "timeout", spec); r != nil {
 					return r
 				}
 			}
@@ -130,8 +132,8 @@ func anyQuestions(v *job.View, st *job.Step) []*job.QState {
 func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, raw json.RawMessage, now time.Time) (r *CommandResult, failed string, stop bool, err error) {
 	var a job.CommandArgs
 	_ = json.Unmarshal(raw, &a)
-	if a.Timeout != "" {
-		if d, _ := config.ParseDuration(a.Timeout); now.Sub(st.Started) > time.Duration(d) {
+	if spec, ok := pollTimeout(raw); ok {
+		if d, _ := config.ParseDuration(spec); now.Sub(st.Started) > d {
 			return nil, "poll timed out", false, nil
 		}
 	}
@@ -171,6 +173,23 @@ func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, 
 	return r, "", false, nil
 }
 
+// pollTimeout returns the timeout of a poll branch and whether it was given. It reads the raw
+// args, because CommandArgs cannot tell a timeout left out, which means no deadline, from an
+// empty one, which is invalid.
+func pollTimeout(raw json.RawMessage) (string, bool) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return "", false
+	}
+	v, ok := m["timeout"]
+	if !ok {
+		return "", false
+	}
+	var spec string
+	_ = json.Unmarshal(v, &spec)
+	return spec, true
+}
+
 // pollKey is keyed by attempt like a poll step's, and by branch so that the polls of one step
 // keep their own intervals.
 func pollKey(v *job.View, st *job.Step, branch int) string {
@@ -189,21 +208,34 @@ func (s *Server) forgetPolls(v *job.View, st *job.Step, a job.AnyArgs) {
 
 // finishAny ends the step with branch index as the winner. The questions of the other ask
 // branches are withdrawn in the same commit, and the job leaves waiting, since nothing it asked
-// is open any more. Which questions are still open is read in the commit, because an answer
-// may land after v was loaded.
+// is open any more. The questions are read again in the commit, because an answer may land
+// after v was loaded. When that answer belongs to an ask branch before the winner, the commit
+// is dropped, and the next pass finds that branch won, as stepAny would have with the answer.
+// The result is not swapped inside the commit, since finishStep has already built the event.
 func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job.AnyArgs, index int, value any) error {
-	s.forgetPolls(v, st, a)
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	return s.finishStep(ctx, v, st, "succeeded", job.AnyResult{Index: &index, Value: raw}, "", func(tx *ledger.Tx, is *ledger.Issue) error {
+	var asks []int
+	for i, b := range a.Branches {
+		if b.Kind == job.KindAsk {
+			asks = append(asks, i)
+		}
+	}
+	err = s.finishStep(ctx, v, st, "succeeded", job.AnyResult{Index: &index, Value: raw}, "", func(tx *ledger.Tx, is *ledger.Issue) error {
 		fresh, err := ops.LoadTx(tx, is.ID)
 		if err != nil {
 			return err
 		}
+		qs := anyQuestions(fresh, st)
+		for n, q := range qs {
+			if n < len(asks) && asks[n] < index && q.Answered {
+				return ledger.ErrAbort
+			}
+		}
 		ts := ledger.Timestamp(tx.Time)
-		for _, q := range anyQuestions(fresh, st) {
+		for _, q := range qs {
 			if q.Open() {
 				is.Body = ops.NoteWithdrawn(is.Body, q.QID, ts)
 			}
@@ -213,4 +245,15 @@ func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job
 		}
 		return nil
 	})
+	if errors.Is(err, ledger.ErrAbort) {
+		// A poll that lost this way wrote its result.json, which would be kept as the step's.
+		if a.Branches[index].Kind == job.KindPoll {
+			_ = os.Remove(filepath.Join(s.Paths.StepDir(v.Issue.ID, st.Seq), "result.json"))
+		}
+		return nil
+	}
+	if err == nil {
+		s.forgetPolls(v, st, a)
+	}
+	return err
 }

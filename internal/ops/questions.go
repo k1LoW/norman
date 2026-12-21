@@ -153,9 +153,8 @@ func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (reso
 			return err
 		}
 		is := v.Issue
-		if is.State != ledger.StateWaiting {
-			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
-		}
+		// The question is looked at before the state, because a withdrawn question usually
+		// belongs to a job that has moved on to running, and that is what the human needs to hear.
 		q := v.Question(qid)
 		switch {
 		case q == nil:
@@ -166,6 +165,9 @@ func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (reso
 			return fmt.Errorf("%s was replaced after an ask-back", qid)
 		case q.Withdrawn:
 			return fmt.Errorf("%s was withdrawn because the job no longer waits for it", qid)
+		}
+		if is.State != ledger.StateWaiting {
+			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
 		}
 		resolved = ResolveAnswer(q, answer)
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionAnswers, fmt.Sprintf("- %s %s: %s", ledger.Timestamp(tx.Time), qid, oneLine(resolved)))
