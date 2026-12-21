@@ -582,3 +582,34 @@ func TestAnyAnswerWinsOverMessagesAndLeavesThemPending(t *testing.T) {
 		t.Fatalf("the answer must win and the message must be received once later: %q", got)
 	}
 }
+
+func TestAnySecondAnswerBeforeTheFinishIsRefused(t *testing.T) {
+	e := newEnv(t)
+	id, _, log := e.anyJob(twoAsksFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if len(qs) != 2 {
+		e.dump(id)
+		t.Fatalf("want two open questions, got %d", len(qs))
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[1].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	// No pass runs in between, so the step has not finished yet.
+	if got := e.state_(id); got != ledger.StateRunning {
+		t.Fatalf("the first answer decides the any, want running, got %s", got)
+	}
+	_, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1")
+	if err == nil || !strings.Contains(err.Error(), "withdrawn") {
+		t.Fatalf("an answer to the other question must be refused as withdrawn, got %v", err)
+	}
+	e.passes(3)
+	if got := readLog(t, log); got != "1:b1" {
+		e.dump(id)
+		t.Fatalf("the first answer must win: %q", got)
+	}
+	v, _ := job.Load(e.ctx, e.l, id)
+	if !strings.Contains(v.Issue.Body, "withdrawn") {
+		t.Fatalf("the issue body must note the withdrawal:\n%s", v.Issue.Body)
+	}
+}

@@ -173,7 +173,7 @@ func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (reso
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionAnswers, fmt.Sprintf("- %s %s: %s", ledger.Timestamp(tx.Time), qid, oneLine(resolved)))
 		remaining := 0
 		for _, o := range v.OpenQuestions() {
-			if o.QID != qid {
+			if o.QID != qid && !v.WithdrawnBy(q, o) {
 				remaining++
 			}
 		}

@@ -294,6 +294,14 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			if e.Decode(&d) == nil {
 				if q := qs[d.QID]; q != nil {
 					q.Answer, q.Answered, q.AnsweredIdx = d.Answer, true, i
+					// The first answer to a question of an any decides it, so the other questions
+					// of the any are withdrawn now rather than when the step finishes, and an
+					// answer to them in between is refused instead of being dropped.
+					for _, o := range v.Questions {
+						if withdrawnBy(steps, q, o) {
+							o.Withdrawn = true
+						}
+					}
 				}
 				v.lastAnswered, v.lastAnsweredIdx = e.Time, i
 			}
@@ -368,6 +376,25 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 		m.Received = received[m.ID]
 	}
 	return v
+}
+
+// withdrawnBy reports whether an answer to q withdraws the open question o, which holds when
+// both were asked by the same in-flight w.any() step.
+func withdrawnBy(steps map[int]*Step, q, o *QState) bool {
+	if o == q || !o.Open() || q.Source != "ask" || o.Source != "ask" || q.Seq == nil || o.Seq == nil || *q.Seq != *o.Seq {
+		return false
+	}
+	s := steps[*q.Seq]
+	return s != nil && s.Kind == KindAny && s.Finished == nil && q.AskedIdx > s.StartedIdx && o.AskedIdx > s.StartedIdx
+}
+
+// WithdrawnBy reports whether an answer to q would withdraw the open question o.
+func (v *View) WithdrawnBy(q, o *QState) bool {
+	steps := map[int]*Step{}
+	for _, s := range v.Steps {
+		steps[s.Seq] = s
+	}
+	return withdrawnBy(steps, q, o)
 }
 
 // ReceivedMessages returns the messages the step's result handed to the workflow.
@@ -660,6 +687,15 @@ func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 		case ledger.EvIssueAnswered:
 			var d AnsweredData
 			if e.Decode(&d) == nil {
+				// An answer to one question of an any withdraws the others, and an ask step
+				// has no other question of its seq, so the seq is closed as a whole.
+				if seq := open[d.QID]; seq != nil {
+					for qid, s := range open {
+						if s != nil && *s == *seq {
+							delete(open, qid)
+						}
+					}
+				}
 				delete(open, d.QID)
 				closeIfNone(e.Time)
 			}
