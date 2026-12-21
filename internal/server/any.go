@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,8 +57,12 @@ func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, 
 		case job.KindPoll:
 			r, failed, stop, err := s.anyPoll(ctx, v, st, i, b.Args, now)
 			switch {
-			case err != nil || stop:
+			case stop:
 				return false, err
+			case err != nil:
+				// Returning here would keep the later branches from being checked and the questions
+				// from being asked on every pass while the check keeps failing.
+				s.logf(slog.LevelWarn, "poll branch check", "job", ledger.ShortID(v.Issue.ID), "seq", st.Seq, "branch", i, "err", err)
 			case failed != "":
 				failures = append(failures, job.BranchError{Index: i, Reason: failed})
 			case r != nil:

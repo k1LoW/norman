@@ -692,3 +692,40 @@ func TestAnyRerunWonByAnAnswerKeepsNoResultOfTheEarlierPoll(t *testing.T) {
 		t.Fatalf("the any the answer won must not keep the result.json of the earlier run's poll:\n%s", b)
 	}
 }
+
+// badCwdFlow gives a poll branch a cwd that cannot be made and an interval shorter than the
+// server's 10s tick, beside a question and a deadline.
+const badCwdFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const r = w.any([
+    w.wait.poll(["true"], { every: "5s", until: () => false, cwd: String(w.params.f) + "/sub" }),
+    w.wait.ask("go?", ["yes"]),
+    w.wait.timer("1m"),
+  ]);
+  w.command(["sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", String(r.index), String(w.params.log)]);
+}`
+
+func TestAnyPollThatCannotRunLeavesTheOtherBranchesWaiting(t *testing.T) {
+	e := newEnv(t)
+	id, _, log := e.anyJob(badCwdFlow, map[string]any{})
+	base := time.Now()
+	var off time.Duration
+	e.srv.Now = func() time.Time { return base.Add(off) }
+	asked := false
+	for range 12 {
+		off += 10 * time.Second
+		e.srv.Pass(e.ctx)
+		if len(e.openQuestions(id)) > 0 {
+			asked = true
+		}
+	}
+	if !asked {
+		e.dump(id)
+		t.Fatal("want the question asked while the poll cannot run")
+	}
+	if got := readLog(t, log); got != "2" {
+		e.dump(id)
+		t.Fatalf("want the timer to win, got %q", got)
+	}
+}
