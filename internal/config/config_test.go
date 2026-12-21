@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoadPermissionMode(t *testing.T) {
@@ -34,6 +35,42 @@ func TestLoadPermissionMode(t *testing.T) {
 			}
 			if err == nil && c.Claude.PermissionMode != tt.want {
 				t.Fatalf("got %q, want %q", c.Claude.PermissionMode, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseDuration(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    time.Duration
+		wantErr bool
+	}{
+		{"7d", 7 * 24 * time.Hour, false},
+		{"1.5d", 36 * time.Hour, false},
+		{" 2d ", 48 * time.Hour, false},
+		{"72h", 72 * time.Hour, false},
+		{"1h30m", 90 * time.Minute, false},
+		{"30md", 0, true},
+		{"1h30d", 0, true},
+		{"72hd", 0, true},
+		{"3dd", 0, true},
+		{"1 d", 0, true},
+		{"d", 0, true},
+		{"Infd", 0, true},
+		{"NaNd", 0, true},
+		{"1e400d", 0, true},
+		{"72hours", 0, true},
+		{"", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			got, err := ParseDuration(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseDuration(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Fatalf("ParseDuration(%q) = %v, want %v", tt.in, got, tt.want)
 			}
 		})
 	}

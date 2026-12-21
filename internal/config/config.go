@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,11 +34,13 @@ func (d *Duration) UnmarshalYAML(unmarshal func(any) error) error {
 func (d Duration) MarshalYAML() (any, error) { return FormatDuration(time.Duration(d)), nil } //nostyle:recvtype
 
 // ParseDuration accepts Go durations plus a "d" (day) suffix, as used in workflows ("7d", "30d").
+// The number before "d" must be the whole rest of the string, so that a typo such as "30md" is
+// an error instead of 30 days.
 func ParseDuration(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
-	if strings.HasSuffix(s, "d") {
-		var n float64
-		if _, err := fmt.Sscanf(strings.TrimSuffix(s, "d"), "%g", &n); err != nil {
+	if num, ok := strings.CutSuffix(s, "d"); ok {
+		n, err := strconv.ParseFloat(num, 64)
+		if err != nil || math.IsNaN(n) || math.Abs(n) > float64(math.MaxInt64)/float64(24*time.Hour) {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
 		return time.Duration(n * float64(24*time.Hour)), nil
