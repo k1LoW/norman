@@ -111,7 +111,7 @@ export interface WaitPollOptions<T> {
 
 /** One branch of w.any(), made with w.wait. T is the value the branch gives when it wins. */
 export interface Wait<T> {
-  readonly __wait?: T;
+  readonly __wait: T;
 }
 
 export interface WaitBuilders {
