@@ -729,3 +729,43 @@ func TestAnyPollThatCannotRunLeavesTheOtherBranchesWaiting(t *testing.T) {
 		t.Fatalf("want the timer to win, got %q", got)
 	}
 }
+
+func TestAnyQuestionWithdrawnByAnAnswerIsNotedAtOnce(t *testing.T) {
+	e := newEnv(t)
+	id, _, _ := e.anyJob(twoAsksFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if len(qs) != 2 {
+		e.dump(id)
+		t.Fatalf("want two open questions, got %d", len(qs))
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[1].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Stop(e.ctx, e.l, id, "test"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	is, _, err := e.l.Current(e.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(is.Body, "withdrawn"); n != 1 {
+		t.Fatalf("want the withdrawal of %s noted once, got %d:\n%s", qs[0].QID, n, is.Body)
+	}
+}
+
+func TestAnyQuestionWithdrawnByAnAnswerIsNotedOnceWhenTheStepFinishes(t *testing.T) {
+	e := newEnv(t)
+	id, _, _ := e.anyJob(twoAsksFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[1].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	v, _ := job.Load(e.ctx, e.l, id)
+	if n := strings.Count(v.Issue.Body, "withdrawn"); n != 1 {
+		t.Fatalf("want the withdrawal noted once, got %d:\n%s", n, v.Issue.Body)
+	}
+}

@@ -271,8 +271,8 @@ func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job
 		}
 		ts := ledger.Timestamp(tx.Time)
 		for _, q := range qs {
-			// A question may already count as withdrawn, by the answer to another one.
-			if !q.Answered && !q.Replaced {
+			// A question withdrawn by the answer to another one was noted by that answer.
+			if !q.Answered && !q.Replaced && !q.Withdrawn {
 				is.Body = ops.NoteWithdrawn(is.Body, q.QID, ts)
 			}
 		}
