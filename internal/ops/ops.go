@@ -70,6 +70,9 @@ type NewOptions struct {
 	Parent    string
 	State     string // queued (default) or proposed
 	MaxDepth  int
+	// Node is which nodes may run the issue on a shared ledger, as "<name>", "!<name>", "any", or
+	// "!" for every node but this one. Empty means this node.
+	Node string
 }
 
 // New files an issue on main together with its issue.created event.
@@ -90,9 +93,13 @@ func New(ctx context.Context, l *ledger.Ledger, o NewOptions) (*ledger.Issue, er
 	if createdBy == "" {
 		createdBy = "human"
 	}
+	node, err := nodeSpec(ctx, l, o.Node)
+	if err != nil {
+		return nil, err
+	}
 	is := &ledger.Issue{
 		ID: id.String(), Workflow: o.Workflow, Subject: subject, Params: o.Params,
-		State: state, Parent: o.Parent, CreatedBy: createdBy, Body: strings.TrimRight(o.Body, "\n") + "\n",
+		State: state, Parent: o.Parent, CreatedBy: createdBy, Node: node, Body: strings.TrimRight(o.Body, "\n") + "\n",
 	}
 	// A subject given already normalized leaves subject_raw out, so a server still running an
 	// older norman, whose schema has no subject_raw, can read the issue.
@@ -141,6 +148,27 @@ func New(ctx context.Context, l *ledger.Ledger, o NewOptions) (*ledger.Issue, er
 		return nil, err
 	}
 	return is, nil
+}
+
+// nodeSpec resolves the node affinity given to norman new. On a ledger that is not shared it
+// stays empty, so that the issue file reads the same as before nodes existed.
+func nodeSpec(ctx context.Context, l *ledger.Ledger, spec string) (string, error) {
+	if !l.Shared(ctx) {
+		if spec != "" {
+			return "", errors.New("a node can be chosen only when the ledger is shared (node.name in the config and a mirror)")
+		}
+		return "", nil
+	}
+	switch spec {
+	case "":
+		return l.Node, nil
+	case "!":
+		return "!" + l.Node, nil
+	}
+	if !ledger.ValidNodeSpec(spec) {
+		return "", fmt.Errorf("node %q must be a node name, !<name>, ! or any", spec)
+	}
+	return spec, nil
 }
 
 func workflowExists(tx *ledger.Tx, name string) (bool, error) {

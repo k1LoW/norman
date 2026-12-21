@@ -60,6 +60,7 @@ type Server struct {
 	passMu         sync.Mutex
 	idleSince      map[string]time.Time // attempt -> first pass that saw the agent idle without a result
 	mirror         mirrorState
+	shared         sharedState
 }
 
 func New(l *ledger.Ledger, cfg *config.Config, stateDir, exe string, h herdr.Herdr, log *slog.Logger) *Server {
@@ -124,6 +125,9 @@ func (s *Server) Run(ctx context.Context) error {
 
 	go s.watchRefs(ctx)
 	go s.subscribeGlobal(ctx)
+	if s.L.Shared(ctx) {
+		s.claimRunningJobs(ctx)
+	}
 	s.recover(ctx)
 	// In the background, because the first start after an upgrade may delete gigabytes, and the
 	// jobs it touches are over, so no pass acts on them.
@@ -140,7 +144,11 @@ func (s *Server) Run(ctx context.Context) error {
 		case <-t.C:
 		}
 		// Before Pass, which returns early while Herdr is down; the relay does not need Herdr.
-		s.syncMirror(ctx)
+		if s.L.Shared(ctx) {
+			s.syncShared(ctx)
+		} else {
+			s.syncMirror(ctx)
+		}
 		s.Pass(ctx)
 	}
 }

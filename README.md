@@ -58,6 +58,29 @@ flowchart LR
 
 On another machine, clone the GitHub repo and run `norman init` in it. The ledger starts from what is on GitHub. To add or change the GitHub copy later, use `norman mirror set <url>`, and check it with `norman mirror`.
 
+### Running on several machines
+
+Run norman on more than one machine at once by giving each one a name. Set `node.name` in `~/.config/norman/config.yaml` on every machine that shares the ledger, and give the ledger a mirror (the GitHub repo above). A ledger without both is used from one machine, as before. Give each machine its own name, and set it on every machine before running more than one at a time, since a machine without a name does not take part in the claims below.
+
+```yaml
+node:
+  name: work-mac
+```
+
+Each machine keeps its own ledger and meets the others on the mirror. The server merges `main` with the mirror's every 15 seconds or so. Before it starts a job, it claims the job on the mirror, so that no two machines run the same job. A job runs to its end on the machine that claimed it, since its panes and worktrees live there.
+
+An issue runs on the machine it was filed on, unless `norman new --node` says otherwise.
+
+| `--node` | Who runs it |
+|---|---|
+| (none) | this machine |
+| `<name>` | the machine named `<name>` |
+| `any` | any machine with a free slot |
+| `!<name>` | any machine but `<name>` |
+| `!` | any machine but this one |
+
+An issue no machine can take, such as one for `!` when no other machine is running, stays queued. Answer, tell, stop or retry a job on the machine that runs it. The other machines refuse and name that machine. When `main` here and on the mirror change the same file, `main` is not pushed until you merge them, and the other machines do not see what changed here. Pull both into your working repo, resolve, and `git push origin`.
+
 `norman init` also records the ledger path in `~/.config/norman/config.yaml`, but only when no ledger is set there yet. If the config already points to another ledger, it is left unchanged and the other commands keep using that one. To use the new ledger, pass `--ledger`, set `NORMAN_LEDGER`, or edit `ledger:` yourself. If your Herdr session is not named `default`, set it there too.
 
 ```yaml
@@ -83,7 +106,7 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 |---|---|
 | `norman init` | Set up the current git repo as the place to edit a new ledger |
 | `norman mirror` / `norman mirror set <url>` / `norman mirror unset` | Show, set or remove where `main` is relayed to, such as a GitHub repo |
-| `norman new <workflow> [subject]` | File an issue (`-m <text>` or `-F <file>` for the body, `-F -` for stdin, `--param k=v` to pass parameters) |
+| `norman new <workflow> [subject]` | File an issue (`-m <text>` or `-F <file>` for the body, `-F -` for stdin, `--param k=v` to pass parameters, `--node` to choose the machine on a [shared ledger](#running-on-several-machines)) |
 | `norman ls` / `norman show <id>` | List issues (`--all` to include done and canceled ones), or show an issue, its history and the size of its job directory (`--json`) |
 | `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes, and print it. Returns with nothing after `wait.idle_return`. Does not start the server (`--json`, `--known <id>` to skip items already shown, `--since <time>` to report jobs done from that time, now by default) |
 | `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
@@ -219,6 +242,8 @@ $ gh skill install k1LoW/norman --all
 
 ```yaml
 ledger: ""             # written by norman init
+node:
+  name: ""             # this machine's name, to share the ledger with other machines
 herdr:
   session: default
 limits:
