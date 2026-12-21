@@ -613,3 +613,82 @@ func TestAnySecondAnswerBeforeTheFinishIsRefused(t *testing.T) {
 		t.Fatalf("the issue body must note the withdrawal:\n%s", v.Issue.Body)
 	}
 }
+
+// TestAnyCommitsNoResultOfAPollThatDidNotWin runs a poll check that finds until true and stops
+// there, as a crash before the commit would, then lets an answer win.
+func TestAnyCommitsNoResultOfAPollThatDidNotWin(t *testing.T) {
+	e := newEnv(t)
+	id, marker, log := e.anyJob(askOrPollFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatalf("want one open question, got %d", len(qs))
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o600)
+	v, _ := job.Load(e.ctx, e.l, id)
+	st := v.InFlight()
+	var a job.AnyArgs
+	_ = json.Unmarshal(st.Args, &a)
+	if r, _, _, err := e.srv.anyPoll(e.ctx, v, st, 1, a.Branches[1].Args, time.Now().Add(2*time.Minute)); err != nil || r == nil {
+		t.Fatalf("want the check to find until true: %v %v", r, err)
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o600)
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	if got := readLog(t, log); got != "0:yes" {
+		e.dump(id)
+		t.Fatalf("want the answer to win, got %q", got)
+	}
+	_, head, _ := e.l.Head(e.ctx, id)
+	if b, ok, _ := e.l.Repo.ReadFile(e.ctx, head, "jobs/"+id+"/steps/0/result.json"); ok {
+		t.Fatalf("the any the answer won must not keep a poll's result.json:\n%s", b)
+	}
+}
+
+// rerunAnyFlow lets a retry run a finished any again: the command fails and is caught, and the
+// workflow throws after the any when its poll won.
+const rerunAnyFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  try { w.command(["test", "-f", String(w.params.ok)]); } catch (e) {}
+  const r = w.any([
+    w.wait.poll(["cat", String(w.params.f)], { every: "1m", until: (o: { state: string }) => o.state !== "OPEN" }),
+    w.wait.ask("go?", ["yes"]),
+  ]);
+  if (r.index === 0) throw new Error("merged");
+}`
+
+func TestAnyRerunWonByAnAnswerKeepsNoResultOfTheEarlierPoll(t *testing.T) {
+	e := newEnv(t)
+	okFile := filepath.Join(t.TempDir(), "ok")
+	id, marker, _ := e.anyJob(rerunAnyFlow, map[string]any{"ok": okFile})
+	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o600)
+	e.passes(4)
+	if got := e.state_(id); got != ledger.StateFailed {
+		e.dump(id)
+		t.Fatalf("want failed by the throw, got %s", got)
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o600)
+	_ = os.WriteFile(okFile, nil, 0o600)
+	e.retry(id)
+	qs := e.openQuestions(id)
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatalf("want the any to run again and ask, got %d open questions", len(qs))
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", got)
+	}
+	_, head, _ := e.l.Head(e.ctx, id)
+	if b, ok, _ := e.l.Repo.ReadFile(e.ctx, head, "jobs/"+id+"/steps/1/result.json"); ok {
+		t.Fatalf("the any the answer won must not keep the result.json of the earlier run's poll:\n%s", b)
+	}
+}

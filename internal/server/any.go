@@ -26,7 +26,8 @@ func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, 
 	var a job.AnyArgs
 	_ = json.Unmarshal(st.Args, &a)
 	if e := invalidBranch(a.Branches); e != nil {
-		return true, s.finishStep(ctx, v, st, "failed", job.AnyResult{Errors: []job.BranchError{*e}}, fmt.Sprintf("branch %d: %s", e.Index, e.Reason), nil)
+		s.clearAnyResult(v, st)
+		return true, s.finishStep(ctx, v, st, "failed", job.AnyResult{Errors: []job.BranchError{*e}}, fmt.Sprintf("branch %d: %s", e.Index, e.Reason), dropAnyResult(st))
 	}
 	qs := anyQuestions(v, st)
 	if i, q := answeredAsk(a, qs); q != nil {
@@ -66,11 +67,12 @@ func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, 
 	}
 	if len(failures) == len(a.Branches) {
 		s.forgetPolls(v, st, a)
+		s.clearAnyResult(v, st)
 		reasons := make([]string, len(failures))
 		for i, f := range failures {
 			reasons[i] = strconv.Itoa(f.Index) + ": " + f.Reason
 		}
-		return true, s.finishStep(ctx, v, st, "failed", job.AnyResult{Errors: failures}, "every branch failed ("+strings.Join(reasons, "; ")+")", nil)
+		return true, s.finishStep(ctx, v, st, "failed", job.AnyResult{Errors: failures}, "every branch failed ("+strings.Join(reasons, "; ")+")", dropAnyResult(st))
 	}
 	if len(asks) > 0 && len(qs) == 0 {
 		seq := st.Seq
@@ -185,11 +187,7 @@ func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, 
 		return nil, "", false, nil
 	}
 	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
-	r = &CommandResult{OK: true, Status: "succeeded", StdoutTail: tail(stdout.Bytes(), 4000), StderrTail: tail(stderr.Bytes(), 4000), Dir: dir, Outputs: outputs}
-	if err := writeJSON(filepath.Join(dir, "result.json"), r); err != nil {
-		return nil, "", false, err
-	}
-	return r, "", false, nil
+	return &CommandResult{OK: true, Status: "succeeded", StdoutTail: tail(stdout.Bytes(), 4000), StderrTail: tail(stderr.Bytes(), 4000), Dir: dir, Outputs: outputs}, "", false, nil
 }
 
 // pollTimeout returns the timeout of a poll branch and whether it was given. It reads the raw
@@ -236,6 +234,17 @@ func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job
 	if err != nil {
 		return err
 	}
+	// result.json is written only here, right before the commit that takes it, and removed for
+	// any other winner, also from the ledger, so that the step's files never hold a poll result
+	// that did not win, from a crash before the commit or from the run before a retry.
+	r, isPoll := value.(*CommandResult)
+	if isPoll {
+		if err := writeJSON(filepath.Join(s.Paths.StepDir(v.Issue.ID, st.Seq), "result.json"), r); err != nil {
+			return err
+		}
+	} else {
+		s.clearAnyResult(v, st)
+	}
 	err = s.finishStep(ctx, v, st, "succeeded", job.AnyResult{Index: &index, Value: raw}, "", func(tx *ledger.Tx, is *ledger.Issue) error {
 		fresh, err := ops.LoadTx(tx, is.ID)
 		if err != nil {
@@ -244,6 +253,11 @@ func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job
 		qs := anyQuestions(fresh, st)
 		if i, q := answeredAsk(a, qs); q != nil && i != index {
 			return ledger.ErrAbort
+		}
+		if !isPoll {
+			if err := dropAnyResult(st)(tx, is); err != nil {
+				return err
+			}
 		}
 		ts := ledger.Timestamp(tx.Time)
 		for _, q := range qs {
@@ -258,14 +272,24 @@ func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job
 		return nil
 	})
 	if errors.Is(err, ledger.ErrAbort) {
-		// A poll that lost this way wrote its result.json, which would be kept as the step's.
-		if a.Branches[index].Kind == job.KindPoll {
-			_ = os.Remove(filepath.Join(s.Paths.StepDir(v.Issue.ID, st.Seq), "result.json"))
-		}
+		s.clearAnyResult(v, st)
 		return nil
 	}
 	if err == nil {
 		s.forgetPolls(v, st, a)
 	}
 	return err
+}
+
+func (s *Server) clearAnyResult(v *job.View, st *job.Step) {
+	_ = os.Remove(filepath.Join(s.Paths.StepDir(v.Issue.ID, st.Seq), "result.json"))
+}
+
+// dropAnyResult removes from the ledger a result.json that a poll of the run before a retry won
+// with, since the step's files are kept in the ledger across attempts.
+func dropAnyResult(st *job.Step) func(*ledger.Tx, *ledger.Issue) error {
+	return func(tx *ledger.Tx, is *ledger.Issue) error {
+		tx.Delete(fmt.Sprintf("jobs/%s/steps/%d/result.json", is.ID, st.Seq))
+		return nil
+	}
 }
