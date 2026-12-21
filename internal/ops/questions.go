@@ -210,17 +210,20 @@ func AskBack(ctx context.Context, l *ledger.Ledger, id, qid, text string) error 
 			return err
 		}
 		is := v.Issue
-		if is.State != ledger.StateWaiting {
-			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
-		}
 		q := v.Question(qid)
+		// The question is looked at before the state, for the same reason as in Answer.
 		switch {
 		case q == nil:
 			return fmt.Errorf("issue %s has no question %s", id, qid)
+		case q.Withdrawn:
+			return fmt.Errorf("%s was withdrawn because the job no longer waits for it", qid)
 		case !q.Open():
 			return fmt.Errorf("%s is already answered or replaced", qid)
 		case q.Source == "ask" || q.Source == "blocked":
 			return fmt.Errorf("%s did not come from the agent's work; answer it instead", qid)
+		}
+		if is.State != ledger.StateWaiting {
+			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
 		}
 		is.Body = appendUnderQuestion(is.Body, qid, fmt.Sprintf("  - %s asked back. %s", ledger.Timestamp(tx.Time), oneLine(text)))
 		if err := tx.PutIssue(is); err != nil {

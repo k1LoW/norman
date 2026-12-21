@@ -769,3 +769,21 @@ func TestAnyQuestionWithdrawnByAnAnswerIsNotedOnceWhenTheStepFinishes(t *testing
 		t.Fatalf("want the withdrawal noted once, got %d:\n%s", n, v.Issue.Body)
 	}
 }
+
+func TestAskBackOnAWithdrawnQuestionSaysSo(t *testing.T) {
+	e := newEnv(t)
+	id, marker, _ := e.anyJob(pollThenPollFlow, map[string]any{})
+	e.passes(2)
+	qs := e.openQuestions(id)
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatal("want one open question")
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"MERGED"}`), 0o600)
+	e.later(2 * time.Minute)
+	e.passes(3)
+	err := ops.AskBack(e.ctx, e.l, id, qs[0].QID, "why?")
+	if err == nil || !strings.Contains(err.Error(), "withdrawn") {
+		t.Fatalf("want askback refused as withdrawn, got %v", err)
+	}
+}
