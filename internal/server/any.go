@@ -1,0 +1,216 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/k1LoW/norman/internal/config"
+	"github.com/k1LoW/norman/internal/job"
+	"github.com/k1LoW/norman/internal/ledger"
+	"github.com/k1LoW/norman/internal/ops"
+)
+
+// stepAny advances a w.any() step. Branches are checked in order and the first one found done
+// wins, so when several are done in one pass the lowest index wins. A poll is not checked once
+// a branch before it has won.
+func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, error) {
+	var a job.AnyArgs
+	_ = json.Unmarshal(st.Args, &a)
+	if e := invalidBranch(a.Branches); e != nil {
+		return true, s.finishStep(ctx, v, st, "failed", job.AnyResult{Errors: []job.BranchError{*e}}, fmt.Sprintf("branch %d: %s", e.Index, e.Reason), nil)
+	}
+	now := s.Now()
+	qs := anyQuestions(v, st)
+	var asks []job.Question
+	var failures []job.BranchError
+	for i, b := range a.Branches {
+		switch b.Kind {
+		case job.KindAsk:
+			n := len(asks)
+			var q job.AskArgs
+			_ = json.Unmarshal(b.Args, &q)
+			asks = append(asks, job.Question{Question: q.Question, Options: q.Options})
+			if n < len(qs) && qs[n].Answered {
+				return true, s.finishAny(ctx, v, st, a, i, qs[n].Answer)
+			}
+		case job.KindMessages:
+			if ms := v.PendingMessages(); len(ms) > 0 {
+				return true, s.finishAny(ctx, v, st, a, i, ms)
+			}
+		case job.KindTimer:
+			var t job.TimerArgs
+			_ = json.Unmarshal(b.Args, &t)
+			d, _ := config.ParseDuration(t.After)
+			if now.Sub(st.Started) >= time.Duration(d) {
+				return true, s.finishAny(ctx, v, st, a, i, nil)
+			}
+		case job.KindPoll:
+			r, failed, stop, err := s.anyPoll(ctx, v, st, i, b.Args, now)
+			switch {
+			case err != nil || stop:
+				return false, err
+			case failed != "":
+				failures = append(failures, job.BranchError{Index: i, Reason: failed})
+			case r != nil:
+				return true, s.finishAny(ctx, v, st, a, i, r)
+			}
+		}
+	}
+	if len(failures) == len(a.Branches) {
+		s.forgetPolls(v, st, a)
+		reasons := make([]string, len(failures))
+		for i, f := range failures {
+			reasons[i] = strconv.Itoa(f.Index) + ": " + f.Reason
+		}
+		return true, s.finishStep(ctx, v, st, "failed", job.AnyResult{Errors: failures}, "every branch failed ("+strings.Join(reasons, "; ")+")", nil)
+	}
+	if len(asks) > 0 && len(qs) == 0 {
+		seq := st.Seq
+		_, err := ops.Wait(ctx, s.L, v.Issue.ID, &seq, "ask", asks, false)
+		return false, err
+	}
+	return false, nil
+}
+
+// invalidBranch reports a duration that cannot be parsed. It fails the step at once, since
+// leaving such a branch out would let a typo turn a deadline into no deadline.
+func invalidBranch(bs []job.Branch) *job.BranchError {
+	check := func(i int, name, spec string) *job.BranchError {
+		if d, err := config.ParseDuration(spec); err != nil || d <= 0 {
+			return &job.BranchError{Index: i, Reason: fmt.Sprintf("invalid %s %q", name, spec)}
+		}
+		return nil
+	}
+	for i, b := range bs {
+		switch b.Kind {
+		case job.KindTimer:
+			var t job.TimerArgs
+			_ = json.Unmarshal(b.Args, &t)
+			if r := check(i, "after", t.After); r != nil {
+				return r
+			}
+		case job.KindPoll:
+			var c job.CommandArgs
+			_ = json.Unmarshal(b.Args, &c)
+			if r := check(i, "every", c.Every); r != nil {
+				return r
+			}
+			if c.Timeout != "" {
+				if r := check(i, "timeout", c.Timeout); r != nil {
+					return r
+				}
+			}
+		case job.KindAsk, job.KindMessages:
+		default:
+			return &job.BranchError{Index: i, Reason: fmt.Sprintf("unknown kind %q", b.Kind)}
+		}
+	}
+	return nil
+}
+
+// anyQuestions returns the questions the step's ask branches asked in this attempt, in branch
+// order.
+func anyQuestions(v *job.View, st *job.Step) []*job.QState {
+	var out []*job.QState
+	for _, q := range v.Questions {
+		if q.Source == "ask" && q.Seq != nil && *q.Seq == st.Seq && q.AskedIdx > st.StartedIdx && !q.Replaced {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// anyPoll runs a check of poll branch i when it is due. It returns the result when until
+// returned true, and failed when the branch timed out. stop is set when the job was failed.
+func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, raw json.RawMessage, now time.Time) (r *CommandResult, failed string, stop bool, err error) {
+	var a job.CommandArgs
+	_ = json.Unmarshal(raw, &a)
+	if a.Timeout != "" {
+		if d, _ := config.ParseDuration(a.Timeout); now.Sub(st.Started) > time.Duration(d) {
+			return nil, "poll timed out", false, nil
+		}
+	}
+	key := pollKey(v, st, i)
+	s.mu.Lock()
+	last, seen := s.pollLast[key]
+	if seen && now.Sub(last) < s.timeout(a.Every, config.Duration(time.Minute)) {
+		s.mu.Unlock()
+		return nil, "", false, nil
+	}
+	s.pollLast[key] = now
+	s.mu.Unlock()
+	stdout, stderr, ok, err := s.pollCheck(ctx, v, a)
+	if err != nil || !ok {
+		return nil, "", false, err
+	}
+	outputs := outputsOf(stdout.Bytes())
+	probe, err := json.Marshal(struct {
+		Branch  int             `json:"branch"`
+		Outputs json.RawMessage `json:"outputs"`
+	}{i, outputs})
+	if err != nil {
+		return nil, "", false, err
+	}
+	until, err := s.evalUntil(ctx, v, st, probe)
+	if err != nil || until == nil {
+		return nil, "", true, err
+	}
+	if !*until {
+		return nil, "", false, nil
+	}
+	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
+	r = &CommandResult{OK: true, Status: "succeeded", StdoutTail: tail(stdout.Bytes(), 4000), StderrTail: tail(stderr.Bytes(), 4000), Dir: dir, Outputs: outputs}
+	if err := writeJSON(filepath.Join(dir, "result.json"), r); err != nil {
+		return nil, "", false, err
+	}
+	return r, "", false, nil
+}
+
+// pollKey is keyed by attempt like a poll step's, and by branch so that the polls of one step
+// keep their own intervals.
+func pollKey(v *job.View, st *job.Step, branch int) string {
+	return v.Issue.ID + "/" + strconv.Itoa(st.Seq) + "/" + st.Attempt + "/" + strconv.Itoa(branch)
+}
+
+func (s *Server) forgetPolls(v *job.View, st *job.Step, a job.AnyArgs) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, b := range a.Branches {
+		if b.Kind == job.KindPoll {
+			delete(s.pollLast, pollKey(v, st, i))
+		}
+	}
+}
+
+// finishAny ends the step with branch index as the winner. The questions of the other ask
+// branches are withdrawn in the same commit, and the job leaves waiting, since nothing it asked
+// is open any more. Which questions are still open is read in the commit, because an answer
+// may land after v was loaded.
+func (s *Server) finishAny(ctx context.Context, v *job.View, st *job.Step, a job.AnyArgs, index int, value any) error {
+	s.forgetPolls(v, st, a)
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return s.finishStep(ctx, v, st, "succeeded", job.AnyResult{Index: &index, Value: raw}, "", func(tx *ledger.Tx, is *ledger.Issue) error {
+		fresh, err := ops.LoadTx(tx, is.ID)
+		if err != nil {
+			return err
+		}
+		ts := ledger.Timestamp(tx.Time)
+		for _, q := range anyQuestions(fresh, st) {
+			if q.Open() {
+				is.Body = ops.NoteWithdrawn(is.Body, q.QID, ts)
+			}
+		}
+		if is.State == ledger.StateWaiting {
+			is.State = ledger.StateRunning
+		}
+		return nil
+	})
+}

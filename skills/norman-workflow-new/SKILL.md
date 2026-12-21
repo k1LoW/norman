@@ -33,6 +33,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 | `w.poll(argv, { every, timeout, until, label?, state?, cwd?, wakeOnMessage? })` | Runs the command every `every` until `until(outputs)` returns true. With `wakeOnMessage`, it also ends as soon as a message from `norman tell` waits, and returns it in `messages` |
 | `w.ask(question, options?)` | Asks a human and returns the answer |
 | `w.messages()` | Returns the messages told to the job with `norman tell` that it has not received yet, each `{ id, text }` |
+| `w.any([w.wait.ask(...), w.wait.poll(argv, { every, until, timeout?, cwd? }), w.wait.messages(), w.wait.timer(after)])` | Waits for the branches and returns the first that wins as `{ index, value }`, like `Promise.any`. A failed branch drops out, a losing question is withdrawn, and it throws only when every branch fails |
 | `w.worktree({ branch, repo?, existing? })` | Makes a worktree of the repo (found with ghq) and returns `{ repo, branch, path, claimed }` |
 | `w.session()` | A value that lets several `w.agent()` calls share one claude conversation |
 | `fail(reason)` | Fails the job. It cannot be caught |
@@ -43,7 +44,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 
 - **The workflow cannot touch the world.** There is no `fetch`, timer, `console`, file or environment API, and npm packages cannot be imported. Anything outside goes through `w.command()`, `w.poll()` or `w.agent()`.
 - **Keep it deterministic.** norman replays the workflow from the top every time it wakes up, and each SDK call returns its recorded result. The calls must come in the same order with the same arguments on every replay, or the job fails. Branch only on step results, `w.subject`, `w.params`, `w.request` and the clock. `Date` returns the commit time of the last step the replay has passed, and `Math.random` is seeded from the job id, so both are safe.
-- **Every step has an end.** Give `timeout` where the defaults do not fit, and give `w.poll()` a `timeout`.
+- **Every step has an end.** Give `timeout` where the defaults do not fit, and give `w.poll()` a `timeout`. A `w.any()` ends when a branch wins, so put a `w.wait.timer()` beside a question or a poll that may never end.
 - **A failed step throws.** The job fails unless the step has `allowFailure: true`, in which case check `ok`. A result that is merely bad, such as review findings, belongs in `outputs`, not in a failure.
 - **Ask for structured results.** When the workflow branches on what a worker found, declare `outputs` with `s` and read `r.outputs`. Do not parse `summary`.
 - **Name files, not paths, in prompts.** norman tells the worker where its step directory is. Use `r.dir` afterwards to reach the files, such as `` `${r.dir}/report.html` ``.

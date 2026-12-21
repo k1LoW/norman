@@ -88,7 +88,7 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 | `norman wait` | Block until something needs a human (a question, a failure or an `external` wait) or a job finishes, and print it. Returns with nothing after `wait.idle_return`. Does not start the server (`--json`, `--known <id>` to skip items already shown, `--since <time>` to report jobs done from that time, now by default) |
 | `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question |
-| `norman tell <id> <message>` | Tell a running job something new. Its workflow receives it with `w.messages()` or from a `w.poll()` with `wakeOnMessage`, and `norman show` lists it until then |
+| `norman tell <id> <message>` | Tell a running job something new. Its workflow receives it with `w.messages()`, from a `w.poll()` with `wakeOnMessage`, or from a `w.wait.messages()` branch of `w.any()`, and `norman show` lists it until then |
 | `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean` |
 | `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
 | `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them, and remove the scratch files in its job directory. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
@@ -154,6 +154,20 @@ export default function count(w: Workflow) {
     w.ask(`There are ${r.outputs.n} TODOs. Go on?`, ["yes", "no"]);
   }
 }
+```
+
+To wait for whichever of several things happens first, pass waits made with `w.wait` to `w.any()`. It works like `Promise.any`. The first branch that succeeds wins, a branch that fails (a poll that timed out) drops out, and it throws only when every branch fails. A question that loses is withdrawn, so it no longer shows up in `norman wait`.
+
+```ts
+const r = w.any([
+  w.wait.ask("Post these findings as pending comments?", ["yes", "no"]),
+  w.wait.poll(["gh", "pr", "view", num, "-R", repo, "--json", "state"], {
+    every: "10m",
+    until: (o: { state: string }) => o.state !== "OPEN",
+  }),
+  w.wait.timer("3d"),
+]);
+if (r.index !== 0) return; // merged, closed or nobody answered in time
 ```
 
 To keep working until a time, loop on the clock.

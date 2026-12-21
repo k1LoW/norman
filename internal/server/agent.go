@@ -772,9 +772,10 @@ func (s *Server) finishAgent(ctx context.Context, a *agentCtx, status string, r 
 		status = "failed"
 	}
 	adopted := s.adoptWorktrees(ctx, a)
-	return s.finishStep(ctx, a.v, a.st, status, out, reason, func(is *ledger.Issue) {
+	return s.finishStep(ctx, a.v, a.st, status, out, reason, func(_ *ledger.Tx, is *ledger.Issue) error {
 		// Later steps default to the first worktree, so adopted ones go first.
 		is.Worktrees = append(adopted, is.Worktrees...)
+		return nil
 	})
 }
 

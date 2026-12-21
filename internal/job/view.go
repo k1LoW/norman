@@ -26,7 +26,11 @@ const (
 	KindSession  = "session"
 	KindWorktree = "worktree"
 	KindMessages = "messages"
+	KindAny      = "any"
 )
+
+// KindTimer is a kind of w.any() branch only; it is never a step of its own.
+const KindTimer = "timer"
 
 // Delivery kinds recorded in step.delivered.
 const (
@@ -174,10 +178,12 @@ type QState struct {
 	// AnsweredIdx is the position of the issue.answered event, -1 while unanswered.
 	AnsweredIdx int
 	Replaced    bool
-	AskedBack   []string
+	// Withdrawn is set on a question of a w.any() step that another branch won.
+	Withdrawn bool
+	AskedBack []string
 }
 
-func (q *QState) Open() bool { return !q.Answered && !q.Replaced }
+func (q *QState) Open() bool { return !q.Answered && !q.Replaced && !q.Withdrawn }
 
 type View struct {
 	Issue  *ledger.Issue
@@ -252,6 +258,13 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				if s := steps[d.Seq]; s != nil {
 					s.Finished = &d
 					s.FinishedAt = e.Time
+					if s.Kind == KindAny {
+						for _, q := range v.Questions {
+							if q.Source == "ask" && q.Seq != nil && *q.Seq == d.Seq && q.AskedIdx > s.StartedIdx && q.Open() {
+								q.Withdrawn = true
+							}
+						}
+					}
 				}
 			}
 		case ledger.EvStepPolled:
@@ -371,6 +384,17 @@ func (s *Step) ReceivedMessages() []Message {
 		var r MessagesResult
 		_ = json.Unmarshal(s.Finished.Result, &r)
 		return r.Messages
+	case KindAny:
+		var a AnyArgs
+		var r AnyResult
+		if json.Unmarshal(s.Args, &a) != nil || json.Unmarshal(s.Finished.Result, &r) != nil || r.Index == nil {
+			return nil
+		}
+		if i := *r.Index; i >= 0 && i < len(a.Branches) && a.Branches[i].Kind == KindMessages {
+			var ms []Message
+			_ = json.Unmarshal(r.Value, &ms)
+			return ms
+		}
 	}
 	return nil
 }
@@ -424,11 +448,11 @@ func rewindFrom(steps map[int]*Step, workflowThrew bool) int {
 }
 
 // threw reports whether the step's failure was thrown into the workflow, following sdk.js: agent
-// and command throw unless called with allowFailure, poll always throws, and worktree, ask and
-// session return their result without throwing.
+// and command throw unless called with allowFailure, poll and any always throw, and worktree, ask
+// and session return their result without throwing.
 func threw(s *Step) bool {
 	switch s.Kind {
-	case KindPoll:
+	case KindPoll, KindAny:
 		return true
 	case KindAgent, KindCommand:
 		var a struct {
@@ -726,6 +750,34 @@ type CommandArgs struct {
 type AskArgs struct {
 	Question string   `json:"question"`
 	Options  []string `json:"options"`
+}
+
+// AnyArgs are the args of w.any(), one wait per branch.
+type AnyArgs struct {
+	Branches []Branch `json:"branches"`
+}
+
+// Branch is one wait of w.any(). Args are AskArgs, CommandArgs, TimerArgs or empty for messages.
+type Branch struct {
+	Kind string          `json:"kind"`
+	Args json.RawMessage `json:"args"`
+}
+
+type TimerArgs struct {
+	After string `json:"after"`
+}
+
+// AnyResult is the result of w.any(). Index and Value are set when a branch won, Errors when
+// every branch failed.
+type AnyResult struct {
+	Index  *int            `json:"index,omitempty"`
+	Value  json.RawMessage `json:"value,omitempty"`
+	Errors []BranchError   `json:"errors,omitempty"`
+}
+
+type BranchError struct {
+	Index  int    `json:"index"`
+	Reason string `json:"reason"`
 }
 
 type WorktreeArgs struct {

@@ -32,6 +32,11 @@ func OfferPermission(qs []job.Question) []job.Question {
 	return out
 }
 
+// LoadTx builds the view of job id as of the commit tx builds on.
+func LoadTx(tx *ledger.Tx, id string) (*job.View, error) {
+	return loadTx(tx, id)
+}
+
 func loadTx(tx *ledger.Tx, id string) (*job.View, error) {
 	l := tx.Ledger()
 	evs, err := l.EventsAt(tx.Context(), tx.Base, id)
@@ -121,6 +126,12 @@ func appendUnderQuestion(body, qid, line string) string {
 	return strings.Join(out, "\n")
 }
 
+// NoteWithdrawn notes under the question qid in body that it was withdrawn, because another
+// branch of its w.any() won.
+func NoteWithdrawn(body, qid, ts string) string {
+	return appendUnderQuestion(body, qid, fmt.Sprintf("  - %s withdrawn", ts))
+}
+
 // ResolveAnswer maps an option number to the option text.
 func ResolveAnswer(q *job.QState, answer string) string {
 	if n, err := strconv.Atoi(strings.TrimSpace(answer)); err == nil && n >= 1 && n <= len(q.Options) {
@@ -153,6 +164,8 @@ func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (reso
 			return fmt.Errorf("%s is already answered: %s", qid, q.Answer)
 		case q.Replaced:
 			return fmt.Errorf("%s was replaced after an ask-back", qid)
+		case q.Withdrawn:
+			return fmt.Errorf("%s was withdrawn because the job no longer waits for it", qid)
 		}
 		resolved = ResolveAnswer(q, answer)
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionAnswers, fmt.Sprintf("- %s %s: %s", ledger.Timestamp(tx.Time), qid, oneLine(resolved)))

@@ -1,4 +1,4 @@
-// norman-sdk-version: 5
+// norman-sdk-version: 6
 // Type definitions for the norman workflow SDK. Placed by `norman init` / `norman types`.
 // Do not edit: `norman types` overwrites this file.
 
@@ -101,11 +101,49 @@ export interface PollOptions<T> {
   wakeOnMessage?: boolean;
 }
 
+export interface WaitPollOptions<T> {
+  every: string;
+  /** Leave it out to keep checking until another branch wins. A timed out poll drops out. */
+  timeout?: string;
+  until: (outputs: T) => boolean;
+  cwd?: string;
+}
+
+/** One branch of w.any(), made with w.wait. T is the value the branch gives when it wins. */
+export interface Wait<T> {
+  readonly __wait?: T;
+}
+
+export interface WaitBuilders {
+  /** Wins with the answer. The question is withdrawn when another branch wins. */
+  ask(question: string, options?: string[]): Wait<string>;
+  /** Wins with the check that made until return true. */
+  poll<T = any>(argv: string[], opts: WaitPollOptions<T>): Wait<CommandResult<T>>;
+  /** Wins with the messages told to the job, once there is at least one. */
+  messages(): Wait<Message[]>;
+  /** Wins once the duration, such as "72h", has passed since w.any() began. */
+  timer(after: string): Wait<null>;
+}
+
+/** The branch that won, by its index in the array given to w.any(). */
+export type AnyResult<B extends readonly Wait<unknown>[]> = {
+  [K in keyof B]: K extends `${infer I extends number}`
+    ? { index: I; value: B[K] extends Wait<infer U> ? U : never }
+    : never;
+}[number];
+
 export interface Workflow {
   agent<T = {}>(opts: AgentOptions<T>): AgentResult<T>;
   command<T = unknown>(argv: string[], opts?: CommandOptions): CommandResult<T>;
   poll<T = any>(argv: string[], opts: PollOptions<T>): CommandResult<T>;
   ask(question: string, options?: string[]): string;
+  /** Waits made with w.wait, to pass to w.any(). */
+  readonly wait: WaitBuilders;
+  /**
+   * Waits for the branches and returns the first that wins, like Promise.any. A branch that
+   * fails drops out and the others keep waiting. It throws when every branch fails.
+   */
+  any<const B extends readonly Wait<unknown>[]>(branches: B): AnyResult<B>;
   /** The messages told to the job that the workflow has not received yet, oldest first. */
   messages(): Message[];
   worktree(opts: { branch: string; repo?: string; existing?: boolean }): WorktreeResult;

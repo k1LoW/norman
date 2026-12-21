@@ -382,7 +382,7 @@ func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b
 
 // finishStep commits step.finished with the step directory's result and artifacts (logs are
 // left out of the ledger). mutate may change the issue in the same commit.
-func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, status string, result any, reason string, mutate func(*ledger.Issue)) error {
+func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, status string, result any, reason string, mutate func(*ledger.Tx, *ledger.Issue) error) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -398,7 +398,9 @@ func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, stat
 			is.State = ledger.StateRunning
 		}
 		if mutate != nil {
-			mutate(is)
+			if err := mutate(tx, is); err != nil {
+				return err
+			}
 		}
 		if status == "failed" && reason != "" {
 			is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s step %d (%s) failed. %s", ledger.Timestamp(tx.Time), st.Seq, st.Kind, reason))

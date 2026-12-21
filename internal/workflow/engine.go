@@ -35,7 +35,8 @@ type Call struct {
 	Kind string
 	Args json.RawMessage
 	Site string
-	// Until evaluates a poll's until callback; nil for other kinds.
+	// Until evaluates a poll's until callback, or for an any the until of the branch the probe
+	// names; nil for other kinds.
 	Until func(outputs json.RawMessage) (bool, error)
 }
 

@@ -38,6 +38,8 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 		return s.stepAsk(ctx, v, st)
 	case job.KindPoll:
 		return s.stepPoll(ctx, v, st)
+	case job.KindAny:
+		return s.stepAny(ctx, v, st)
 	case job.KindCommand:
 		return s.stepCommand(ctx, v, st)
 	case job.KindAgent:
@@ -142,13 +144,14 @@ func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) er
 		}
 	}
 	wt := ledger.Worktree{Repo: repo, Branch: a.Branch, Path: path}
-	return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": path, "claimed": true}, "", func(is *ledger.Issue) {
+	return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": path, "claimed": true}, "", func(_ *ledger.Tx, is *ledger.Issue) error {
 		for _, w := range is.Worktrees {
 			if w.Path == path {
-				return
+				return nil
 			}
 		}
 		is.Worktrees = append(is.Worktrees, wt)
+		return nil
 	})
 }
 
@@ -383,37 +386,16 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 	s.pollLast[key] = now
 	s.mu.Unlock()
 
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, a.Argv[0], a.Argv[1:]...) //nolint:gosec // running the workflow's poll command is the point
-	cmd.Dir = s.cwd(v, a.Cwd)
-	if err := os.MkdirAll(cmd.Dir, 0o755); err != nil {
+	stdout, stderr, ok, err := s.pollCheck(ctx, v, a)
+	if err != nil || !ok {
 		return false, err
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		s.logf(slog.LevelWarn, "poll check failed; will retry", "job", ledger.ShortID(v.Issue.ID), "err", err, "stderr", tail(stderr.Bytes(), 300))
-		return false, nil
 	}
 	outputs := outputsOf(stdout.Bytes())
-	b, err := s.Loader.Load(ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
-	if err != nil {
-		return false, s.failJob(ctx, v, err.Error())
-	}
-	env, err := s.env(ctx, v)
-	if err != nil {
+	until, err := s.evalUntil(ctx, v, st, outputs)
+	if err != nil || until == nil {
 		return false, err
 	}
-	out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), outputs)
-	if out.Err != nil {
-		_, mismatch := errors.AsType[*workflow.MismatchError](out.Err)
-		return false, s.failJobWith(ctx, v, job.FailedData{Reason: out.Err.Error(), Thrown: !mismatch})
-	}
-	if out.Next == nil || out.Next.Seq != st.Seq || out.Next.Until == nil {
-		return false, s.failJob(ctx, v, "replay did not reach the poll in flight")
-	}
-	if *out.Next.Until {
+	if *until {
 		r := CommandResult{OK: true, Status: "succeeded", ExitCode: 0, StdoutTail: tail(stdout.Bytes(), 4000), StderrTail: tail(stderr.Bytes(), 4000), Dir: dir, Outputs: outputs}
 		if a.WakeOnMessage {
 			// A message told while the check ran would otherwise be accepted and never delivered.
@@ -440,6 +422,47 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 		return false, err
 	}
 	return false, nil
+}
+
+// pollCheck runs one check of a poll. ok is false when the command failed, and the check is
+// tried again at the next interval.
+func (s *Server) pollCheck(ctx context.Context, v *job.View, a job.CommandArgs) (stdout, stderr *bytes.Buffer, ok bool, err error) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, a.Argv[0], a.Argv[1:]...) //nolint:gosec // running the workflow's poll command is the point
+	cmd.Dir = s.cwd(v, a.Cwd)
+	if err := os.MkdirAll(cmd.Dir, 0o755); err != nil {
+		return nil, nil, false, err
+	}
+	stdout, stderr = &bytes.Buffer{}, &bytes.Buffer{}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := cmd.Run(); err != nil {
+		s.logf(slog.LevelWarn, "poll check failed; will retry", "job", ledger.ShortID(v.Issue.ID), "err", err, "stderr", tail(stderr.Bytes(), 300))
+		return stdout, stderr, false, nil
+	}
+	return stdout, stderr, true, nil
+}
+
+// evalUntil replays the workflow up to the step in flight and evaluates its until with probe.
+// A nil result with a nil error means the job was failed.
+func (s *Server) evalUntil(ctx context.Context, v *job.View, st *job.Step, probe json.RawMessage) (*bool, error) {
+	b, err := s.Loader.Load(ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
+	if err != nil {
+		return nil, s.failJob(ctx, v, err.Error())
+	}
+	env, err := s.env(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), probe)
+	if out.Err != nil {
+		_, mismatch := errors.AsType[*workflow.MismatchError](out.Err)
+		return nil, s.failJobWith(ctx, v, job.FailedData{Reason: out.Err.Error(), Thrown: !mismatch})
+	}
+	if out.Next == nil || out.Next.Seq != st.Seq || out.Next.Until == nil {
+		return nil, s.failJob(ctx, v, "replay did not reach the "+st.Kind+" in flight")
+	}
+	return out.Next.Until, nil
 }
 
 // finishPollWithMessages ends a poll that was woken by messages. outputs is the last check's.

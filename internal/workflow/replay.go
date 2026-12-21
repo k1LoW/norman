@@ -32,7 +32,8 @@ type Next struct {
 	Site     string
 	// InFlight is true when a step.started for this call is already recorded.
 	InFlight bool
-	// Until is set for a poll when a probe output was given, the value of the until callback.
+	// Until is set for a poll or an any when a probe output was given, the value of the until
+	// callback.
 	Until *bool
 }
 
@@ -77,7 +78,8 @@ func HashArgs(args json.RawMessage) string {
 
 // Replay runs the workflow from the top. Calls with a recorded result return it at once; the
 // first call without one becomes Next and the run is abandoned. probe, when non-nil, is the
-// latest output of an in-flight poll, until is evaluated with it and reported in Next.Until.
+// latest output of an in-flight poll, or {"branch", "outputs"} for a poll branch of an in-flight
+// any; until is evaluated with it and reported in Next.Until.
 func Replay(ctx context.Context, eng Engine, b *Bundle, env Env, start time.Time, recs []Record, probe json.RawMessage) Outcome {
 	now := start
 	env.Clock = func() time.Time { return now }
@@ -132,7 +134,7 @@ func (h *replayHost) Call(c Call) (json.RawMessage, bool) {
 		}
 	}
 	n := &Next{Seq: seq, Kind: c.Kind, Args: c.Args, ArgsHash: hash, Site: c.Site, InFlight: seq < len(h.recs)}
-	if c.Kind == "poll" && h.probe != nil && c.Until != nil {
+	if h.probe != nil && c.Until != nil {
 		ok, err := c.Until(h.probe)
 		if err != nil {
 			h.err = fmt.Errorf("poll until threw: %w", err)
