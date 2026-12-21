@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/k1LoW/norman/internal/gitx"
 	"github.com/k1LoW/norman/internal/schema"
 )
@@ -696,7 +697,9 @@ func (l *Ledger) claimCommit(ctx context.Context, jobID string) (string, error) 
 	}
 	msg := "claim " + jobID + "\n\njob: " + jobID + "\n"
 	if l.Node != "" {
-		msg += "node: " + l.Node + "\n"
+		// The server tells the claim it checked from a later one by its commit, and two claims of
+		// one job made in the same second would otherwise be the same commit.
+		msg += "node: " + l.Node + "\nnonce: " + uuid.NewString() + "\n"
 	}
 	return l.Repo.CommitTree(ctx, tree, nil, msg, l.Now())
 }

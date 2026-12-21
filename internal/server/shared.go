@@ -26,9 +26,10 @@ type sharedState struct {
 	beat     time.Time
 	claiming string // the issue whose claims are being taken
 	claimErr time.Time
-	// own holds the issues whose job claim claimShared took and stillQueued checked, which are
-	// the only claims startJob starts a job on.
-	own map[string]bool
+	// own maps an issue to the commit of the job claim claimShared took and stillQueued checked,
+	// the only claim startJob starts its job on. Keyed by the commit, a claim taken later in any
+	// other way, such as by a stop that was killed, is checked again.
+	own map[string]string
 }
 
 // syncShared brings main together with the mirror's, and then releases the claims that are no
@@ -156,11 +157,12 @@ func (s *Server) claimShared(ctx context.Context, is *ledger.Issue) {
 		}
 		queued, err := s.stillQueued(ctx, is.ID)
 		if err == nil && queued {
+			_, sha, _ := s.L.ClaimOwner(ctx, ledger.JobClaimRef(is.ID))
 			s.mu.Lock()
 			if s.shared.own == nil {
-				s.shared.own = map[string]bool{}
+				s.shared.own = map[string]string{}
 			}
-			s.shared.own[is.ID] = true
+			s.shared.own[is.ID] = sha
 			// startJob waits for main here to have the mirror's main, so sync now.
 			s.shared.synced = ""
 			s.shared.last = time.Time{}

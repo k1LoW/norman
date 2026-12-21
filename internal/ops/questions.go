@@ -256,15 +256,23 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 	} else if node != "" {
 		return fmt.Errorf("issue %s runs on node %s; stop it there", id, node)
 	}
-	// The server starts no job while this is held, so the job branch read here is still the one
-	// the cancel goes to when it is committed.
+	ref, _, err := l.Head(ctx, id)
+	if err != nil {
+		return err
+	}
+	// A job that runs stays on its branch until the server ends it, so its stop needs no lock, and
+	// the server's own stop of a job answered "stop" never waits on a stop in another process.
+	if ref != ledger.MainRef {
+		return cancel(ctx, l, ref, id, reason)
+	}
+	// The server starts no job while this is held, so the job branch read again here is still the
+	// one the cancel goes to when it is committed.
 	unlock, err := l.LockStart()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	ref, _, err := l.Head(ctx, id)
-	if err != nil {
+	if ref, _, err = l.Head(ctx, id); err != nil {
 		return err
 	}
 	// A running job is canceled on its branch, which main has no say in, so it can be stopped even

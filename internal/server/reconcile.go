@@ -181,9 +181,9 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		// Only a claim claimShared took and stillQueued checked starts a job. A claim norman stop
 		// took is for canceling the issue, and one a stop left behind when it was killed has not
 		// been checked against the mirror's main.
-		if owner, _, err := s.L.ClaimOwner(ctx, ledger.JobClaimRef(is.ID)); err != nil {
+		if owner, sha, err := s.L.ClaimOwner(ctx, ledger.JobClaimRef(is.ID)); err != nil {
 			return err
-		} else if owner != is.ID || !own {
+		} else if owner != is.ID || own != sha {
 			s.claimShared(ctx, is)
 			return nil
 		}
