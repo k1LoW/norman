@@ -50,6 +50,7 @@ func (s *Server) Pass(ctx context.Context) {
 		return
 	}
 	shared := s.L.Shared(ctx)
+	claimable := !shared || s.caughtUp(ctx)
 	var queued []*ledger.Issue
 	for _, is := range issues {
 		if ctx.Err() != nil {
@@ -69,7 +70,7 @@ func (s *Server) Pass(ctx context.Context) {
 			if err := s.reconcileJob(ctx, is.ID); err != nil {
 				s.logf(slog.LevelError, "reconcile", "job", ledger.ShortID(is.ID), "err", err)
 			}
-		case is.State == ledger.StateQueued && (!shared || s.mayStart(ctx, is)):
+		case is.State == ledger.StateQueued && claimable && (!shared || s.mayStart(ctx, is)):
 			queued = append(queued, is)
 		}
 		s.notifyState(ctx, is.ID)
@@ -162,6 +163,12 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 	// On a shared ledger the job claim comes first, so that only the node holding it decides
 	// anything about the issue, even that its workflow is missing.
 	if s.L.Shared(ctx) {
+		s.mu.Lock()
+		claiming := s.shared.claiming == is.ID
+		s.mu.Unlock()
+		if claiming {
+			return nil // the claim is taken but not yet checked against the mirror's main
+		}
 		if owner, _, err := s.L.ClaimOwner(ctx, ledger.JobClaimRef(is.ID)); err != nil {
 			return err
 		} else if owner != is.ID {

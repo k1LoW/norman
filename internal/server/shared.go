@@ -53,7 +53,11 @@ func (s *Server) syncShared(ctx context.Context) {
 	go func() {
 		changed, err := s.L.SyncMain(ctx)
 		if err == nil {
-			err = errors.Join(s.L.SweepClaims(ctx), s.L.ReleaseFinishedJobClaims(ctx))
+			// Every sync brings the claims to what this node runs, so a claim step that failed or
+			// was cut off, or sharing turned on under a running server, is caught up here.
+			// The sweep goes last, so that it also deletes on the mirror what this sync and the
+			// passes since the last one released here.
+			err = errors.Join(s.L.ReleaseFinishedClaims(ctx), s.claimRunningJobs(ctx), s.L.SweepClaims(ctx))
 		}
 		beatErr := error(nil)
 		if beat {
@@ -195,26 +199,57 @@ func (s *Server) stillQueued(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-// claimRunningJobs takes the job claim of every job running here. A job started before the ledger
-// was shared has none, and its issue is still queued on main, so another node would start it again.
-func (s *Server) claimRunningJobs(ctx context.Context) {
+// claimRunningJobs puts every claim of the jobs running here on the mirror under this node's name.
+// A job started before the ledger was shared has no job claim, and its issue is still queued on
+// main, so another node would start it again. Its subject and worktree claims name no node, so the
+// other nodes would not see them either.
+func (s *Server) claimRunningJobs(ctx context.Context) error {
 	refs, err := s.L.Repo.ForEachRef(ctx, strings.TrimSuffix(ledger.JobsPrefix, "/"))
 	if err != nil {
-		s.logf(slog.LevelWarn, "list running jobs", "err", err)
-		return
+		return err
 	}
+	want := map[string][]string{}
 	for _, r := range refs {
 		id := strings.TrimPrefix(r.Name, ledger.JobsPrefix)
-		if owner, _, _ := s.L.ClaimOwner(ctx, ledger.JobClaimRef(id)); owner == id {
-			continue
-		}
-		ok, err := s.L.ClaimShared(ctx, []string{ledger.JobClaimRef(id)}, id)
-		switch {
-		case err != nil:
-			s.logf(slog.LevelWarn, "taking the claim of a running job on the mirror failed", "job", ledger.ShortID(id), "err", err)
-		case !ok:
-			s.logf(slog.LevelError, "another node holds a job that also runs here", "job", ledger.ShortID(id))
-			s.notifyOnce(ctx, "shared:dup:"+id, "norman "+ledger.ShortID(id)+" runs on two nodes", "another node holds the claim of a job that also runs here")
+		if job, node, _, _ := s.L.ClaimInfo(ctx, ledger.JobClaimRef(id)); job != id || node != s.L.Node {
+			want[id] = append(want[id], ledger.JobClaimRef(id))
 		}
 	}
+	claims, err := s.L.Repo.ForEachRef(ctx, ledger.ClaimsPrefix+"subjects", ledger.ClaimsPrefix+"worktrees")
+	if err != nil {
+		return err
+	}
+	for _, c := range claims {
+		job, node, _, err := s.L.ClaimInfo(ctx, c.Name)
+		if err != nil || node == s.L.Node {
+			continue
+		}
+		if sha, _ := s.L.Repo.Resolve(ctx, ledger.JobRef(job)); sha != "" {
+			want[job] = append(want[job], c.Name)
+		}
+	}
+	var errs []error
+	for id, refs := range want {
+		ok, err := s.L.ClaimShared(ctx, refs, id)
+		switch {
+		case err != nil:
+			errs = append(errs, err)
+		case !ok:
+			s.logf(slog.LevelError, "another node holds a claim of a job that runs here", "job", ledger.ShortID(id))
+			s.notifyOnce(ctx, "shared:dup:"+id, "norman "+ledger.ShortID(id)+" runs on two nodes", "another node holds a claim of a job that also runs here")
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// caughtUp reports whether main here has everything the last fetch saw on the mirror's main. A node
+// that has not caught up, such as one whose main conflicts with the mirror's, takes no claim, since
+// startJob would hold it without starting the job.
+func (s *Server) caughtUp(ctx context.Context) bool {
+	mirror, _ := s.L.Repo.Resolve(ctx, ledger.MirrorMainRef)
+	if mirror == "" {
+		return true
+	}
+	head, _ := s.L.Repo.Resolve(ctx, ledger.MainRef)
+	return s.L.Repo.IsAncestor(ctx, mirror, head)
 }

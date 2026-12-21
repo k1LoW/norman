@@ -85,8 +85,14 @@ func TestClaimSharedLetsOneNodeWin(t *testing.T) {
 	if err := a.Release(ctx, subject); err != nil {
 		t.Fatal(err)
 	}
+	if err := a.FetchMirror(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SweepClaims(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if mirrorRef(t, a, subject) != "" {
-		t.Fatal("release must delete the claim on the mirror")
+		t.Fatal("the sweep after a release must delete the claim on the mirror")
 	}
 	if ok, err := b.ClaimShared(ctx, []string{JobClaimRef(y), subject}, y); err != nil || !ok {
 		t.Fatalf("b takes the released subject: %v %v", ok, err)
@@ -212,7 +218,7 @@ func TestSyncMain(t *testing.T) {
 	}
 }
 
-func TestReleaseFinishedJobClaimsWaitsForMainOnTheMirror(t *testing.T) {
+func TestReleaseFinishedClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	ctx := context.Background()
 	a, b := newSharedPair(t)
 	x := newIssue(t)
@@ -223,7 +229,7 @@ func TestReleaseFinishedJobClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	if ok, err := a.ClaimShared(ctx, []string{JobClaimRef(x.ID)}, x.ID); err != nil || !ok {
 		t.Fatalf("%v %v", ok, err)
 	}
-	if err := a.ReleaseFinishedJobClaims(ctx); err != nil {
+	if err := a.ReleaseFinishedClaims(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if mirrorRef(t, a, JobClaimRef(x.ID)) == "" {
@@ -249,7 +255,7 @@ func TestReleaseFinishedJobClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ReleaseFinishedJobClaims(ctx); err != nil {
+	if err := a.ReleaseFinishedClaims(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if mirrorRef(t, a, JobClaimRef(x.ID)) == "" {
@@ -262,7 +268,10 @@ func TestReleaseFinishedJobClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	if _, err := a.SyncMain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ReleaseFinishedJobClaims(ctx); err != nil {
+	if err := a.ReleaseFinishedClaims(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SweepClaims(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if mirrorRef(t, a, JobClaimRef(x.ID)) != "" {
@@ -306,6 +315,35 @@ func TestIssueNodeRoundTrips(t *testing.T) {
 		}
 		if spec == "" && strings.Contains(string(b), "node:") {
 			t.Fatalf("an empty node must be left out\n%s", b)
+		}
+	}
+}
+
+func TestPushOutcomeReadsTheMirror(t *testing.T) {
+	ctx := context.Background()
+	a, b := newSharedPair(t)
+	x, y := newIssue(t).ID, newIssue(t).ID
+	if ok, err := b.ClaimShared(ctx, []string{JobClaimRef(x)}, x); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+	if ok, err := a.ClaimShared(ctx, []string{JobClaimRef(y)}, y); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+	mine := mustResolveRef(ctx, a, JobClaimRef(y))
+	tests := []struct {
+		name      string
+		refs      []string
+		want      string
+		won, lost bool
+	}{
+		{"the push went through", []string{JobClaimRef(y)}, mine, true, false},
+		{"another node holds it", []string{JobClaimRef(x)}, mine, false, true},
+		{"nothing is there", []string{JobClaimRef(newIssue(t).ID)}, mine, false, false},
+	}
+	for _, tt := range tests {
+		won, lost, err := a.pushOutcome(ctx, tt.refs, func(string) string { return tt.want })
+		if err != nil || won != tt.won || lost != tt.lost {
+			t.Errorf("%s: won=%v lost=%v err=%v, want won=%v lost=%v", tt.name, won, lost, err, tt.won, tt.lost)
 		}
 	}
 }

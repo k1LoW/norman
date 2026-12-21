@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/k1LoW/norman/internal/ledger"
@@ -28,6 +29,33 @@ func runningElsewhere(ctx context.Context, l *ledger.Ledger, id string, fetch bo
 		return "", err
 	}
 	return node, nil
+}
+
+// catchUp moves main here up to the mirror's main that runningElsewhere fetched, so that a command
+// changes the issue as the other nodes left it. Changing it on a main that is behind, such as
+// canceling an issue another node already finished, would conflict with the mirror's main.
+func catchUp(ctx context.Context, l *ledger.Ledger) error {
+	if !l.Shared(ctx) {
+		return nil
+	}
+	remote, err := l.Repo.Resolve(ctx, ledger.MirrorMainRef)
+	if err != nil {
+		return err
+	}
+	local, err := l.Repo.Resolve(ctx, ledger.MainRef)
+	if err != nil {
+		return err
+	}
+	switch {
+	case remote == "" || l.Repo.IsAncestor(ctx, remote, local):
+		return nil
+	case l.Repo.IsAncestor(ctx, local, remote):
+		if err := l.Repo.UpdateRef(ctx, ledger.MainRef, remote, local); err != nil {
+			return fmt.Errorf("catching main up with the mirror: %w; try again", err)
+		}
+		return nil
+	}
+	return errors.New("main here and on the mirror both have changes the other lacks; try again once the server has synced, or merge them if it reports a conflict")
 }
 
 func noRunningJob(ctx context.Context, l *ledger.Ledger, id string) error {

@@ -267,7 +267,9 @@ func TestSharedLedgerKeepsAJobStartedBeforeSharing(t *testing.T) {
 			t.Fatal("a must run x before the ledger is shared")
 		}
 	})
-	a.srv.claimRunningJobs(a.ctx)
+	if err := a.srv.claimRunningJobs(a.ctx); err != nil {
+		t.Fatal(err)
+	}
 	a.sync()
 	b.sync()
 	b.passes(2)

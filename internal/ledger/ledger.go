@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/k1LoW/norman/internal/gitx"
@@ -63,6 +64,9 @@ type Ledger struct {
 	// Node names this machine when several machines share the ledger through its mirror. Empty
 	// means the ledger is used from one machine only.
 	Node string
+	// claimMu keeps SweepClaims from running while ClaimShared has pushed a claim and not yet
+	// written it here, which the sweep would take for a claim left behind.
+	claimMu sync.Mutex
 }
 
 var ErrNotLedger = errors.New("not a norman ledger") //nostyle:repetition
@@ -266,12 +270,15 @@ func (l *Ledger) ClaimInfo(ctx context.Context, ref string) (job, node, sha stri
 	return job, node, sha, err
 }
 
+// Release deletes a claim ref. On a shared ledger only the local ref goes here, and SweepClaims
+// deletes the claim on the mirror at the next sync, so a release never waits on the mirror. A job
+// started in between finds no local claim and takes the claim again, under a new commit the sweep
+// does not delete.
 func (l *Ledger) Release(ctx context.Context, ref string) error {
 	sha, err := l.Repo.Resolve(ctx, ref)
 	if err != nil || sha == "" {
 		return err
 	}
-	l.releaseOnMirror(ctx, ref, sha)
 	return l.Repo.DeleteRef(ctx, ref, sha)
 }
 
@@ -282,7 +289,6 @@ func (l *Ledger) ReleaseOwned(ctx context.Context, ref, jobID string) error {
 	if err != nil || owner != jobID {
 		return err
 	}
-	l.releaseOnMirror(ctx, ref, sha)
 	if err := l.Repo.DeleteRef(ctx, ref, sha); err != nil && !errors.Is(err, gitx.ErrRefConflict) {
 		return err
 	}

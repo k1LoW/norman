@@ -126,7 +126,9 @@ func (s *Server) Run(ctx context.Context) error {
 	go s.watchRefs(ctx)
 	go s.subscribeGlobal(ctx)
 	if s.L.Shared(ctx) {
-		s.claimRunningJobs(ctx)
+		if err := s.claimRunningJobs(ctx); err != nil {
+			s.logf(slog.LevelWarn, "taking the claims of running jobs on the mirror failed; retried at each sync", "err", err)
+		}
 	}
 	s.recover(ctx)
 	// In the background, because the first start after an upgrade may delete gigabytes, and the
@@ -188,6 +190,9 @@ func (s *Server) Board(ctx context.Context) BoardData {
 	d.Herdr = s.herdrOK
 	d.Log = append([]string{}, s.recent...)
 	d.MirrorErr = s.mirror.err
+	if s.shared.err != "" {
+		d.MirrorErr = s.shared.err
+	}
 	s.mu.Unlock()
 	d.Mirror = s.L.Mirror(ctx)
 	issues, err := s.L.ListIssues(ctx)

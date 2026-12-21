@@ -260,6 +260,13 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 	if err != nil {
 		return err
 	}
+	// A running job is canceled on its branch, which main has no say in, so it can be stopped even
+	// while main conflicts with the mirror's.
+	if ref == ledger.MainRef {
+		if err := catchUp(ctx, l); err != nil {
+			return err
+		}
+	}
 	_, err = Emit(ctx, l, ref, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", map[string]any{"reason": reason}, func(tx *ledger.Tx, is *ledger.Issue) error {
 		switch is.State {
 		case ledger.StateDone, ledger.StateCanceled:
@@ -280,17 +287,20 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	if sha, _ := l.Repo.Resolve(ctx, ledger.JobRef(id)); sha != "" {
 		return fmt.Errorf("issue %s still has a job branch; wait for it to finish", id)
 	}
+	if node, err := runningElsewhere(ctx, l, id, true); err != nil {
+		return err
+	} else if node != "" {
+		return fmt.Errorf("node %s still holds issue %s; retry it there, or once that node has released it", node, id)
+	}
+	if err := catchUp(ctx, l); err != nil {
+		return err
+	}
 	is, err := l.IssueAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
 	if err != nil {
 		return err
 	}
 	if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
 		return fmt.Errorf("issue %s is %s; only failed or canceled issues can be retried", id, is.State)
-	}
-	if node, err := runningElsewhere(ctx, l, id, true); err != nil {
-		return err
-	} else if node != "" {
-		return fmt.Errorf("node %s still holds issue %s; retry it there, or once that node has released it", node, id)
 	}
 	if cleaned, err := wasCleaned(ctx, l, mustResolve(ctx, l, ledger.MainRef), id); err != nil {
 		return err

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -80,109 +79,139 @@ func (l *Ledger) FetchMirror(ctx context.Context) error {
 }
 
 // rejected reports whether a push failed because a ref on the mirror was not what the push
-// expected, as opposed to failing to reach it.
+// expected, as opposed to failing to reach it. The client refuses a ref that already differs in
+// what the mirror advertised, and the mirror itself refuses one that changes while the push is
+// on its way.
 func rejected(err error) bool {
 	var ge *gitx.Error
 	if !errors.As(err, &ge) {
 		return false
 	}
-	return strings.Contains(ge.Stderr, "[rejected]") || strings.Contains(ge.Stderr, "atomic push failed")
+	for _, m := range []string{"[rejected]", "atomic push failed", "atomic transaction failed", "incorrect old value", "cannot lock ref", "reference already exists"} {
+		if strings.Contains(ge.Stderr, m) {
+			return true
+		}
+	}
+	return false
 }
 
-// ClaimShared takes every claim ref in refs for jobID, on this ledger and on the mirror, or none
-// of them. A claim jobID already holds counts as taken. It returns false when another job or
+// ClaimShared takes every claim ref in refs for jobID, on the mirror and then on this ledger, or
+// none of them. A claim jobID already holds counts as taken. It returns false when another job or
 // another node holds one of them.
 //
-// The claim is written here before it is pushed, so that a claim on the mirror that names this
-// node always has its local ref while it is in use; SweepClaims relies on that.
+// A local claim ref is written only once the mirror has the claim, so the server may start a job
+// on its local claim alone. A push that ends without an answer can leave a claim on the mirror and
+// none here, and SweepClaims deletes it.
 func (l *Ledger) ClaimShared(ctx context.Context, refs []string, jobID string) (bool, error) {
+	l.claimMu.Lock()
+	defer l.claimMu.Unlock()
 	if err := l.FetchMirror(ctx); err != nil {
 		return false, err
 	}
-	local := map[string]string{}
-	var created []string
-	undo := func() {
-		for _, r := range created {
-			_ = l.Repo.DeleteRef(ctx, r, local[r])
-		}
-	}
-	var sha string
-	for _, ref := range refs {
-		owner, cur, err := l.ClaimOwner(ctx, ref)
-		if err != nil {
-			undo()
-			return false, err
-		}
-		if cur != "" {
-			if owner != jobID {
-				undo()
-				return false, nil
-			}
-			local[ref] = cur
-			continue
-		}
-		if sha == "" {
-			if sha, err = l.claimCommit(ctx, jobID); err != nil {
-				undo()
-				return false, err
-			}
-		}
-		if err := l.Repo.UpdateRef(ctx, ref, sha, ""); err != nil {
-			undo()
-			if errors.Is(err, gitx.ErrRefConflict) {
-				return false, nil
-			}
-			return false, err
-		}
-		local[ref] = sha
-		created = append(created, ref)
-	}
-
+	type plan struct{ local, remote, next string }
+	plans := map[string]*plan{}
 	args := []string{"push", "--quiet", "--atomic", mirrorRemote}
 	var specs []string
+	var fresh string
 	for _, ref := range refs {
-		remote, err := l.Repo.Resolve(ctx, MirrorClaimRef(ref))
+		job, node, local, err := l.ClaimInfo(ctx, ref)
 		if err != nil {
-			undo()
 			return false, err
 		}
-		switch remote {
-		case local[ref]:
+		if local != "" && job != jobID {
+			return false, nil
+		}
+		remote, err := l.Repo.Resolve(ctx, MirrorClaimRef(ref))
+		if err != nil {
+			return false, err
+		}
+		p := &plan{local: local, remote: remote}
+		plans[ref] = p
+		// A claim taken before the ledger was shared names no node, and the other checks would
+		// read it as someone else's, so it is taken again under this node's name.
+		held := local != "" && node == l.Node
+		if held && remote == local {
+			p.next = local
 			continue
-		case "":
-			args = append(args, "--force-with-lease="+ref+":")
-		default:
-			job, node, err := l.claimAt(ctx, remote)
+		}
+		if remote != "" {
+			rjob, rnode, err := l.claimAt(ctx, remote)
 			if err != nil {
-				undo()
 				return false, err
 			}
-			if job != jobID || node != l.Node {
-				undo()
-				// A claim this ledger held that the mirror gives to someone else is not ours.
-				if !slices.Contains(created, ref) {
-					_ = l.Repo.DeleteRef(ctx, ref, local[ref])
+			if rjob != jobID || rnode != l.Node {
+				if local != "" {
+					// The mirror gives it to someone else, so the local copy is stale.
+					_ = l.Repo.DeleteRef(ctx, ref, local)
 				}
 				return false, nil
 			}
-			args = append(args, "--force-with-lease="+ref+":"+remote)
 		}
-		specs = append(specs, local[ref]+":"+ref)
-	}
-	if len(specs) == 0 {
-		return true, nil
-	}
-	if _, err := l.mirrorGit(ctx, append(args, specs...)...); err != nil {
-		undo()
-		if rejected(err) {
-			return false, nil
+		if held {
+			p.next = local
+		} else {
+			if fresh == "" {
+				if fresh, err = l.claimCommit(ctx, jobID); err != nil {
+					return false, err
+				}
+			}
+			p.next = fresh
 		}
-		return false, err
+		args = append(args, "--force-with-lease="+ref+":"+remote)
+		specs = append(specs, p.next+":"+ref)
+	}
+	if len(specs) > 0 {
+		if _, err := l.mirrorGit(ctx, append(args, specs...)...); err != nil {
+			won, lost, lerr := l.pushOutcome(ctx, refs, func(ref string) string { return plans[ref].next })
+			switch {
+			case lerr != nil:
+				return false, errors.Join(err, lerr)
+			case lost || rejected(err):
+				return false, nil
+			case !won:
+				return false, err
+			}
+		}
 	}
 	for _, ref := range refs {
-		_ = l.Repo.UpdateRef(ctx, MirrorClaimRef(ref), local[ref], mustResolveRef(ctx, l, MirrorClaimRef(ref)))
+		p := plans[ref]
+		if p.next != p.local {
+			if err := l.Repo.UpdateRef(ctx, ref, p.next, p.local); err != nil {
+				return false, err
+			}
+		}
+		if p.next != p.remote {
+			_ = l.Repo.UpdateRef(ctx, MirrorClaimRef(ref), p.next, p.remote)
+		}
 	}
 	return true, nil
+}
+
+// pushOutcome reads what a failed claim push left on the mirror. The words git prints for a push
+// that lost differ between transports, so the refs themselves say whether the push went through
+// (won), another claim holds one of them (lost), or neither, which is a failure to reach it.
+func (l *Ledger) pushOutcome(ctx context.Context, refs []string, want func(string) string) (won, lost bool, err error) {
+	out, err := l.mirrorGit(ctx, append([]string{"ls-remote", mirrorRemote}, refs...)...)
+	if err != nil {
+		return false, false, err
+	}
+	got := map[string]string{}
+	for line := range strings.SplitSeq(out, "\n") {
+		if sha, ref, ok := strings.Cut(line, "\t"); ok {
+			got[ref] = sha
+		}
+	}
+	won = true
+	for _, ref := range refs {
+		switch got[ref] {
+		case want(ref):
+		case "":
+			won = false
+		default:
+			won, lost = false, true
+		}
+	}
+	return won, lost, nil
 }
 
 func mustResolveRef(ctx context.Context, l *Ledger, ref string) string {
@@ -190,30 +219,12 @@ func mustResolveRef(ctx context.Context, l *Ledger, ref string) string {
 	return sha
 }
 
-const releaseTimeout = 30 * time.Second
-
-// releaseOnMirror deletes a claim on the mirror while it still points to sha. A failure is only
-// logged, since the local claim is deleted anyway and SweepClaims deletes what is left on the mirror.
-func (l *Ledger) releaseOnMirror(ctx context.Context, ref, sha string) {
-	if !l.Shared(ctx) {
-		return
-	}
-	// Shorter than mirrorTimeout, because the server releases within a pass and SweepClaims
-	// finishes what this gives up on.
-	ctx, cancel := context.WithTimeout(ctx, releaseTimeout)
-	defer cancel()
-	_, err := l.mirrorGit(ctx, "push", "--quiet", mirrorRemote, "--force-with-lease="+ref+":"+sha, ":"+ref)
-	if err != nil && !rejected(err) {
-		l.Log.Warn("releasing a claim on the mirror failed; it is retried later", "ref", ref, "err", err)
-		return
-	}
-	_ = l.Repo.DeleteRef(ctx, MirrorClaimRef(ref), mustResolveRef(ctx, l, MirrorClaimRef(ref)))
-}
-
-// SweepClaims deletes the claims on the mirror that name this node but no longer have a local
-// ref, which a release that could not reach the mirror leaves behind. It reads what the last
-// FetchMirror saw.
+// SweepClaims deletes the claims on the mirror that name this node but have no local ref. Release
+// leaves them there, and so does a claim push that ended without an answer. It reads what the
+// last FetchMirror saw.
 func (l *Ledger) SweepClaims(ctx context.Context) error {
+	l.claimMu.Lock()
+	defer l.claimMu.Unlock()
 	refs, err := l.Repo.ForEachRef(ctx, strings.TrimSuffix(MirrorClaimsPrefix, "/"))
 	if err != nil {
 		return err
@@ -237,10 +248,12 @@ func (l *Ledger) SweepClaims(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ReleaseFinishedJobClaims releases this node's job claims whose job will not run again. It does
-// so only once main on the mirror has the job's end, because the claim is all that keeps another
-// node, whose main may still show the issue as queued, from starting the job again.
-func (l *Ledger) ReleaseFinishedJobClaims(ctx context.Context) error {
+// ReleaseFinishedClaims releases this node's job and subject claims whose job will not run again,
+// including those of an issue that ended before its job started. It does so only once main on the
+// mirror has the issue's end, because the job claim is all that keeps another node, whose main may
+// still show the issue as queued, from starting the job again. Worktree claims are left to the job's
+// own teardown, which keeps them for a failed job until norman clean.
+func (l *Ledger) ReleaseFinishedClaims(ctx context.Context) error {
 	head, err := l.Repo.Resolve(ctx, MainRef)
 	if err != nil {
 		return err
@@ -252,13 +265,16 @@ func (l *Ledger) ReleaseFinishedJobClaims(ctx context.Context) error {
 	if mirror == "" || !l.Repo.IsAncestor(ctx, head, mirror) {
 		return nil
 	}
-	refs, err := l.Repo.ForEachRef(ctx, strings.TrimSuffix(JobClaimsPrefix, "/"))
+	refs, err := l.Repo.ForEachRef(ctx, strings.TrimSuffix(JobClaimsPrefix, "/"), strings.TrimSuffix(ClaimsPrefix+"subjects/", "/"))
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, r := range refs {
-		id := strings.TrimPrefix(r.Name, JobClaimsPrefix)
+		id, _, err := l.claimAt(ctx, r.SHA)
+		if err != nil || id == "" {
+			continue
+		}
 		if sha, _ := l.Repo.Resolve(ctx, JobRef(id)); sha != "" {
 			continue
 		}
@@ -324,6 +340,14 @@ func (l *Ledger) SyncMain(ctx context.Context) (changed bool, err error) {
 		}
 		if err := l.PushMirror(ctx); err != nil {
 			if rejected(err) {
+				continue
+			}
+			// The words of a lost push differ between transports, so a mirror whose main moved
+			// since the fetch is taken as one that another node pushed to first.
+			if ferr := l.FetchMirror(ctx); ferr != nil {
+				return changed, err
+			}
+			if moved, _ := l.Repo.Resolve(ctx, MirrorMainRef); moved != remote {
 				continue
 			}
 			return changed, err
