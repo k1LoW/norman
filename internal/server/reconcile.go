@@ -374,10 +374,36 @@ func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b
 		}
 		return tx.PutIssue(is)
 	})
-	if err == nil {
-		s.logf(slog.LevelInfo, "step started", "job", ledger.ShortID(v.Issue.ID), "seq", n.Seq, "kind", n.Kind, "label", label, "at", b.OriginalSite(n.Site))
+	if err != nil {
+		return err
 	}
-	return err
+	s.logf(slog.LevelInfo, "step started", "job", ledger.ShortID(v.Issue.ID), "seq", n.Seq, "kind", n.Kind, "label", label, "at", b.OriginalSite(n.Site))
+	// Checked here rather than by the step, so that a step started before this check existed
+	// keeps running as it did instead of being failed by an upgrade. The step is still started,
+	// so that the workflow sees an ordinary failed step that allowFailure and catch apply to.
+	if reason := invalidStepArgs(n.Kind, n.Args); reason != "" {
+		return s.failStarted(ctx, v.Issue.ID, n.Seq, reason)
+	}
+	return nil
+}
+
+// failStarted fails step seq, which has just started and has run nothing, with the result shape
+// of its kind.
+func (s *Server) failStarted(ctx context.Context, id string, seq int, reason string) error {
+	v, err := job.Load(ctx, s.L, id)
+	if err != nil {
+		return err
+	}
+	st := v.InFlight()
+	if st == nil || st.Seq != seq {
+		return nil
+	}
+	dir := s.Paths.StepDir(id, seq)
+	var r any = CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
+	if st.Kind == job.KindAgent {
+		r = map[string]any{"ok": false, "status": "failed", "summary": reason, "dir": dir, "outputs": map[string]any{}}
+	}
+	return s.finishStep(ctx, v, st, "failed", r, reason, nil)
 }
 
 // finishStep commits step.finished with the step directory's result and artifacts (logs are

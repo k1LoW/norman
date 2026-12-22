@@ -61,8 +61,28 @@ func invalidDuration(name, spec string) string {
 	return ""
 }
 
-// timeout still falls back to def for a spec that cannot be parsed. Only a step that was already
-// running before steps began to check their durations at the start can reach it with one.
+// invalidStepArgs returns why a step of kind cannot run with args, or "".
+func invalidStepArgs(kind string, args json.RawMessage) string {
+	switch kind {
+	case job.KindPoll:
+		var a job.CommandArgs
+		_ = json.Unmarshal(args, &a)
+		return cmp.Or(invalidDuration("timeout", a.Timeout), invalidDuration("every", a.Every))
+	case job.KindCommand:
+		var a job.CommandArgs
+		_ = json.Unmarshal(args, &a)
+		return invalidDuration("timeout", a.Timeout)
+	case job.KindAgent:
+		var a job.AgentArgs
+		_ = json.Unmarshal(args, &a)
+		return invalidDuration("timeout", a.Timeout)
+	}
+	return ""
+}
+
+// timeout still falls back to def for a spec that cannot be parsed. A step reaches it with one
+// when it was started before startStep began to fail such a step, or when the server stopped
+// between starting the step and failing it, and it then keeps running as it did before.
 func (s *Server) timeout(spec string, def config.Duration) time.Duration {
 	if spec != "" {
 		if d, err := config.ParseDuration(spec); err == nil && d > 0 {
@@ -379,13 +399,6 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 	// out the interval of the run it replaces.
 	key := v.Issue.ID + "/" + strconv.Itoa(st.Seq) + "/" + st.Attempt
 	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
-	if !st.HasPolled {
-		if reason := cmp.Or(invalidDuration("timeout", a.Timeout), invalidDuration("every", a.Every)); reason != "" {
-			r := CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
-			_ = writeJSON(filepath.Join(dir, "result.json"), r)
-			return true, s.finishStep(ctx, v, st, "failed", r, reason, nil)
-		}
-	}
 	// A message wakes the poll only once a check has produced outputs, so that a woken poll never
 	// hands the workflow outputs that no check made. Until then the first check runs as usual.
 	if ms := v.PendingMessages(); a.WakeOnMessage && st.HasPolled && len(ms) > 0 {
@@ -562,11 +575,6 @@ func (s *Server) stepCommand(ctx context.Context, v *job.View, st *job.Step) (bo
 		}
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return false, err
-		}
-		if reason := invalidDuration("timeout", a.Timeout); reason != "" {
-			r := CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
-			_ = writeJSON(filepath.Join(dir, "result.json"), r)
-			return true, s.finishStep(ctx, v, st, "failed", r, reason, nil)
 		}
 		cwd := s.cwd(v, a.Cwd)
 		_ = os.MkdirAll(cwd, 0o755)
