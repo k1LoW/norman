@@ -575,18 +575,27 @@ func (l *Ledger) MergeJob(ctx context.Context, id string) error {
 // issues. A stop that read no job branch would otherwise cancel on main while the job starts, and
 // the job branch could never merge. On a shared ledger a command acts under the issue's job claim,
 // which the server would otherwise release under it.
-func (l *Ledger) LockIssues() (func(), error) {
-	l.issuesMu.Lock()
-	unlock, err := lockFile(filepath.Join(l.Path, "norman-issues.lock"))
-	if err != nil {
-		l.issuesMu.Unlock()
-		return nil, err
+//
+// It polls rather than blocks in flock, so that a command waiting behind another one, such as a
+// clean closing slow panes, still stops on Ctrl-C.
+func (l *Ledger) LockIssues(ctx context.Context) (func(), error) {
+	for {
+		unlock, ok, err := l.TryLockIssues()
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for another norman command to finish: %w", ctx.Err())
+		case <-time.After(issuesLockPoll):
+		}
 	}
-	return func() {
-		unlock()
-		l.issuesMu.Unlock()
-	}, nil
 }
+
+const issuesLockPoll = 50 * time.Millisecond
 
 // TryLockIssues is LockIssues that returns ok false at once when the lock is held, so that the
 // server never waits on a command that is talking to the mirror.

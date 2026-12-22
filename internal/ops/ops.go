@@ -196,7 +196,7 @@ func parentDepth(ctx context.Context, l *ledger.Ledger, id string) (int, error) 
 
 // Approve moves a proposed issue to queued.
 func Approve(ctx context.Context, l *ledger.Ledger, id string) error {
-	unlock, err := l.LockIssues()
+	unlock, err := l.LockIssues(ctx)
 	if err != nil {
 		return err
 	}

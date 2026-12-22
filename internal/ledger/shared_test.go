@@ -229,11 +229,12 @@ func TestReleaseFinishedClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	if ok, err := a.ClaimShared(ctx, []string{JobClaimRef(x.ID)}, x.ID); err != nil || !ok {
 		t.Fatalf("%v %v", ok, err)
 	}
-	if err := a.ReleaseFinishedClaims(ctx); err != nil {
+	starting := func(string, string) bool { return true }
+	if err := a.ReleaseFinishedClaims(ctx, starting); err != nil {
 		t.Fatal(err)
 	}
 	if mirrorRef(t, a, JobClaimRef(x.ID)) == "" {
-		t.Fatal("a queued issue keeps its job claim")
+		t.Fatal("a queued issue keeps the job claim the server starts it on")
 	}
 
 	// The job ends on a's main, which the mirror does not have yet.
@@ -255,7 +256,7 @@ func TestReleaseFinishedClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ReleaseFinishedClaims(ctx); err != nil {
+	if err := a.ReleaseFinishedClaims(ctx, starting); err != nil {
 		t.Fatal(err)
 	}
 	if mirrorRef(t, a, JobClaimRef(x.ID)) == "" {
@@ -268,7 +269,7 @@ func TestReleaseFinishedClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	if _, err := a.SyncMain(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.ReleaseFinishedClaims(ctx); err != nil {
+	if err := a.ReleaseFinishedClaims(ctx, starting); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.SweepClaims(ctx); err != nil {
@@ -276,6 +277,55 @@ func TestReleaseFinishedClaimsWaitsForMainOnTheMirror(t *testing.T) {
 	}
 	if mirrorRef(t, a, JobClaimRef(x.ID)) != "" {
 		t.Fatal("the claim is released once the mirror has the job's end")
+	}
+}
+
+func TestReleaseFinishedClaimsReleasesAQueuedIssueNoJobStartsOn(t *testing.T) {
+	ctx := context.Background()
+	a, b := newSharedPair(t)
+	x := newIssue(t)
+	createIssue(t, a, x)
+	if _, err := a.SyncMain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.ClaimShared(ctx, []string{JobClaimRef(x.ID)}, x.ID); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+	if err := a.ReleaseFinishedClaims(ctx, func(string, string) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.SweepClaims(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := b.ClaimShared(ctx, []string{JobClaimRef(x.ID)}, x.ID); err != nil || !ok {
+		t.Fatalf("b can take the claim of a queued issue no job of a starts on: %v %v", ok, err)
+	}
+}
+
+func TestGiveBackDeletesTheClaimOnTheMirror(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newSharedPair(t)
+	x := newIssue(t)
+	createIssue(t, a, x)
+	if ok, err := a.ClaimShared(ctx, []string{JobClaimRef(x.ID)}, x.ID); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+	if err := a.GiveBack(ctx, JobClaimRef(x.ID), "other"); err != nil {
+		t.Fatal(err)
+	}
+	if mirrorRef(t, a, JobClaimRef(x.ID)) == "" {
+		t.Fatal("a claim another job holds is not given back")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := a.GiveBack(canceled, JobClaimRef(x.ID), x.ID); err != nil {
+		t.Fatal(err)
+	}
+	if mirrorRef(t, a, JobClaimRef(x.ID)) != "" {
+		t.Fatal("the claim is deleted on the mirror at once, even for a command that was interrupted")
+	}
+	if local, _ := a.Repo.Resolve(ctx, JobClaimRef(x.ID)); local != "" {
+		t.Fatal("the claim is deleted here")
 	}
 }
 

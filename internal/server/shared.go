@@ -61,7 +61,7 @@ func (s *Server) syncShared(ctx context.Context) {
 			// was cut off, or sharing turned on under a running server, is caught up here.
 			// The sweep goes last, so that it also deletes on the mirror what this sync and the
 			// passes since the last one released here.
-			err = errors.Join(s.L.ReleaseFinishedClaims(ctx), s.claimRunningJobs(ctx), s.L.SweepClaims(ctx))
+			err = errors.Join(s.L.ReleaseFinishedClaims(ctx, s.startsOn), s.claimRunningJobs(ctx), s.L.SweepClaims(ctx))
 		}
 		beatErr := error(nil)
 		if beat {
@@ -96,6 +96,15 @@ func (s *Server) syncShared(ctx context.Context) {
 			s.Wake()
 		}
 	}()
+}
+
+// startsOn reports whether sha is the job claim of queued issue id that this server is taking or
+// took and checked to start the job on. ReleaseFinishedClaims keeps that one and releases one a
+// command left, so that the issue goes to whichever node has a free slot.
+func (s *Server) startsOn(id, sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shared.claiming == id || s.shared.own[id] == sha
 }
 
 // mayStart reports whether this node may start a queued issue of a shared ledger. Its affinity

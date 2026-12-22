@@ -674,14 +674,18 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 // its panes are being closed.
 func (s *Server) Clean(ctx context.Context, id string, before time.Time) error {
 	// Taken before passMu, so a pass never waits on a command in another process that holds it.
-	unlock, err := s.L.LockIssues()
+	unlock, err := s.L.LockIssues(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	s.passMu.Lock()
-	defer s.passMu.Unlock()
-	err = ops.Clean(ctx, s.L, id, before, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
+	// passMu is held only around the commits and the teardown, not while the claim is taken on the
+	// mirror, so that a slow mirror does not hold up every pass.
+	err = ops.Clean(ctx, s.L, id, before, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) }, func(fn func() error) error {
+		s.passMu.Lock()
+		defer s.passMu.Unlock()
+		return fn()
+	})
 	if err == nil {
 		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
 		s.removeScratch(id)

@@ -254,7 +254,7 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 	if node, err := runningElsewhere(ctx, l, id, true); err != nil {
 		return err
 	} else if node != "" {
-		return fmt.Errorf("issue %s runs on node %s; stop it there", id, node)
+		return fmt.Errorf("issue %s is held by node %s; stop it there", id, node)
 	}
 	ref, _, err := l.Head(ctx, id)
 	if err != nil {
@@ -266,7 +266,7 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 	if ref != ledger.MainRef {
 		return cancel(ctx, l, ref, id, reason)
 	}
-	unlock, err := l.LockIssues()
+	unlock, err := l.LockIssues(ctx)
 	if err != nil {
 		return err
 	}
@@ -308,7 +308,7 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	} else if node != "" {
 		return fmt.Errorf("node %s still holds issue %s; retry it there, or once that node has released it", node, id)
 	}
-	unlock, err := l.LockIssues()
+	unlock, err := l.LockIssues(ctx)
 	if err != nil {
 		return err
 	}

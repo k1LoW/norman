@@ -286,13 +286,47 @@ func (l *Ledger) SweepClaims(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ReleaseFinishedClaims releases this node's job and subject claims whose job will not run again,
-// including those of an issue that ended before its job started, and those of a queued issue this
-// node may not run. It does so only once main on the
-// mirror has the issue's end, because the job claim is all that keeps another node, whose main may
-// still show the issue as queued, from starting the job again. Worktree claims are left to the job's
-// own teardown, which keeps them for a failed job until norman clean.
-func (l *Ledger) ReleaseFinishedClaims(ctx context.Context) error {
+// GiveBack deletes a claim jobID holds, on the mirror and then here, for a command that took it and
+// changed nothing. Left to SweepClaims, the claim would keep every other node from the issue until
+// this node's next sync, which never comes while its main conflicts with the mirror's. The push is
+// best effort and short, because the command is failing anyway and may have been interrupted, and
+// a claim it does not delete on the mirror is still swept once the local ref is gone.
+func (l *Ledger) GiveBack(ctx context.Context, ref, jobID string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), giveBackTimeout)
+	defer cancel()
+	unlock, err := l.lockClaims()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	owner, sha, err := l.ClaimOwner(ctx, ref)
+	if err != nil || owner != jobID {
+		return err
+	}
+	var errs []error
+	if _, err := l.mirrorGit(ctx, "push", "--quiet", mirrorRemote, "--force-with-lease="+ref+":"+sha, ":"+ref); err == nil {
+		_ = l.Repo.DeleteRef(ctx, MirrorClaimRef(ref), sha)
+	} else if !rejected(err) {
+		errs = append(errs, err)
+	}
+	if err := l.Repo.DeleteRef(ctx, ref, sha); err != nil && !errors.Is(err, gitx.ErrRefConflict) {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+const giveBackTimeout = 10 * time.Second
+
+// ReleaseFinishedClaims releases this node's job and subject claims that no job of this node is
+// about to start on: those of an issue that ended, those of an issue that is not queued, such as one
+// a killed norman approve left, and those of a queued issue whose job claim keep does not report as
+// the one the server took to start it. A command leaves its claim behind on success, and kept, it
+// would hold a queued issue on this node while another node with a free slot could run it. It does
+// so only once main on the mirror has main here, because the job claim is all that keeps another
+// node, whose main may not have the change yet, from starting the job again or changing the issue
+// on its own main. Worktree claims are left to the job's own teardown, which keeps them for a failed
+// job until norman clean.
+func (l *Ledger) ReleaseFinishedClaims(ctx context.Context, keep func(id, sha string) bool) error {
 	// A command holding the issue lock may be acting on one of these claims; the next sync
 	// releases what is left.
 	unlock, ok, err := l.TryLockIssues()
@@ -324,10 +358,8 @@ func (l *Ledger) ReleaseFinishedClaims(ctx context.Context) error {
 		if sha, _ := l.Repo.Resolve(ctx, JobRef(id)); sha != "" {
 			continue
 		}
-		if is, err := l.IssueAt(ctx, head, id); err == nil && Active(is.State) {
-			// A queued issue this node may not run is held only by a claim a command took and did
-			// not give back, such as a norman stop cut off before it canceled the issue.
-			if is.State != StateQueued || NodeAllows(is.Node, l.Node) {
+		if is, err := l.IssueAt(ctx, head, id); err == nil && is.State == StateQueued && keep != nil {
+			if _, sha, _ := l.ClaimOwner(ctx, JobClaimRef(id)); sha != "" && keep(id, sha) {
 				continue
 			}
 		}

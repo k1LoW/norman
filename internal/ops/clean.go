@@ -29,8 +29,10 @@ type Remains struct {
 // because the job may have been retried and failed anew since it was selected.
 //
 // The caller holds the issue lock, and on a shared ledger the issue's job claim is taken for it.
-func Clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error)) error {
-	return underClaim(ctx, l, id, func() error { return clean(ctx, l, id, before, teardown) })
+// within wraps the commits and the teardown but not the claim, so that a caller may hold a lock
+// of its own there without holding it while the mirror answers. It may be nil.
+func Clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error), within func(func() error) error) error {
+	return underClaimWithin(ctx, l, id, within, func() error { return clean(ctx, l, id, before, teardown) })
 }
 
 func clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error)) error {

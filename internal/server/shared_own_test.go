@@ -127,4 +127,3 @@ func TestSharedStoppedJobDoesNotRunTwice(t *testing.T) {
 		t.Errorf("x ran on b and then on a; a's main after a's run: %s; a's SyncMain: %v", a.state_(x.ID), err)
 	}
 }
-
