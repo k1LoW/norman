@@ -40,10 +40,12 @@ func ParseDuration(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if num, ok := strings.CutSuffix(s, "d"); ok {
 		n, err := strconv.ParseFloat(num, 64)
-		if err != nil || math.IsNaN(n) || math.Abs(n) > float64(math.MaxInt64)/float64(24*time.Hour) {
+		d := n * float64(24*time.Hour)
+		// float64(math.MaxInt64) is 2^63, one past the largest int64, so it is out of range too.
+		if err != nil || math.IsNaN(d) || math.Abs(d) >= float64(math.MaxInt64) {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
-		return time.Duration(n * float64(24*time.Hour)), nil
+		return time.Duration(d), nil
 	}
 	return time.ParseDuration(s)
 }

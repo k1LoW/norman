@@ -60,6 +60,10 @@ func TestParseDuration(t *testing.T) {
 		{"Infd", 0, true},
 		{"NaNd", 0, true},
 		{"1e400d", 0, true},
+		// The largest day count below the bound, and the bound itself, which is 2^63 ns.
+		{"106751.9911673006d", 9223372036854771712, false},
+		{"106751.99116730064d", 0, true},
+		{"-106751.99116730064d", 0, true},
 		{"72hours", 0, true},
 		{"", 0, true},
 	}
