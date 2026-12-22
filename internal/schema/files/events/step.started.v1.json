@@ -11,6 +11,7 @@
     "attempt": {"type": "string"},
     "session": {"type": "string"},
     "label": {"type": "string"},
-    "args": {}
+    "args": {},
+    "checked": {"type": "boolean"}
   }
 }
