@@ -71,9 +71,9 @@ type Ledger struct {
 	claimMu sync.Mutex
 	// fetchMu keeps the fetches of one process from writing the same tracking refs at once.
 	fetchMu sync.Mutex
-	// startMu, with the lock file of LockStart, keeps a job from starting while a stop decides
-	// where to cancel its issue and commits the cancel.
-	startMu sync.Mutex
+	// issuesMu, with the lock file of LockIssues, keeps the server from starting a job or
+	// releasing a claim while a command changes an issue on main.
+	issuesMu sync.Mutex
 }
 
 var ErrNotLedger = errors.New("not a norman ledger") //nostyle:repetition
@@ -570,36 +570,38 @@ func (l *Ledger) MergeJob(ctx context.Context, id string) error {
 	return fmt.Errorf("gave up merging jobs/%s", id)
 }
 
-// LockStart is held by a stop from reading the issue's job branch until its cancel is committed,
-// and by the server while it starts a job. A stop that read no job branch would otherwise cancel
-// on main while the job starts, and the job branch could never merge.
-func (l *Ledger) LockStart() (func(), error) {
-	l.startMu.Lock()
-	unlock, err := lockFile(filepath.Join(l.Path, "norman-start.lock"))
+// LockIssues is held by a command that changes an issue on main (stop, retry, approve, clean) for
+// as long as it acts, and by the server while it starts a job or releases the claims of finished
+// issues. A stop that read no job branch would otherwise cancel on main while the job starts, and
+// the job branch could never merge. On a shared ledger a command acts under the issue's job claim,
+// which the server would otherwise release under it.
+func (l *Ledger) LockIssues() (func(), error) {
+	l.issuesMu.Lock()
+	unlock, err := lockFile(filepath.Join(l.Path, "norman-issues.lock"))
 	if err != nil {
-		l.startMu.Unlock()
+		l.issuesMu.Unlock()
 		return nil, err
 	}
 	return func() {
 		unlock()
-		l.startMu.Unlock()
+		l.issuesMu.Unlock()
 	}, nil
 }
 
-// TryLockStart is LockStart that returns ok false at once when the lock is held, so that a pass
-// never waits on a stop that is talking to the mirror.
-func (l *Ledger) TryLockStart() (unlock func(), ok bool, err error) {
-	if !l.startMu.TryLock() {
+// TryLockIssues is LockIssues that returns ok false at once when the lock is held, so that the
+// server never waits on a command that is talking to the mirror.
+func (l *Ledger) TryLockIssues() (unlock func(), ok bool, err error) {
+	if !l.issuesMu.TryLock() {
 		return nil, false, nil
 	}
-	unlockFile, ok, err := tryLockFile(filepath.Join(l.Path, "norman-start.lock"))
+	unlockFile, ok, err := tryLockFile(filepath.Join(l.Path, "norman-issues.lock"))
 	if err != nil || !ok {
-		l.startMu.Unlock()
+		l.issuesMu.Unlock()
 		return nil, false, err
 	}
 	return func() {
 		unlockFile()
-		l.startMu.Unlock()
+		l.issuesMu.Unlock()
 	}, true, nil
 }
 

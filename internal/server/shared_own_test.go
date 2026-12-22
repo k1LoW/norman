@@ -33,6 +33,7 @@ func checkedThenRetried(t *testing.T, a, b *env, x string) {
 	if err := ops.Retry(a.ctx, a.l, x); err != nil {
 		t.Fatal(err)
 	}
+	giveBackTheRetrysClaim(a, x)
 	a.sync()
 	b.sync()
 	a.srv.mu.Lock()

@@ -293,6 +293,13 @@ func (l *Ledger) SweepClaims(ctx context.Context) error {
 // still show the issue as queued, from starting the job again. Worktree claims are left to the job's
 // own teardown, which keeps them for a failed job until norman clean.
 func (l *Ledger) ReleaseFinishedClaims(ctx context.Context) error {
+	// A command holding the issue lock may be acting on one of these claims; the next sync
+	// releases what is left.
+	unlock, ok, err := l.TryLockIssues()
+	if err != nil || !ok {
+		return err
+	}
+	defer unlock()
 	head, err := l.Repo.Resolve(ctx, MainRef)
 	if err != nil {
 		return err

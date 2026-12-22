@@ -27,7 +27,13 @@ type Remains struct {
 //
 // A non-zero before is the --older-than cutoff. It is checked again in the retiring commit,
 // because the job may have been retried and failed anew since it was selected.
+//
+// The caller holds the issue lock, and on a shared ledger the issue's job claim is taken for it.
 func Clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error)) error {
+	return underClaim(ctx, l, id, func() error { return clean(ctx, l, id, before, teardown) })
+}
+
+func clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error)) error {
 	is, last, cleaned, err := cleanable(ctx, l, id)
 	if err != nil {
 		return err

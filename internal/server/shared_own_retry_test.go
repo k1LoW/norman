@@ -97,6 +97,17 @@ func leftoverClaimAfterHistory(t *testing.T, workflow string, history func(a, b 
 	return false
 }
 
+// giveBackTheRetrysClaim releases the job claim a retry on a keeps for a's server, and sweeps it off
+// the mirror, so that another node may take the issue. What follows checks that any later claim is
+// checked before a job starts on it, whatever a's server knew of earlier ones.
+func giveBackTheRetrysClaim(a *env, id string) {
+	a.t.Helper()
+	if err := a.l.ReleaseOwned(a.ctx, ledger.JobClaimRef(id), id); err != nil {
+		a.t.Fatal(err)
+	}
+	a.sync()
+}
+
 func stoppedBeforeStartThenRetried(a, _ *env, id string) {
 	a.t.Helper()
 	// One pass takes and checks the claim; the job is not started yet.
@@ -113,6 +124,7 @@ func stoppedBeforeStartThenRetried(a, _ *env, id string) {
 	if err := ops.Retry(a.ctx, a.l, id); err != nil {
 		a.t.Fatal(err)
 	}
+	giveBackTheRetrysClaim(a, id)
 }
 
 func failedForMissingWorkflowThenRetried(a, _ *env, id string) {
@@ -139,6 +151,7 @@ func failedForMissingWorkflowThenRetried(a, _ *env, id string) {
 	if err := ops.Retry(a.ctx, a.l, id); err != nil {
 		a.t.Fatal(err)
 	}
+	giveBackTheRetrysClaim(a, id)
 }
 
 func stoppedByTheStopItself(a, _ *env, id string) {
@@ -152,6 +165,7 @@ func stoppedByTheStopItself(a, _ *env, id string) {
 	if err := ops.Retry(a.ctx, a.l, id); err != nil {
 		a.t.Fatal(err)
 	}
+	giveBackTheRetrysClaim(a, id)
 }
 
 // A claim a killed stop left behind is checked before a job starts on it, whatever the server knew of

@@ -16,7 +16,7 @@ func TestStartWaitsForAStop(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/ask/main.ts": askOnce})
 	id := e.file("ask", "")
-	unlock, err := e.l.LockStart()
+	unlock, err := e.l.LockIssues()
 	if err != nil {
 		t.Fatal(err)
 	}

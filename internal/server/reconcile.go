@@ -160,7 +160,7 @@ func firstLine(s string) string {
 // startJob takes the subject claim, cuts jobs/<id> from main and records issue.started with the
 // main commit as workflow_rev.
 func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
-	unlock, ok, err := s.L.TryLockStart()
+	unlock, ok, err := s.L.TryLockIssues()
 	if err != nil {
 		return err
 	}
@@ -232,7 +232,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 	}
 	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
 		ledger.EvIssueStarted, is.ID, is.Subject, startedData(mainHead, s.L.Node), func(tx *ledger.Tx, cur *ledger.Issue) error {
-			// Canceled since the pass listed it, before the start lock was taken.
+			// Canceled since the pass listed it, before the issue lock was taken.
 			if cur.State != ledger.StateQueued {
 				return ledger.ErrAbort
 			}
@@ -673,9 +673,15 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 // which owns the Herdr connection, under the pass lock so that a pass never acts on the job while
 // its panes are being closed.
 func (s *Server) Clean(ctx context.Context, id string, before time.Time) error {
+	// Taken before passMu, so a pass never waits on a command in another process that holds it.
+	unlock, err := s.L.LockIssues()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	s.passMu.Lock()
 	defer s.passMu.Unlock()
-	err := ops.Clean(ctx, s.L, id, before, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
+	err = ops.Clean(ctx, s.L, id, before, func(is *ledger.Issue) (ops.Remains, error) { return s.teardown(ctx, is) })
 	if err == nil {
 		s.logf(slog.LevelInfo, "cleaned", "job", ledger.ShortID(id))
 		s.removeScratch(id)

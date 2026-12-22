@@ -191,7 +191,7 @@ pane、worktree、Claude のセッションは移せないので、自動の引�
 - **他の node が持つ job への操作は断る。** requests (段階4) が入るまで、`stop` と `retry` は mirror を fetch して job claim を確かめ、他の node のものなら断る。`answer`、`askback`、`tell` は「その node でやって」と node 名を出す。`stop` と `retry` は、ローカルの `main` を mirror の `main` まで fast-forward してから issue を変える。他の node で終わった issue を古い `main` の上で取り消すと、`main` の同期が衝突で止まるため。
 - **push の競合に負けたことと、mirror に届かないことを区別する。** 広告された ref が push の途中で変わると、拒否するのは mirror 側で、git が出す文言は transport によって違いうる。そこで文言には頼らず、push が失敗したら mirror の ref を読み直して決める。claim なら、自分の commit があれば取れた、他の claim があれば負け、どちらでもなければ届かなかったとみなす。`main` なら、fetch し直して mirror の `main` が動いていれば負けとして取り込み直す。
 - **claim の無い issue を `stop` するときも claim を取る。** queued の issue を他の node が claim して始めるのと、この node での取り消しが `main` 上で行き違わないよう、`stop` は job ブランチの無い issue を取り消す前に job claim を取る。claim を取った後に mirror を fetch し直し、その `main` に追いついてから取り消す。claim が空いていたのは、他の node が issue を終えて解放したからかもしれないため。claim は取り消しを含む `main` が mirror に届いた後、同期が解放する。
-- **job の開始と `stop` の取り消しは、start lock で順番にする。** `stop` は job ブランチの有無を読んでから取り消しを commit するまで、start lock (ledger 内のロックファイル) を持つ。サーバは start lock を取れたときだけ job を始め、取れなければ次の pass に回す。これで、`stop` が job ブランチは無いと読んだ後に job が始まり、`main` 上の取り消しと job ブランチが衝突することはない (#45)。1台運用にも効く。
+- **`main` 上の issue を変えるコマンドは、issue lock と job claim の下で動く。** `stop` (job ブランチの無い issue)、`retry`、`approve`、`clean` は、動いている間ずっと issue lock (ledger 内のロックファイル) を持ち、共有 ledger では job claim を取ってから mirror を fetch し直し、追いついてから `main` に commit する (`ops.underClaim`)。claim があるので、2台が同じ issue を同時に変えて `main` が衝突することはない。サーバは issue lock を待たずに取れたときだけ job を始め、`ReleaseFinishedClaims` も取れたときだけ claim を解放する。これで、`stop` が job ブランチは無いと読んだ後に job が始まることも (#45)、コマンドが頼っている claim を同期が消すこともない。1台運用にも効く。
 - **サーバは自分が取って確かめた claim でしか job を始めない。** `claimShared` が取り、`stillQueued` が確かめた claim だけを、サーバは自分のものとして覚える。`stop` が取った claim や、途中で止められた `stop` が残した claim では始めず、`claimShared` で確かめ直す (#46)。
 - **job を動かした node を `issue.started` に記録する。** pane、worktree、job ディレクトリはその node にしかないので、`retry` は issue の affinity をその node に固定し、`clean` はその node 以外では断る。
 - **pre-receive は、他の node が claim を持つ issue への手編集を断る。** ローカルに job ブランチがあるときと同じ扱いにする。ただし mirror の `main` を取り込む push は、人が衝突を直しているものなので通す。mirror の `main` と同じ内容になる変更も、mirror から来たものなので通す。
@@ -200,10 +200,10 @@ pane、worktree、Claude のセッションは移せないので、自動の引�
 - **失敗した `stop` は取った claim を返す。** 返さないと、動かせない issue をこの node が持ち続けるか、止めるはずだった job をこの node が始めてしまう。CLI が途中で止められた場合に備え、同期も、この node が動かせない queued の issue の claim を解放する。
 - **既知の穴。** `main` が衝突する前に取った claim は、衝突が直るまで持ったままになる。衝突中はその issue を始められず、他の node にも渡せない。
 - **既知の穴。** `SyncMain` が失敗している間 (mirror に届かない、`main` が衝突している) は、claim の sweep と、動いている job の claim の取り直しも止まる。
-- **既知の穴。** `retry`、`approve`、`clean` は claim を取らずに `main` 上の issue を変える。2台で同時に、片方が `stop` や `clean`、もう片方が `retry` や `approve` をすると、`main` が衝突しうる。
 - **既知の穴。** この変更より前に始まった job の `issue.started` には node が無いので、その `retry` と `clean` は動いた node に固定されない。
 - **既知の穴。** mirror に届かない間、claim が要る step (worktree の取得や引き取り) は在席のまま待ち、その間 slot を使い続ける。
 - **既知の穴。** claim と fetch のロックファイルは context を見ないので、他のプロセスが握ったままだと待ち続ける。
+- **既知の穴。** 共有 ledger では、`retry`、`approve`、`clean` と queued の issue の `stop` は claim を取るため、mirror に届かないと失敗する。
 - **既知の穴。** 同じ `node.name` を2台に付けると、互いの claim を自分のものと見なして消してしまう。名前は台ごとに変えること。
 - **既知の穴。** `norman new` の「同じ workflow と subject の未完了 issue は1つまで」はローカルでしか確かめていない。2台で同時に同じ subject を起票すると issue が2つでき、subject claim のおかげで順番に、ただし両方とも動く。必要になったら、claim を取った後にもう一度確かめる形で塞ぐ。
 

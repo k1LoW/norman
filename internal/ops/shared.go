@@ -31,6 +31,48 @@ func runningElsewhere(ctx context.Context, l *ledger.Ledger, id string, fetch bo
 	return node, nil
 }
 
+// underClaim runs fn, which changes issue id on main, under the issue's job claim on a shared
+// ledger. Another node that changed the issue on its own main at the same time would make the two
+// mains conflict, and the claim lets one node at a time change it. After the claim the mirror is
+// fetched again and main here caught up, because the claim may have been free only because another
+// node changed the issue and released it. A command that fails gives back a claim it took, or this
+// node would hold an issue it may not run. One that succeeds leaves the claim to
+// ReleaseFinishedClaims, which releases it once main on the mirror has the change, or to the server
+// when it may run the queued issue. The caller holds the issue lock, so the server neither starts
+// a job nor releases the claim meanwhile.
+func underClaim(ctx context.Context, l *ledger.Ledger, id string, fn func() error) error {
+	if !l.Shared(ctx) {
+		return fn()
+	}
+	held, _, _ := l.ClaimOwner(ctx, ledger.JobClaimRef(id))
+	ok, err := l.ClaimShared(ctx, []string{ledger.JobClaimRef(id)}, id)
+	if err != nil {
+		return fmt.Errorf("taking the claim of issue %s on the mirror: %w", id, err)
+	}
+	if !ok {
+		return fmt.Errorf("issue %s is held by another node; do this there", id)
+	}
+	done := false
+	if held != id {
+		defer func() {
+			if !done {
+				_ = l.ReleaseOwned(ctx, ledger.JobClaimRef(id), id)
+			}
+		}()
+	}
+	if err := l.FetchMirror(ctx); err != nil {
+		return err
+	}
+	if err := catchUp(ctx, l); err != nil {
+		return err
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	done = true
+	return nil
+}
+
 // catchUp moves main here up to the mirror's main that runningElsewhere fetched, so that a command
 // changes the issue as the other nodes left it. Changing it on a main that is behind, such as
 // canceling an issue another node already finished, would conflict with the mirror's main.
