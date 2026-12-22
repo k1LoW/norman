@@ -69,8 +69,60 @@
     return a.map(String);
   }
 
+  function Wait(kind, args, until) {
+    this.kind = kind;
+    this.args = args;
+    this.until = until;
+  }
+
+  var wait = Object.freeze({
+    ask: function (question, options) {
+      if (typeof question !== "string") throw new TypeError("wait.ask: question must be a string");
+      return new Wait("ask", { question: question, options: (options || []).map(String) });
+    },
+    poll: function (a, opts) {
+      if (!opts || typeof opts.until !== "function") throw new TypeError("wait.poll: until is required");
+      if (typeof opts.every !== "string") throw new TypeError("wait.poll: every is required");
+      var args = {
+        argv: argv(a, "wait.poll"),
+        every: opts.every,
+        timeout: str(opts.timeout, "timeout"),
+        cwd: str(opts.cwd, "cwd"),
+      };
+      return new Wait("poll", args, opts.until);
+    },
+    messages: function () {
+      return new Wait("messages", {});
+    },
+    timer: function (after) {
+      if (typeof after !== "string") throw new TypeError("wait.timer: after must be a duration string");
+      return new Wait("timer", { after: after });
+    },
+  });
+
   function makeW(ctx) {
     var w = {
+      wait: wait,
+      any: function (branches) {
+        if (!Array.isArray(branches) || branches.length === 0) throw new TypeError("any: branches must be a non-empty array");
+        for (var i = 0; i < branches.length; i++) {
+          if (!(branches[i] instanceof Wait)) throw new TypeError("any: branch " + i + " must be made with w.wait");
+        }
+        var args = {
+          branches: branches.map(function (b) { return { kind: b.kind, args: b.args }; }),
+        };
+        var r = call("any", args, function (probeJSON) {
+          var p = JSON.parse(probeJSON);
+          var b = branches[p.branch];
+          return !!(b && b.until && b.until(p.outputs));
+        });
+        if (r.index === undefined) {
+          var e = new Error("any failed: " + (r.errors || []).map(function (x) { return x.index + ": " + x.reason; }).join("; "));
+          e.errors = r.errors;
+          throw e;
+        }
+        return { index: r.index, value: r.value === undefined ? null : r.value };
+      },
       agent: function (opts) {
         if (!opts || typeof opts.prompt !== "string") throw new TypeError("agent: prompt is required");
         var args = {

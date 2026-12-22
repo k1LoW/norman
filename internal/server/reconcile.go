@@ -402,7 +402,7 @@ func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
 
 // startStep commits step.started, the intent, before anything is done.
 func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b *workflow.Bundle) error {
-	d := job.StartedData{Seq: n.Seq, Kind: n.Kind, ArgsHash: n.ArgsHash, Site: n.Site, Attempt: uuid.NewString(), Args: n.Args}
+	d := job.StartedData{Seq: n.Seq, Kind: n.Kind, ArgsHash: n.ArgsHash, Site: n.Site, Attempt: uuid.NewString(), Args: n.Args, Checked: true}
 	var label, state string
 	newSession := ""
 	switch n.Kind {
@@ -438,15 +438,26 @@ func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b
 		}
 		return tx.PutIssue(is)
 	})
-	if err == nil {
-		s.logf(slog.LevelInfo, "step started", "job", ledger.ShortID(v.Issue.ID), "seq", n.Seq, "kind", n.Kind, "label", label, "at", b.OriginalSite(n.Site))
+	if err != nil {
+		return err
 	}
-	return err
+	s.logf(slog.LevelInfo, "step started", "job", ledger.ShortID(v.Issue.ID), "seq", n.Seq, "kind", n.Kind, "label", label, "at", b.OriginalSite(n.Site))
+	return nil
+}
+
+// failUnstarted fails st, which has run nothing, with the result shape of its kind.
+func (s *Server) failUnstarted(ctx context.Context, v *job.View, st *job.Step, reason string) error {
+	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
+	var r any = CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
+	if st.Kind == job.KindAgent {
+		r = map[string]any{"ok": false, "status": "failed", "summary": reason, "dir": dir, "outputs": map[string]any{}}
+	}
+	return s.finishStep(ctx, v, st, "failed", r, reason, nil)
 }
 
 // finishStep commits step.finished with the step directory's result and artifacts (logs are
 // left out of the ledger). mutate may change the issue in the same commit.
-func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, status string, result any, reason string, mutate func(*ledger.Issue)) error {
+func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, status string, result any, reason string, mutate func(*ledger.Tx, *ledger.Issue) error) error {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return err
@@ -462,7 +473,9 @@ func (s *Server) finishStep(ctx context.Context, v *job.View, st *job.Step, stat
 			is.State = ledger.StateRunning
 		}
 		if mutate != nil {
-			mutate(is)
+			if err := mutate(tx, is); err != nil {
+				return err
+			}
 		}
 		if status == "failed" && reason != "" {
 			is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s step %d (%s) failed. %s", ledger.Timestamp(tx.Time), st.Seq, st.Kind, reason))
@@ -700,10 +713,21 @@ func (s *Server) failJob(ctx context.Context, v *job.View, reason string) error 
 
 // failJobWith is failJob with the whole issue.failed data, for a failure the workflow threw.
 func (s *Server) failJobWith(ctx context.Context, v *job.View, d job.FailedData) error {
+	return s.failJobGuarded(ctx, v, d, nil)
+}
+
+// failJobGuarded fails the job unless guard, run in the commit, returns an error. That error is
+// returned as is and the job is left as it was.
+func (s *Server) failJobGuarded(ctx context.Context, v *job.View, d job.FailedData, guard func(*ledger.Tx) error) error {
 	is, reason := v.Issue, d.Reason
 	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueFailed, is.ID, is.Subject, d, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
 			return ledger.ErrAbort
+		}
+		if guard != nil {
+			if err := guard(tx); err != nil {
+				return err
+			}
 		}
 		cur.State = ledger.StateFailed
 		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s marked failed. %s", ledger.Timestamp(tx.Time), oneLine(reason)))

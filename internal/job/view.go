@@ -26,7 +26,11 @@ const (
 	KindSession  = "session"
 	KindWorktree = "worktree"
 	KindMessages = "messages"
+	KindAny      = "any"
 )
+
+// KindTimer is a kind of w.any() branch only; it is never a step of its own.
+const KindTimer = "timer"
 
 // Delivery kinds recorded in step.delivered.
 const (
@@ -48,6 +52,9 @@ type StartedData struct {
 	Session  string          `json:"session,omitempty"`
 	Label    string          `json:"label,omitempty"`
 	Args     json.RawMessage `json:"args,omitempty"`
+	// Checked marks a step whose durations are checked before it runs. A step started by a
+	// server from before the check has none, so that it keeps running as it did after an upgrade.
+	Checked bool `json:"checked,omitempty"`
 }
 
 type DeliveredData struct {
@@ -174,10 +181,12 @@ type QState struct {
 	// AnsweredIdx is the position of the issue.answered event, -1 while unanswered.
 	AnsweredIdx int
 	Replaced    bool
-	AskedBack   []string
+	// Withdrawn is set on a question of a w.any() step that another branch won.
+	Withdrawn bool
+	AskedBack []string
 }
 
-func (q *QState) Open() bool { return !q.Answered && !q.Replaced }
+func (q *QState) Open() bool { return !q.Answered && !q.Replaced && !q.Withdrawn }
 
 type View struct {
 	Issue  *ledger.Issue
@@ -252,6 +261,13 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				if s := steps[d.Seq]; s != nil {
 					s.Finished = &d
 					s.FinishedAt = e.Time
+					if s.Kind == KindAny {
+						for _, q := range v.Questions {
+							if q.Source == "ask" && q.Seq != nil && *q.Seq == d.Seq && q.AskedIdx > s.StartedIdx && q.Open() {
+								q.Withdrawn = true
+							}
+						}
+					}
 				}
 			}
 		case ledger.EvStepPolled:
@@ -281,6 +297,14 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			if e.Decode(&d) == nil {
 				if q := qs[d.QID]; q != nil {
 					q.Answer, q.Answered, q.AnsweredIdx = d.Answer, true, i
+					// The first answer to a question of an any decides it, so the other questions
+					// of the any are withdrawn now rather than when the step finishes, and an
+					// answer to them in between is refused instead of being dropped.
+					for _, o := range v.Questions {
+						if withdrawnBy(steps, q, o) {
+							o.Withdrawn = true
+						}
+					}
 				}
 				v.lastAnswered, v.lastAnsweredIdx = e.Time, i
 			}
@@ -357,6 +381,25 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 	return v
 }
 
+// withdrawnBy reports whether an answer to q withdraws the open question o, which holds when
+// both were asked by the same in-flight w.any() step.
+func withdrawnBy(steps map[int]*Step, q, o *QState) bool {
+	if o == q || !o.Open() || q.Source != "ask" || o.Source != "ask" || q.Seq == nil || o.Seq == nil || *q.Seq != *o.Seq {
+		return false
+	}
+	s := steps[*q.Seq]
+	return s != nil && s.Kind == KindAny && s.Finished == nil && q.AskedIdx > s.StartedIdx && o.AskedIdx > s.StartedIdx
+}
+
+// WithdrawnBy reports whether an answer to q would withdraw the open question o.
+func (v *View) WithdrawnBy(q, o *QState) bool {
+	steps := map[int]*Step{}
+	for _, s := range v.Steps {
+		steps[s.Seq] = s
+	}
+	return withdrawnBy(steps, q, o)
+}
+
 // ReceivedMessages returns the messages the step's result handed to the workflow.
 func (s *Step) ReceivedMessages() []Message {
 	if s.Finished == nil || len(s.Finished.Result) == 0 {
@@ -371,6 +414,17 @@ func (s *Step) ReceivedMessages() []Message {
 		var r MessagesResult
 		_ = json.Unmarshal(s.Finished.Result, &r)
 		return r.Messages
+	case KindAny:
+		var a AnyArgs
+		var r AnyResult
+		if json.Unmarshal(s.Args, &a) != nil || json.Unmarshal(s.Finished.Result, &r) != nil || r.Index == nil {
+			return nil
+		}
+		if i := *r.Index; i >= 0 && i < len(a.Branches) && a.Branches[i].Kind == KindMessages {
+			var ms []Message
+			_ = json.Unmarshal(r.Value, &ms)
+			return ms
+		}
 	}
 	return nil
 }
@@ -424,11 +478,11 @@ func rewindFrom(steps map[int]*Step, workflowThrew bool) int {
 }
 
 // threw reports whether the step's failure was thrown into the workflow, following sdk.js: agent
-// and command throw unless called with allowFailure, poll always throws, and worktree, ask and
-// session return their result without throwing.
+// and command throw unless called with allowFailure, poll and any always throw, and worktree, ask
+// and session return their result without throwing.
 func threw(s *Step) bool {
 	switch s.Kind {
-	case KindPoll:
+	case KindPoll, KindAny:
 		return true
 	case KindAgent, KindCommand:
 		var a struct {
@@ -599,7 +653,15 @@ func (v *View) AwaitingAskedBackAnswer() bool {
 func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 	var total time.Duration
 	var start time.Time
-	open := map[string]bool{}
+	// The seq of each open question asked by an ask, so that the step.finished of an any
+	// closes the questions it withdrew.
+	open := map[string]*int{}
+	closeIfNone := func(at time.Time) {
+		if len(open) == 0 && !start.IsZero() {
+			total += at.Sub(start)
+			start = time.Time{}
+		}
+	}
 	for _, e := range v.Events {
 		if e.Time.Before(since) {
 			continue
@@ -614,8 +676,12 @@ func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 				for _, r := range d.Replaces {
 					delete(open, r)
 				}
+				var seq *int
+				if d.Source == "ask" {
+					seq = d.Seq
+				}
 				for _, q := range d.Questions {
-					open[q.QID] = true
+					open[q.QID] = seq
 				}
 				if start.IsZero() {
 					start = e.Time
@@ -624,11 +690,27 @@ func (v *View) WaitingDuration(since, now time.Time) time.Duration {
 		case ledger.EvIssueAnswered:
 			var d AnsweredData
 			if e.Decode(&d) == nil {
-				delete(open, d.QID)
-				if len(open) == 0 && !start.IsZero() {
-					total += e.Time.Sub(start)
-					start = time.Time{}
+				// An answer to one question of an any withdraws the others, and an ask step
+				// has no other question of its seq, so the seq is closed as a whole.
+				if seq := open[d.QID]; seq != nil {
+					for qid, s := range open {
+						if s != nil && *s == *seq {
+							delete(open, qid)
+						}
+					}
 				}
+				delete(open, d.QID)
+				closeIfNone(e.Time)
+			}
+		case ledger.EvStepFinished:
+			var d FinishedData
+			if e.Decode(&d) == nil {
+				for qid, seq := range open {
+					if seq != nil && *seq == d.Seq {
+						delete(open, qid)
+					}
+				}
+				closeIfNone(e.Time)
 			}
 		}
 	}
@@ -666,11 +748,21 @@ func (v *View) SessionPane(uuid string) string {
 	return pane
 }
 
-// SessionFirstStep returns the first agent step of a claude session (it fixed the cwd, addDirs
-// and pane name).
+// SessionFirstStep returns the first agent step of a claude session (it fixed the pane name).
 func (v *View) SessionFirstStep(uuid string) *Step {
 	for _, s := range v.Steps {
 		if s.Kind == KindAgent && s.Session == uuid {
+			return s
+		}
+	}
+	return nil
+}
+
+// SessionLaunchStep returns the first agent step of a claude session that launched claude, which
+// fixed the cwd, addDirs and model. A step that ended before claude ran fixes none of them.
+func (v *View) SessionLaunchStep(uuid string) *Step {
+	for _, s := range v.Steps {
+		if s.Kind == KindAgent && s.Session == uuid && slices.ContainsFunc(s.Deliveries, func(d Delivery) bool { return d.Launched }) {
 			return s
 		}
 	}
@@ -726,6 +818,34 @@ type CommandArgs struct {
 type AskArgs struct {
 	Question string   `json:"question"`
 	Options  []string `json:"options"`
+}
+
+// AnyArgs are the args of w.any(), one wait per branch.
+type AnyArgs struct {
+	Branches []Branch `json:"branches"`
+}
+
+// Branch is one wait of w.any(). Args are AskArgs, CommandArgs, TimerArgs or empty for messages.
+type Branch struct {
+	Kind string          `json:"kind"`
+	Args json.RawMessage `json:"args"`
+}
+
+type TimerArgs struct {
+	After string `json:"after"`
+}
+
+// AnyResult is the result of w.any(). Index and Value are set when a branch won, Errors when
+// every branch failed.
+type AnyResult struct {
+	Index  *int            `json:"index,omitempty"`
+	Value  json.RawMessage `json:"value,omitempty"`
+	Errors []BranchError   `json:"errors,omitempty"`
+}
+
+type BranchError struct {
+	Index  int    `json:"index"`
+	Reason string `json:"reason"`
 }
 
 type WorktreeArgs struct {

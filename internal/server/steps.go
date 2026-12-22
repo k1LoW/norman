@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,14 @@ import (
 // checkInFlight advances the step that is in flight. again reports that the step finished at
 // once and the job can take its next step in the same pass.
 func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (again bool, err error) {
+	// Checked on every pass rather than once after step.started, so that a server stopped in
+	// between still fails the step. The step is started first so that the workflow sees an
+	// ordinary failed step that allowFailure and catch apply to.
+	if st.Checked {
+		if reason := invalidStepArgs(st.Kind, st.Args); reason != "" {
+			return true, s.failUnstarted(ctx, v, st, reason)
+		}
+	}
 	switch st.Kind {
 	case job.KindSession:
 		return true, s.finishStep(ctx, v, st, "succeeded", map[string]any{"id": st.Seq}, "", nil)
@@ -38,6 +47,8 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 		return s.stepAsk(ctx, v, st)
 	case job.KindPoll:
 		return s.stepPoll(ctx, v, st)
+	case job.KindAny:
+		return s.stepAny(ctx, v, st)
 	case job.KindCommand:
 		return s.stepCommand(ctx, v, st)
 	case job.KindAgent:
@@ -46,6 +57,40 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 	return false, fmt.Errorf("unknown step kind %q", st.Kind)
 }
 
+// invalidDuration returns why spec, given for name, cannot be used, or "" when it can. An empty
+// spec is valid only when optional, where it counts as left out and takes the default.
+func invalidDuration(name, spec string, optional bool) string {
+	if spec == "" && optional {
+		return ""
+	}
+	if d, err := config.ParseDuration(spec); err != nil || d <= 0 {
+		return fmt.Sprintf("invalid %s %q", name, spec)
+	}
+	return ""
+}
+
+// invalidStepArgs returns why a step of kind cannot run with args, or "".
+func invalidStepArgs(kind string, args json.RawMessage) string {
+	switch kind {
+	case job.KindPoll:
+		var a job.CommandArgs
+		_ = json.Unmarshal(args, &a)
+		// The SDK requires both, so an empty one is a value given, not one left out.
+		return cmp.Or(invalidDuration("timeout", a.Timeout, false), invalidDuration("every", a.Every, false))
+	case job.KindCommand:
+		var a job.CommandArgs
+		_ = json.Unmarshal(args, &a)
+		return invalidDuration("timeout", a.Timeout, true)
+	case job.KindAgent:
+		var a job.AgentArgs
+		_ = json.Unmarshal(args, &a)
+		return invalidDuration("timeout", a.Timeout, true)
+	}
+	return ""
+}
+
+// timeout still falls back to def for a spec that cannot be parsed. Only a step without
+// StartedData.Checked reaches it with one.
 func (s *Server) timeout(spec string, def config.Duration) time.Duration {
 	if spec != "" {
 		if d, err := config.ParseDuration(spec); err == nil && d > 0 {
@@ -142,13 +187,14 @@ func (s *Server) stepWorktree(ctx context.Context, v *job.View, st *job.Step) er
 		}
 	}
 	wt := ledger.Worktree{Repo: repo, Branch: a.Branch, Path: path}
-	return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": path, "claimed": true}, "", func(is *ledger.Issue) {
+	return s.finishStep(ctx, v, st, "succeeded", map[string]any{"repo": repo, "branch": a.Branch, "path": path, "claimed": true}, "", func(_ *ledger.Tx, is *ledger.Issue) error {
 		for _, w := range is.Worktrees {
 			if w.Path == path {
-				return
+				return nil
 			}
 		}
 		is.Worktrees = append(is.Worktrees, wt)
+		return nil
 	})
 }
 
@@ -383,37 +429,16 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 	s.pollLast[key] = now
 	s.mu.Unlock()
 
-	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(cctx, a.Argv[0], a.Argv[1:]...) //nolint:gosec // running the workflow's poll command is the point
-	cmd.Dir = s.cwd(v, a.Cwd)
-	if err := os.MkdirAll(cmd.Dir, 0o755); err != nil {
+	stdout, stderr, ok, err := s.pollCheck(ctx, v, a)
+	if err != nil || !ok {
 		return false, err
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		s.logf(slog.LevelWarn, "poll check failed; will retry", "job", ledger.ShortID(v.Issue.ID), "err", err, "stderr", tail(stderr.Bytes(), 300))
-		return false, nil
 	}
 	outputs := outputsOf(stdout.Bytes())
-	b, err := s.Loader.Load(ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
-	if err != nil {
-		return false, s.failJob(ctx, v, err.Error())
-	}
-	env, err := s.env(ctx, v)
-	if err != nil {
+	until, err := s.evalUntil(ctx, v, st, outputs, nil)
+	if err != nil || until == nil {
 		return false, err
 	}
-	out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), outputs)
-	if out.Err != nil {
-		_, mismatch := errors.AsType[*workflow.MismatchError](out.Err)
-		return false, s.failJobWith(ctx, v, job.FailedData{Reason: out.Err.Error(), Thrown: !mismatch})
-	}
-	if out.Next == nil || out.Next.Seq != st.Seq || out.Next.Until == nil {
-		return false, s.failJob(ctx, v, "replay did not reach the poll in flight")
-	}
-	if *out.Next.Until {
+	if *until {
 		r := CommandResult{OK: true, Status: "succeeded", ExitCode: 0, StdoutTail: tail(stdout.Bytes(), 4000), StderrTail: tail(stderr.Bytes(), 4000), Dir: dir, Outputs: outputs}
 		if a.WakeOnMessage {
 			// A message told while the check ran would otherwise be accepted and never delivered.
@@ -440,6 +465,47 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 		return false, err
 	}
 	return false, nil
+}
+
+// pollCheck runs one check of a poll. ok is false when the command failed, and the check is
+// tried again at the next interval.
+func (s *Server) pollCheck(ctx context.Context, v *job.View, a job.CommandArgs) (stdout, stderr *bytes.Buffer, ok bool, err error) {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, a.Argv[0], a.Argv[1:]...) //nolint:gosec // running the workflow's poll command is the point
+	cmd.Dir = s.cwd(v, a.Cwd)
+	if err := os.MkdirAll(cmd.Dir, 0o755); err != nil {
+		return nil, nil, false, err
+	}
+	stdout, stderr = &bytes.Buffer{}, &bytes.Buffer{}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	if err := cmd.Run(); err != nil {
+		s.logf(slog.LevelWarn, "poll check failed; will retry", "job", ledger.ShortID(v.Issue.ID), "err", err, "stderr", tail(stderr.Bytes(), 300))
+		return stdout, stderr, false, nil
+	}
+	return stdout, stderr, true, nil
+}
+
+// evalUntil replays the workflow up to the step in flight and evaluates its until with probe.
+// A nil result with a nil error means the job was failed.
+func (s *Server) evalUntil(ctx context.Context, v *job.View, st *job.Step, probe json.RawMessage, guard func(*ledger.Tx) error) (*bool, error) {
+	b, err := s.Loader.Load(ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
+	if err != nil {
+		return nil, s.failJobGuarded(ctx, v, job.FailedData{Reason: err.Error()}, guard)
+	}
+	env, err := s.env(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), probe)
+	if out.Err != nil {
+		_, mismatch := errors.AsType[*workflow.MismatchError](out.Err)
+		return nil, s.failJobGuarded(ctx, v, job.FailedData{Reason: out.Err.Error(), Thrown: !mismatch}, guard)
+	}
+	if out.Next == nil || out.Next.Seq != st.Seq || out.Next.Until == nil {
+		return nil, s.failJobGuarded(ctx, v, job.FailedData{Reason: "replay did not reach the " + st.Kind + " in flight"}, guard)
+	}
+	return out.Next.Until, nil
 }
 
 // finishPollWithMessages ends a poll that was woken by messages. outputs is the last check's.

@@ -32,6 +32,11 @@ func OfferPermission(qs []job.Question) []job.Question {
 	return out
 }
 
+// LoadTx builds the view of job id as of the commit tx builds on.
+func LoadTx(tx *ledger.Tx, id string) (*job.View, error) {
+	return loadTx(tx, id)
+}
+
 func loadTx(tx *ledger.Tx, id string) (*job.View, error) {
 	l := tx.Ledger()
 	evs, err := l.EventsAt(tx.Context(), tx.Base, id)
@@ -121,6 +126,12 @@ func appendUnderQuestion(body, qid, line string) string {
 	return strings.Join(out, "\n")
 }
 
+// NoteWithdrawn notes under the question qid in body that it was withdrawn, because another
+// branch of its w.any() won.
+func NoteWithdrawn(body, qid, ts string) string {
+	return appendUnderQuestion(body, qid, fmt.Sprintf("  - %s withdrawn", ts))
+}
+
 // ResolveAnswer maps an option number to the option text.
 func ResolveAnswer(q *job.QState, answer string) string {
 	if n, err := strconv.Atoi(strings.TrimSpace(answer)); err == nil && n >= 1 && n <= len(q.Options) {
@@ -142,9 +153,8 @@ func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (reso
 			return err
 		}
 		is := v.Issue
-		if is.State != ledger.StateWaiting {
-			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
-		}
+		// The question is looked at before the state, because a withdrawn question usually
+		// belongs to a job that has moved on to running, and that is what the human needs to hear.
 		q := v.Question(qid)
 		switch {
 		case q == nil:
@@ -153,12 +163,22 @@ func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (reso
 			return fmt.Errorf("%s is already answered: %s", qid, q.Answer)
 		case q.Replaced:
 			return fmt.Errorf("%s was replaced after an ask-back", qid)
+		case q.Withdrawn:
+			return fmt.Errorf("%s was withdrawn because the job no longer waits for it", qid)
+		}
+		if is.State != ledger.StateWaiting {
+			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
 		}
 		resolved = ResolveAnswer(q, answer)
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionAnswers, fmt.Sprintf("- %s %s: %s", ledger.Timestamp(tx.Time), qid, oneLine(resolved)))
 		remaining := 0
 		for _, o := range v.OpenQuestions() {
-			if o.QID != qid {
+			switch {
+			case o.QID == qid:
+			case v.WithdrawnBy(q, o):
+				// Noted here rather than when the step finishes, which a stop may never let happen.
+				is.Body = NoteWithdrawn(is.Body, o.QID, ledger.Timestamp(tx.Time))
+			default:
 				remaining++
 			}
 		}
@@ -190,17 +210,20 @@ func AskBack(ctx context.Context, l *ledger.Ledger, id, qid, text string) error 
 			return err
 		}
 		is := v.Issue
-		if is.State != ledger.StateWaiting {
-			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
-		}
 		q := v.Question(qid)
+		// The question is looked at before the state, for the same reason as in Answer.
 		switch {
 		case q == nil:
 			return fmt.Errorf("issue %s has no question %s", id, qid)
+		case q.Withdrawn:
+			return fmt.Errorf("%s was withdrawn because the job no longer waits for it", qid)
 		case !q.Open():
 			return fmt.Errorf("%s is already answered or replaced", qid)
 		case q.Source == "ask" || q.Source == "blocked":
 			return fmt.Errorf("%s did not come from the agent's work; answer it instead", qid)
+		}
+		if is.State != ledger.StateWaiting {
+			return fmt.Errorf("issue %s is %s, not waiting", id, is.State)
 		}
 		is.Body = appendUnderQuestion(is.Body, qid, fmt.Sprintf("  - %s asked back. %s", ledger.Timestamp(tx.Time), oneLine(text)))
 		if err := tx.PutIssue(is); err != nil {
