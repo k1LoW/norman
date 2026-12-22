@@ -19,6 +19,8 @@ func TestStepWithAnUnparseableDurationFailsAtOnce(t *testing.T) {
 	}{
 		{"poll timeout", `w.poll(["true"], { every: "1m", timeout: "1hd", until: () => false })`, `invalid timeout "1hd"`},
 		{"poll every", `w.poll(["true"], { every: "1x", timeout: "1h", until: () => false })`, `invalid every "1x"`},
+		{"poll empty timeout", `w.poll(["true"], { every: "1m", timeout: "", until: () => false })`, `invalid timeout ""`},
+		{"poll empty every", `w.poll(["true"], { every: "", timeout: "1h", until: () => false })`, `invalid every ""`},
 		{"command timeout", `w.command(["true"], { timeout: "30md" })`, `invalid timeout "30md"`},
 		{"agent timeout", `w.agent({ prompt: "work", timeout: "1h30d" })`, `invalid timeout "1h30d"`},
 		{"agent timeout in a shared session", `const s = w.session(); w.agent({ prompt: "one", session: s }); w.agent({ prompt: "two", session: s, timeout: "1hd" })`, `invalid timeout "1hd"`},

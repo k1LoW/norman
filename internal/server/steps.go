@@ -50,9 +50,9 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 }
 
 // invalidDuration returns why spec, given for name, cannot be used, or "" when it can. An empty
-// spec counts as left out and takes the default.
-func invalidDuration(name, spec string) string {
-	if spec == "" {
+// spec is valid only when optional, where it counts as left out and takes the default.
+func invalidDuration(name, spec string, optional bool) string {
+	if spec == "" && optional {
 		return ""
 	}
 	if d, err := config.ParseDuration(spec); err != nil || d <= 0 {
@@ -67,15 +67,16 @@ func invalidStepArgs(kind string, args json.RawMessage) string {
 	case job.KindPoll:
 		var a job.CommandArgs
 		_ = json.Unmarshal(args, &a)
-		return cmp.Or(invalidDuration("timeout", a.Timeout), invalidDuration("every", a.Every))
+		// The SDK requires both, so an empty one is a value given, not one left out.
+		return cmp.Or(invalidDuration("timeout", a.Timeout, false), invalidDuration("every", a.Every, false))
 	case job.KindCommand:
 		var a job.CommandArgs
 		_ = json.Unmarshal(args, &a)
-		return invalidDuration("timeout", a.Timeout)
+		return invalidDuration("timeout", a.Timeout, true)
 	case job.KindAgent:
 		var a job.AgentArgs
 		_ = json.Unmarshal(args, &a)
-		return invalidDuration("timeout", a.Timeout)
+		return invalidDuration("timeout", a.Timeout, true)
 	}
 	return ""
 }

@@ -107,12 +107,8 @@ var errAnswered = errors.New("a question of the any was answered")
 // leaving such a branch out would let a typo turn a deadline into no deadline.
 func invalidBranch(bs []job.Branch) *job.BranchError {
 	check := func(i int, name, spec string) *job.BranchError {
-		r := invalidDuration(name, spec)
-		// An empty spec is invalid here too, because a branch has no default to fall back to.
-		if spec == "" {
-			r = fmt.Sprintf("invalid %s %q", name, spec)
-		}
-		if r != "" {
+		// An empty spec is invalid here, because a branch has no default to fall back to.
+		if r := invalidDuration(name, spec, false); r != "" {
 			return &job.BranchError{Index: i, Reason: r}
 		}
 		return nil
