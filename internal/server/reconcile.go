@@ -212,6 +212,12 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		if errors.Is(err, ledger.ErrAbort) {
 			return nil
 		}
+		// A retry took the subject claim for the job that will now never start. A shared ledger
+		// leaves it to ReleaseFinishedClaims, which waits until the mirror has the failure.
+		if err == nil && is.Subject != "" && !s.L.Shared(ctx) {
+			ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
+			_ = s.L.ReleaseOwned(ctx, ref, is.ID)
+		}
 		return err
 	}
 	claimed := ""

@@ -82,3 +82,43 @@ func TestStopOfARetriedQueuedIssueReleasesTheSubjectClaim(t *testing.T) {
 		t.Error("the next issue for the subject never starts")
 	}
 }
+
+// A retried issue whose workflow is gone fails without a job and leaves the subject free, and the
+// next issue for the subject starts.
+func TestRetriedIssueFailedForAMissingWorkflowReleasesTheSubjectClaim(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": failingCommand})
+	x := e.file("one", "ENG-1")
+	for range 6 {
+		e.passes(1)
+		e.settle()
+	}
+	if st := e.state_(x); st != ledger.StateFailed {
+		e.dump(x)
+		t.Fatalf("setup: x must fail, got %s", st)
+	}
+	if _, err := e.l.Commit(e.ctx, ledger.MainRef, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
+		tx.Delete("workflows/one/main.ts")
+		tx.SetMessage("remove workflow\n")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.Retry(e.ctx, e.l, x); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	e.settle()
+	if st := e.state_(x); st != ledger.StateFailed || e.hasJob(x) {
+		t.Fatalf("setup: x must fail without a job, got %s", st)
+	}
+	ref, _ := ledger.SubjectClaimRef("one", "ENG-1")
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != "" {
+		t.Errorf("the failed issue holds the subject claim: %q", owner)
+	}
+	e.push(map[string]string{"workflows/one/main.ts": oneCommand})
+	y := e.file("one", "ENG-1")
+	if !e.runsWithin(y, 6) {
+		t.Error("the next issue for the subject never starts")
+	}
+}

@@ -296,6 +296,9 @@ func releaseSubject(ctx context.Context, l *ledger.Ledger, id string) {
 	if l.Shared(ctx) {
 		return
 	}
+	// The cancel is on main already, so a Ctrl-C now must not leave the claim behind; a second
+	// stop is refused as already canceled and would never release it.
+	ctx = context.WithoutCancel(ctx)
 	is, err := l.IssueAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
 	if err != nil {
 		return
