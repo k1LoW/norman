@@ -122,3 +122,57 @@ func TestRetriedIssueFailedForAMissingWorkflowReleasesTheSubjectClaim(t *testing
 		t.Error("the next issue for the subject never starts")
 	}
 }
+
+// A subject claim left on an issue that ended without a job, as by a release cut off by Ctrl-C or
+// a ref lock, is released by the next pass, and the next issue for the subject starts.
+func TestPassReleasesTheSubjectClaimOfAnEndedIssue(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": oneCommand})
+	e.srv.Cfg.Limits.Concurrency = 0
+	x := e.file("one", "ENG-1")
+	if err := ops.Stop(e.ctx, e.l, x, "not needed"); err != nil {
+		t.Fatal(err)
+	}
+	ref, _ := ledger.SubjectClaimRef("one", "ENG-1")
+	if ok, err := ops.ClaimFor(e.ctx, e.l, ref, x); err != nil || !ok {
+		t.Fatalf("setup: %v %v", ok, err)
+	}
+	e.srv.Cfg.Limits.Concurrency = 4
+	y := e.file("one", "ENG-1")
+	if !e.runsWithin(y, 6) {
+		t.Errorf("the next issue for the subject never starts; the claim is held by %q", func() string { o, _, _ := e.l.ClaimOwner(e.ctx, ref); return o }())
+	}
+}
+
+// A pass leaves the subject claim of a failed issue alone while a command holds the issue lock,
+// since a retry takes the claim before it records issue.retried.
+func TestPassKeepsTheSubjectClaimWhileARetryHoldsTheIssueLock(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/one/main.ts": failingCommand})
+	x := e.file("one", "ENG-1")
+	for range 6 {
+		e.passes(1)
+		e.settle()
+	}
+	if st := e.state_(x); st != ledger.StateFailed {
+		e.dump(x)
+		t.Fatalf("setup: x must fail, got %s", st)
+	}
+	cli, err := ledger.Open(e.ctx, e.l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := cli.LockIssues(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ref, _ := ledger.SubjectClaimRef("one", "ENG-1")
+	if ok, err := ops.ClaimFor(e.ctx, cli, ref, x); err != nil || !ok {
+		t.Fatalf("setup: %v %v", ok, err)
+	}
+	e.passes(2)
+	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != x {
+		t.Errorf("a pass released the claim a retry in progress took: %q", owner)
+	}
+}

@@ -75,6 +75,9 @@ func (s *Server) Pass(ctx context.Context) {
 		}
 		s.notifyState(ctx, is.ID)
 	}
+	if !shared {
+		s.releaseAbandonedSubjects(ctx)
+	}
 	sort.Slice(queued, func(i, j int) bool { return queued[i].ID < queued[j].ID })
 	for _, is := range queued {
 		if !s.slotAvailable(ctx) {
@@ -216,7 +219,9 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		// leaves it to ReleaseFinishedClaims, which waits until the mirror has the failure.
 		if err == nil && is.Subject != "" && !s.L.Shared(ctx) {
 			ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
-			_ = s.L.ReleaseOwned(ctx, ref, is.ID)
+			if err := s.L.ReleaseOwned(ctx, ref, is.ID); err != nil {
+				s.logf(slog.LevelWarn, "release the subject claim; the next pass retries", "job", ledger.ShortID(is.ID), "err", err)
+			}
 		}
 		return err
 	}
@@ -255,7 +260,9 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		// A shared ledger leaves it to ReleaseFinishedClaims, which waits until the mirror has
 		// the cancel.
 		if claimed != "" && !s.L.Shared(ctx) {
-			_ = s.L.ReleaseOwned(ctx, claimed, is.ID)
+			if err := s.L.ReleaseOwned(ctx, claimed, is.ID); err != nil {
+				s.logf(slog.LevelWarn, "release the subject claim; the next pass retries", "job", ledger.ShortID(is.ID), "err", err)
+			}
 		}
 		return nil
 	}
@@ -776,6 +783,49 @@ func (s *Server) finalize(ctx context.Context, is *ledger.Issue) {
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
 		if owner, _, _ := s.L.ClaimOwner(ctx, ref); owner == is.ID {
 			_ = s.L.Release(ctx, ref)
+		}
+	}
+}
+
+// releaseAbandonedSubjects releases, on a ledger used from one machine, the subject claim of an
+// issue that ended with no job branch. The releases where such an issue ends are best effort, and
+// one cut off by Ctrl-C or a ref lock would otherwise keep the next issue for the subject queued
+// until a restart. It takes the issue lock, so a retry between taking the claim and recording
+// issue.retried, whose issue still reads failed, is never mistaken for one. A shared ledger
+// releases its claims only once the mirror has the end, in ReleaseFinishedClaims.
+func (s *Server) releaseAbandonedSubjects(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	// A git call cut off by ctx reads as "no such ref", which would look like no job branch.
+	ctx = context.WithoutCancel(ctx)
+	refs, err := s.L.Repo.ForEachRef(ctx, strings.TrimSuffix(ledger.ClaimsPrefix+"subjects/", "/"))
+	if err != nil || len(refs) == 0 {
+		return
+	}
+	unlock, ok, err := s.L.TryLockIssues()
+	if err != nil || !ok {
+		return
+	}
+	defer unlock()
+	head, err := s.L.Repo.Resolve(ctx, ledger.MainRef)
+	if err != nil || head == "" {
+		return
+	}
+	for _, r := range refs {
+		owner, _, err := s.L.ClaimOwner(ctx, r.Name)
+		if err != nil || owner == "" {
+			continue
+		}
+		if sha, err := s.L.Repo.Resolve(ctx, ledger.JobRef(owner)); err != nil || sha != "" {
+			continue
+		}
+		is, err := s.L.IssueAt(ctx, head, owner)
+		if err != nil || ledger.Active(is.State) {
+			continue
+		}
+		if err := s.L.ReleaseOwned(ctx, r.Name, owner); err != nil {
+			s.logf(slog.LevelWarn, "release the subject claim of an ended issue", "ref", r.Name, "job", ledger.ShortID(owner), "err", err)
 		}
 	}
 }
