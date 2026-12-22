@@ -628,10 +628,21 @@ func (s *Server) failJob(ctx context.Context, v *job.View, reason string) error 
 
 // failJobWith is failJob with the whole issue.failed data, for a failure the workflow threw.
 func (s *Server) failJobWith(ctx context.Context, v *job.View, d job.FailedData) error {
+	return s.failJobGuarded(ctx, v, d, nil)
+}
+
+// failJobGuarded fails the job unless guard, run in the commit, returns an error. That error is
+// returned as is and the job is left as it was.
+func (s *Server) failJobGuarded(ctx context.Context, v *job.View, d job.FailedData, guard func(*ledger.Tx) error) error {
 	is, reason := v.Issue, d.Reason
 	_, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueFailed, is.ID, is.Subject, d, func(tx *ledger.Tx, cur *ledger.Issue) error {
 		if !ledger.Active(cur.State) {
 			return ledger.ErrAbort
+		}
+		if guard != nil {
+			if err := guard(tx); err != nil {
+				return err
+			}
 		}
 		cur.State = ledger.StateFailed
 		cur.Body = ledger.AppendToSection(cur.Body, ledger.SectionDecisions, fmt.Sprintf("- %s marked failed. %s", ledger.Timestamp(tx.Time), oneLine(reason)))

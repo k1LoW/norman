@@ -35,6 +35,18 @@ func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, 
 		return true, s.finishAny(ctx, v, st, a, i, q.Answer)
 	}
 	now := s.Now()
+	// An answer may land while a poll check runs. Failing the job on that check's until would
+	// lose the answer, which the next pass lets win instead.
+	guard := func(tx *ledger.Tx) error {
+		fresh, err := ops.LoadTx(tx, v.Issue.ID)
+		if err != nil {
+			return err
+		}
+		if _, q := answeredAsk(a, anyQuestions(fresh, st)); q != nil {
+			return errAnswered
+		}
+		return nil
+	}
 	var asks []job.Question
 	var failures []job.BranchError
 	for i, b := range a.Branches {
@@ -55,8 +67,10 @@ func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, 
 				return true, s.finishAny(ctx, v, st, a, i, nil)
 			}
 		case job.KindPoll:
-			r, failed, stop, err := s.anyPoll(ctx, v, st, i, b.Args, now)
+			r, failed, stop, err := s.anyPoll(ctx, v, st, i, b.Args, now, guard)
 			switch {
+			case errors.Is(err, errAnswered):
+				return false, nil
 			case stop:
 				return false, err
 			case err != nil:
@@ -86,6 +100,8 @@ func (s *Server) stepAny(ctx context.Context, v *job.View, st *job.Step) (bool, 
 	}
 	return false, nil
 }
+
+var errAnswered = errors.New("a question of the any was answered")
 
 // invalidBranch reports a duration that cannot be parsed. It fails the step at once, since
 // leaving such a branch out would let a typo turn a deadline into no deadline.
@@ -160,7 +176,7 @@ func answeredAsk(a job.AnyArgs, qs []*job.QState) (int, *job.QState) {
 
 // anyPoll runs a check of poll branch i when it is due. It returns the result when until
 // returned true, and failed when the branch timed out. stop is set when the job was failed.
-func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, raw json.RawMessage, now time.Time) (r *CommandResult, failed string, stop bool, err error) {
+func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, raw json.RawMessage, now time.Time, guard func(*ledger.Tx) error) (r *CommandResult, failed string, stop bool, err error) {
 	var a job.CommandArgs
 	_ = json.Unmarshal(raw, &a)
 	if spec, ok := pollTimeout(raw); ok {
@@ -189,7 +205,7 @@ func (s *Server) anyPoll(ctx context.Context, v *job.View, st *job.Step, i int, 
 	if err != nil {
 		return nil, "", false, err
 	}
-	until, err := s.evalUntil(ctx, v, st, probe)
+	until, err := s.evalUntil(ctx, v, st, probe, guard)
 	if err != nil || until == nil {
 		return nil, "", true, err
 	}

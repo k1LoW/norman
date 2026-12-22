@@ -413,7 +413,7 @@ func (s *Server) stepPoll(ctx context.Context, v *job.View, st *job.Step) (bool,
 		return false, err
 	}
 	outputs := outputsOf(stdout.Bytes())
-	until, err := s.evalUntil(ctx, v, st, outputs)
+	until, err := s.evalUntil(ctx, v, st, outputs, nil)
 	if err != nil || until == nil {
 		return false, err
 	}
@@ -467,10 +467,10 @@ func (s *Server) pollCheck(ctx context.Context, v *job.View, a job.CommandArgs) 
 
 // evalUntil replays the workflow up to the step in flight and evaluates its until with probe.
 // A nil result with a nil error means the job was failed.
-func (s *Server) evalUntil(ctx context.Context, v *job.View, st *job.Step, probe json.RawMessage) (*bool, error) {
+func (s *Server) evalUntil(ctx context.Context, v *job.View, st *job.Step, probe json.RawMessage, guard func(*ledger.Tx) error) (*bool, error) {
 	b, err := s.Loader.Load(ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
 	if err != nil {
-		return nil, s.failJob(ctx, v, err.Error())
+		return nil, s.failJobGuarded(ctx, v, job.FailedData{Reason: err.Error()}, guard)
 	}
 	env, err := s.env(ctx, v)
 	if err != nil {
@@ -479,10 +479,10 @@ func (s *Server) evalUntil(ctx context.Context, v *job.View, st *job.Step, probe
 	out := workflow.Replay(ctx, s.Engine, b, env, v.StartedAt, v.Records(), probe)
 	if out.Err != nil {
 		_, mismatch := errors.AsType[*workflow.MismatchError](out.Err)
-		return nil, s.failJobWith(ctx, v, job.FailedData{Reason: out.Err.Error(), Thrown: !mismatch})
+		return nil, s.failJobGuarded(ctx, v, job.FailedData{Reason: out.Err.Error(), Thrown: !mismatch}, guard)
 	}
 	if out.Next == nil || out.Next.Seq != st.Seq || out.Next.Until == nil {
-		return nil, s.failJob(ctx, v, "replay did not reach the "+st.Kind+" in flight")
+		return nil, s.failJobGuarded(ctx, v, job.FailedData{Reason: "replay did not reach the " + st.Kind + " in flight"}, guard)
 	}
 	return out.Next.Until, nil
 }

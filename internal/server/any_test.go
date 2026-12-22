@@ -630,7 +630,7 @@ func TestAnyCommitsNoResultOfAPollThatDidNotWin(t *testing.T) {
 	st := v.InFlight()
 	var a job.AnyArgs
 	_ = json.Unmarshal(st.Args, &a)
-	if r, _, _, err := e.srv.anyPoll(e.ctx, v, st, 1, a.Branches[1].Args, time.Now().Add(2*time.Minute)); err != nil || r == nil {
+	if r, _, _, err := e.srv.anyPoll(e.ctx, v, st, 1, a.Branches[1].Args, time.Now().Add(2*time.Minute), nil); err != nil || r == nil {
 		t.Fatalf("want the check to find until true: %v %v", r, err)
 	}
 	_ = os.WriteFile(marker, []byte(`{"state":"OPEN"}`), 0o600)
@@ -785,5 +785,43 @@ func TestAskBackOnAWithdrawnQuestionSaysSo(t *testing.T) {
 	err := ops.AskBack(e.ctx, e.l, id, qs[0].QID, "why?")
 	if err == nil || !strings.Contains(err.Error(), "withdrawn") {
 		t.Fatalf("want askback refused as withdrawn, got %v", err)
+	}
+}
+
+// throwingUntilFlow has a poll whose until throws on one state.
+const throwingUntilFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const r = w.any([
+    w.wait.ask("go?", ["yes"]),
+    w.wait.poll(["cat", String(w.params.f)], { every: "1m", until: (o: { state: string }) => { if (o.state === "BOOM") throw new Error("boom"); return false; } }),
+  ]);
+  w.command(["sh", "-c", "printf '%s' \"$1\" > \"$2\"", "sh", r.index + ":" + r.value, String(w.params.log)]);
+}`
+
+// TestAnyAnswerWinsOverAnUntilThatThrows lets an answer land after the server loaded the job, in
+// the pass in which the poll's until throws.
+func TestAnyAnswerWinsOverAnUntilThatThrows(t *testing.T) {
+	e := newEnv(t)
+	id, marker, log := e.anyJob(throwingUntilFlow, map[string]any{})
+	e.passes(2)
+	stale, _ := job.Load(e.ctx, e.l, id)
+	qs := stale.OpenQuestions()
+	if len(qs) != 1 {
+		e.dump(id)
+		t.Fatalf("want one open question, got %d", len(qs))
+	}
+	if _, err := ops.Answer(e.ctx, e.l, id, qs[0].QID, "1"); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(marker, []byte(`{"state":"BOOM"}`), 0o600)
+	e.later(2 * time.Minute)
+	if _, err := e.srv.stepAny(e.ctx, stale, stale.InFlight()); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(3)
+	if got := readLog(t, log); got != "0:yes" {
+		e.dump(id)
+		t.Fatalf("want the accepted answer to win, got %q", got)
 	}
 }
