@@ -2887,9 +2887,11 @@ func TestCleanReleasesTheSubjectClaimOfAJobStoppedWhileQueued(t *testing.T) {
 	if err := ops.Stop(e.ctx, e.l, is.ID, "test"); err != nil {
 		t.Fatal(err)
 	}
+	// norman stop releases the claim now, but one from before that, or on a shared ledger before
+	// the mirror had the cancel, is still held.
 	ref, _ := ledger.SubjectClaimRef("one", "o/r#9")
-	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != is.ID {
-		t.Fatalf("setup: the retry's claim is still held: %q", owner)
+	if ok, err := ops.ClaimFor(e.ctx, e.l, ref, is.ID); err != nil || !ok {
+		t.Fatalf("setup: %v %v", ok, err)
 	}
 	if err := e.srv.Clean(e.ctx, is.ID, time.Time{}); err != nil {
 		t.Fatal(err)

@@ -301,8 +301,37 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 		if err != nil {
 			return err
 		}
-		return cancel(ctx, l, ref, id, reason)
+		if err := cancel(ctx, l, ref, id, reason); err != nil {
+			return err
+		}
+		if ref == ledger.MainRef {
+			releaseSubject(ctx, l, id)
+		}
+		return nil
 	})
+}
+
+// releaseSubject releases the subject claim of issue id, canceled on main with no job, such as a
+// retried issue stopped while queued. No job will end to release it, and the next issue for the
+// subject would never start. A shared ledger leaves it to ReleaseFinishedClaims, which waits until
+// the mirror has the cancel.
+func releaseSubject(ctx context.Context, l *ledger.Ledger, id string) {
+	// The cancel is on main already, so a Ctrl-C now must not leave the claim behind; a second
+	// stop is refused as already canceled and would never release it. Shared reads the mirror's
+	// URL through git too, and on a canceled context it would read a shared ledger as unshared.
+	ctx = context.WithoutCancel(ctx)
+	if l.Shared(ctx) {
+		return
+	}
+	is, err := l.IssueAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
+	if err != nil {
+		return
+	}
+	if ref, ok := ledger.SubjectClaimRef(is.Workflow, is.Subject); ok {
+		// Best effort: the stop itself succeeded, and the server's next pass releases what this
+		// could not.
+		_ = l.ReleaseOwned(ctx, ref, id)
+	}
 }
 
 func cancel(ctx context.Context, l *ledger.Ledger, ref, id, reason string) error {

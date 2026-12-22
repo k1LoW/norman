@@ -67,8 +67,10 @@ func clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, t
 	}
 	left, terr := teardown(is)
 	if is.Subject != "" {
-		// A job stopped while queued after a retry never reaches finalize, so its subject claim is
-		// still held, and a cleaned job will never release it otherwise.
+		// A job stopped while queued after a retry never reaches finalize. norman stop releases its
+		// subject claim on one machine, but a shared ledger releases it only once the mirror has the
+		// cancel, and a stop before that change kept it, so a cleaned job would never release it
+		// otherwise.
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
 		if err := l.ReleaseOwned(ctx, ref, id); err != nil {
 			terr = errors.Join(terr, fmt.Errorf("release claim %s: %w", ref, err))

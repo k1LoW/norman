@@ -75,6 +75,9 @@ func (s *Server) Pass(ctx context.Context) {
 		}
 		s.notifyState(ctx, is.ID)
 	}
+	if !shared {
+		s.releaseAbandonedSubjects(ctx)
+	}
 	sort.Slice(queued, func(i, j int) bool { return queued[i].ID < queued[j].ID })
 	for _, is := range queued {
 		if !s.slotAvailable(ctx) {
@@ -212,8 +215,17 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		if errors.Is(err, ledger.ErrAbort) {
 			return nil
 		}
+		// A retry took the subject claim for the job that will now never start. A shared ledger
+		// leaves it to ReleaseFinishedClaims, which waits until the mirror has the failure.
+		if err == nil && is.Subject != "" && !s.L.Shared(ctx) {
+			ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
+			if err := s.L.ReleaseOwned(ctx, ref, is.ID); err != nil {
+				s.logf(slog.LevelWarn, "release the subject claim; the next pass retries", "job", ledger.ShortID(is.ID), "err", err)
+			}
+		}
 		return err
 	}
+	claimed := ""
 	if is.Subject != "" {
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
 		// On a shared ledger claimShared took it already, and asking the mirror again here would
@@ -228,6 +240,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 			if !ok {
 				return nil // another job holds the subject; stay queued
 			}
+			claimed = ref
 		}
 	}
 	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
@@ -242,6 +255,15 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 			return tx.PutIssue(cur)
 		})
 	if errors.Is(err, ledger.ErrAbort) {
+		// The pass listed the issue before a stop canceled it, and no job will end to release
+		// the subject claim taken just now, so the next issue for the subject would never start.
+		// A shared ledger leaves it to ReleaseFinishedClaims, which waits until the mirror has
+		// the cancel.
+		if claimed != "" && !s.L.Shared(ctx) {
+			if err := s.L.ReleaseOwned(ctx, claimed, is.ID); err != nil {
+				s.logf(slog.LevelWarn, "release the subject claim; the next pass retries", "job", ledger.ShortID(is.ID), "err", err)
+			}
+		}
 		return nil
 	}
 	if err == nil {
@@ -785,6 +807,49 @@ func (s *Server) finalize(ctx context.Context, is *ledger.Issue) {
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
 		if owner, _, _ := s.L.ClaimOwner(ctx, ref); owner == is.ID {
 			_ = s.L.Release(ctx, ref)
+		}
+	}
+}
+
+// releaseAbandonedSubjects releases, on a ledger used from one machine, the subject claim of an
+// issue that ended with no job branch. The releases where such an issue ends are best effort, and
+// one cut off by Ctrl-C or a ref lock would otherwise keep the next issue for the subject queued
+// until a restart. It takes the issue lock, so a retry between taking the claim and recording
+// issue.retried, whose issue still reads failed, is never mistaken for one. A shared ledger
+// releases its claims only once the mirror has the end, in ReleaseFinishedClaims.
+func (s *Server) releaseAbandonedSubjects(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	// A git call cut off by ctx reads as "no such ref", which would look like no job branch.
+	ctx = context.WithoutCancel(ctx)
+	refs, err := s.L.Repo.ForEachRef(ctx, strings.TrimSuffix(ledger.ClaimsPrefix+"subjects/", "/"))
+	if err != nil || len(refs) == 0 {
+		return
+	}
+	unlock, ok, err := s.L.TryLockIssues()
+	if err != nil || !ok {
+		return
+	}
+	defer unlock()
+	head, err := s.L.Repo.Resolve(ctx, ledger.MainRef)
+	if err != nil || head == "" {
+		return
+	}
+	for _, r := range refs {
+		owner, _, err := s.L.ClaimOwner(ctx, r.Name)
+		if err != nil || owner == "" {
+			continue
+		}
+		if sha, err := s.L.Repo.Resolve(ctx, ledger.JobRef(owner)); err != nil || sha != "" {
+			continue
+		}
+		is, err := s.L.IssueAt(ctx, head, owner)
+		if err != nil || ledger.Active(is.State) {
+			continue
+		}
+		if err := s.L.ReleaseOwned(ctx, r.Name, owner); err != nil {
+			s.logf(slog.LevelWarn, "release the subject claim of an ended issue", "ref", r.Name, "job", ledger.ShortID(owner), "err", err)
 		}
 	}
 }
