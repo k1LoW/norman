@@ -28,6 +28,14 @@ import (
 // checkInFlight advances the step that is in flight. again reports that the step finished at
 // once and the job can take its next step in the same pass.
 func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (again bool, err error) {
+	// Checked on every pass rather than once after step.started, so that a server stopped in
+	// between still fails the step. The step is started first so that the workflow sees an
+	// ordinary failed step that allowFailure and catch apply to.
+	if st.Checked {
+		if reason := invalidStepArgs(st.Kind, st.Args); reason != "" {
+			return true, s.failUnstarted(ctx, v, st, reason)
+		}
+	}
 	switch st.Kind {
 	case job.KindSession:
 		return true, s.finishStep(ctx, v, st, "succeeded", map[string]any{"id": st.Seq}, "", nil)
@@ -81,9 +89,8 @@ func invalidStepArgs(kind string, args json.RawMessage) string {
 	return ""
 }
 
-// timeout still falls back to def for a spec that cannot be parsed. A step reaches it with one
-// when it was started before startStep began to fail such a step, or when the server stopped
-// between starting the step and failing it, and it then keeps running as it did before.
+// timeout still falls back to def for a spec that cannot be parsed. Only a step without
+// StartedData.Checked reaches it with one.
 func (s *Server) timeout(spec string, def config.Duration) time.Duration {
 	if spec != "" {
 		if d, err := config.ParseDuration(spec); err == nil && d > 0 {

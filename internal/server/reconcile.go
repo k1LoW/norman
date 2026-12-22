@@ -338,7 +338,7 @@ func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
 
 // startStep commits step.started, the intent, before anything is done.
 func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b *workflow.Bundle) error {
-	d := job.StartedData{Seq: n.Seq, Kind: n.Kind, ArgsHash: n.ArgsHash, Site: n.Site, Attempt: uuid.NewString(), Args: n.Args}
+	d := job.StartedData{Seq: n.Seq, Kind: n.Kind, ArgsHash: n.ArgsHash, Site: n.Site, Attempt: uuid.NewString(), Args: n.Args, Checked: true}
 	var label, state string
 	newSession := ""
 	switch n.Kind {
@@ -378,27 +378,12 @@ func (s *Server) startStep(ctx context.Context, v *job.View, n *workflow.Next, b
 		return err
 	}
 	s.logf(slog.LevelInfo, "step started", "job", ledger.ShortID(v.Issue.ID), "seq", n.Seq, "kind", n.Kind, "label", label, "at", b.OriginalSite(n.Site))
-	// Checked here rather than by the step, so that a step started before this check existed
-	// keeps running as it did instead of being failed by an upgrade. The step is still started,
-	// so that the workflow sees an ordinary failed step that allowFailure and catch apply to.
-	if reason := invalidStepArgs(n.Kind, n.Args); reason != "" {
-		return s.failStarted(ctx, v.Issue.ID, n.Seq, reason)
-	}
 	return nil
 }
 
-// failStarted fails step seq, which has just started and has run nothing, with the result shape
-// of its kind.
-func (s *Server) failStarted(ctx context.Context, id string, seq int, reason string) error {
-	v, err := job.Load(ctx, s.L, id)
-	if err != nil {
-		return err
-	}
-	st := v.InFlight()
-	if st == nil || st.Seq != seq {
-		return nil
-	}
-	dir := s.Paths.StepDir(id, seq)
+// failUnstarted fails st, which has run nothing, with the result shape of its kind.
+func (s *Server) failUnstarted(ctx context.Context, v *job.View, st *job.Step, reason string) error {
+	dir := s.Paths.StepDir(v.Issue.ID, st.Seq)
 	var r any = CommandResult{OK: false, Status: "failed", ExitCode: -1, Dir: dir, Outputs: json.RawMessage("{}")}
 	if st.Kind == job.KindAgent {
 		r = map[string]any{"ok": false, "status": "failed", "summary": reason, "dir": dir, "outputs": map[string]any{}}

@@ -48,42 +48,54 @@ func TestStepWithAnUnparseableDurationFailsAtOnce(t *testing.T) {
 	}
 }
 
-// TestPollStartedBeforeTheCheckKeepsRunning records a poll's step.started as a server from before
-// the duration check did, with checks that have all failed so far, and then runs passes.
-func TestPollStartedBeforeTheCheckKeepsRunning(t *testing.T) {
-	e := newEnv(t)
-	e.push(map[string]string{"workflows/t/main.ts": `
+// TestPollStartedBeforeTheCheck records a poll's step.started as a server would have, with checks
+// that have all failed so far, and then runs passes. A server from before the duration check
+// recorded no checked mark, and a server stopped right after step.started recorded one.
+func TestPollStartedBeforeTheCheck(t *testing.T) {
+	tests := []struct {
+		name    string
+		checked bool
+		want    string
+	}{
+		{"by an older server keeps running", false, ledger.StateRunning},
+		{"by a server stopped before failing it fails", true, ledger.StateFailed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.push(map[string]string{"workflows/t/main.ts": `
 import type { Workflow } from "norman";
 export default function (w: Workflow) {
   w.poll(["false"], { every: "1m", timeout: "1hd", until: () => false });
 }`})
-	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "t", Params: map[string]any{}, Body: "x"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cur, _, _ := e.l.Current(e.ctx, is.ID)
-	if err := e.srv.startJob(e.ctx, cur); err != nil {
-		t.Fatal(err)
-	}
-	v, _ := job.Load(e.ctx, e.l, is.ID)
-	b, err := e.srv.Loader.Load(e.ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env, err := e.srv.env(e.ctx, v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := workflow.Replay(e.ctx, e.srv.Engine, b, env, v.StartedAt, v.Records(), nil).Next
-	d := job.StartedData{Seq: n.Seq, Kind: n.Kind, ArgsHash: n.ArgsHash, Site: n.Site, Attempt: "old", Args: n.Args}
-	if _, err := ops.Emit(e.ctx, e.l, v.Ref, ledger.CommitOptions{}, ledger.EvStepStarted, is.ID, is.Subject, d, nil); err != nil {
-		t.Fatal(err)
-	}
-	e.later(10 * time.Minute)
-	e.passes(3)
-	v, _ = job.Load(e.ctx, e.l, is.ID)
-	if f := v.Steps[0].Finished; f != nil || v.Issue.State != ledger.StateRunning {
-		e.dump(is.ID)
-		t.Fatalf("want the poll kept running on the old fallback, got %s", v.Issue.State)
+			is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "t", Params: map[string]any{}, Body: "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cur, _, _ := e.l.Current(e.ctx, is.ID)
+			if err := e.srv.startJob(e.ctx, cur); err != nil {
+				t.Fatal(err)
+			}
+			v, _ := job.Load(e.ctx, e.l, is.ID)
+			b, err := e.srv.Loader.Load(e.ctx, v.Issue.WorkflowRev, v.Issue.Workflow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			env, err := e.srv.env(e.ctx, v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			n := workflow.Replay(e.ctx, e.srv.Engine, b, env, v.StartedAt, v.Records(), nil).Next
+			d := job.StartedData{Seq: n.Seq, Kind: n.Kind, ArgsHash: n.ArgsHash, Site: n.Site, Attempt: "a", Args: n.Args, Checked: tt.checked}
+			if _, err := ops.Emit(e.ctx, e.l, v.Ref, ledger.CommitOptions{}, ledger.EvStepStarted, is.ID, is.Subject, d, nil); err != nil {
+				t.Fatal(err)
+			}
+			e.later(10 * time.Minute)
+			e.passes(3)
+			if got := e.state_(is.ID); got != tt.want {
+				e.dump(is.ID)
+				t.Fatalf("want %s, got %s", tt.want, got)
+			}
+		})
 	}
 }

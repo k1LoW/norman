@@ -52,6 +52,9 @@ type StartedData struct {
 	Session  string          `json:"session,omitempty"`
 	Label    string          `json:"label,omitempty"`
 	Args     json.RawMessage `json:"args,omitempty"`
+	// Checked marks a step whose durations are checked before it runs. A step started by a
+	// server from before the check has none, so that it keeps running as it did after an upgrade.
+	Checked bool `json:"checked,omitempty"`
 }
 
 type DeliveredData struct {
