@@ -152,7 +152,9 @@ export interface Workflow {
    * even one given after a timer's time has passed but before norman noticed. Otherwise the
    * lowest index wins among the branches done at the same time.
    */
-  any<const B extends readonly Wait<unknown>[]>(branches: B): AnyResult<B>;
+  any<const B extends readonly Wait<unknown>[]>(
+    branches: B & (B extends readonly [] ? "w.any() needs at least one branch" : unknown),
+  ): AnyResult<B>;
   /** The messages told to the job that the workflow has not received yet, oldest first. */
   messages(): Message[];
   worktree(opts: { branch: string; repo?: string; existing?: boolean }): WorktreeResult;
