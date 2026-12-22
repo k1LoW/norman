@@ -26,6 +26,10 @@ type sharedState struct {
 	beat     time.Time
 	claiming string // the issue whose claims are being taken
 	claimErr time.Time
+	// own maps an issue to the commit of the job claim claimShared took and stillQueued checked,
+	// the only claim startJob starts its job on. Keyed by the commit, a claim taken later in any
+	// other way, such as by a stop that was killed, is checked again.
+	own map[string]string
 }
 
 // syncShared brings main together with the mirror's, and then releases the claims that are no
@@ -57,7 +61,7 @@ func (s *Server) syncShared(ctx context.Context) {
 			// was cut off, or sharing turned on under a running server, is caught up here.
 			// The sweep goes last, so that it also deletes on the mirror what this sync and the
 			// passes since the last one released here.
-			err = errors.Join(s.L.ReleaseFinishedClaims(ctx), s.claimRunningJobs(ctx), s.L.SweepClaims(ctx))
+			err = errors.Join(s.L.ReleaseFinishedClaims(ctx, s.startsOn), s.claimRunningJobs(ctx), s.L.SweepClaims(ctx))
 		}
 		beatErr := error(nil)
 		if beat {
@@ -92,6 +96,15 @@ func (s *Server) syncShared(ctx context.Context) {
 			s.Wake()
 		}
 	}()
+}
+
+// startsOn reports whether sha is the job claim of queued issue id that this server is taking or
+// took and checked to start the job on. ReleaseFinishedClaims keeps that one and releases one a
+// command left, so that the issue goes to whichever node has a free slot.
+func (s *Server) startsOn(id, sha string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shared.claiming == id || s.shared.own[id] == sha
 }
 
 // mayStart reports whether this node may start a queued issue of a shared ledger. Its affinity
@@ -153,19 +166,25 @@ func (s *Server) claimShared(ctx context.Context, is *ledger.Issue) {
 		}
 		queued, err := s.stillQueued(ctx, is.ID)
 		if err == nil && queued {
-			// startJob waits for main here to have the mirror's main, so sync now.
+			_, sha, _ := s.L.ClaimOwner(ctx, ledger.JobClaimRef(is.ID))
 			s.mu.Lock()
+			if s.shared.own == nil {
+				s.shared.own = map[string]string{}
+			}
+			s.shared.own[is.ID] = sha
+			// startJob waits for main here to have the mirror's main, so sync now.
 			s.shared.synced = ""
 			s.shared.last = time.Time{}
 			s.mu.Unlock()
 			return
 		}
-		for _, ref := range refs {
-			_ = s.L.ReleaseOwned(ctx, ref, is.ID)
-		}
+		// The claim is not given back here. The issue ended elsewhere or was stopped here, and
+		// ReleaseFinishedClaims releases the claim once main on the mirror has that end. Given back
+		// now, it could be swept off the mirror before a stop's cancel reaches it, and another node
+		// could act on the issue as still queued.
 		if err != nil {
 			failed = true
-			s.logf(slog.LevelWarn, "checking a claimed issue on the mirror failed; released", "job", ledger.ShortID(is.ID), "err", err)
+			s.logf(slog.LevelWarn, "checking a claimed issue on the mirror failed; retrying", "job", ledger.ShortID(is.ID), "err", err)
 		}
 	}()
 }

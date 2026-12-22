@@ -145,9 +145,10 @@ func TestSharedConflictRecoveryThroughPreReceive(t *testing.T) {
 	if err := ops.Stop(b.ctx, b.l, x.ID, "from b"); err != nil {
 		t.Fatal(err)
 	}
-	if err := ops.Approve(a.ctx, a.l, x.ID); err != nil {
-		t.Fatal(err)
-	}
+	// Commands on an issue cannot conflict on main any more, so the conflict is in a workflow both
+	// nodes changed.
+	b.push(map[string]string{"workflows/one/main.ts": oneCommand + "// edited on b\n"})
+	a.push(map[string]string{"workflows/one/main.ts": oneCommand + "// edited on a\n"})
 	// Only main moves, so the claim b's stop took is still on the mirror when a resolves.
 	if _, err := b.l.SyncMain(b.ctx); err != nil {
 		t.Fatal(err)
@@ -174,9 +175,10 @@ func TestSharedConflictRecoveryThroughPreReceive(t *testing.T) {
 	git("fetch", "--quiet", "origin", mirror)
 	cmd := exec.Command("git", "-c", "user.name=h", "-c", "user.email=h@example.com", "merge", "--quiet", "FETCH_HEAD") //nolint:gosec // a fixed command
 	cmd.Dir = dir
-	_ = cmd.Run() // conflicts on the issue file
-	git("checkout", "--theirs", ledger.IssuePath(x.ID))
-	// The resolution reads like neither side, as one written by hand does.
+	_ = cmd.Run() // conflicts on the workflow
+	git("checkout", "--theirs", "workflows/one/main.ts")
+	git("add", "workflows/one/main.ts")
+	// The resolution also changes the issue file, which b holds, so that it reads like neither side.
 	f, err := os.OpenFile(filepath.Join(dir, ledger.IssuePath(x.ID)), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/k1LoW/norman/internal/gitx"
 	"github.com/k1LoW/norman/internal/schema"
 )
@@ -70,6 +71,9 @@ type Ledger struct {
 	claimMu sync.Mutex
 	// fetchMu keeps the fetches of one process from writing the same tracking refs at once.
 	fetchMu sync.Mutex
+	// issuesMu, with the lock file of LockIssues, keeps the server from starting a job or
+	// releasing a claim while a command changes an issue on main.
+	issuesMu sync.Mutex
 }
 
 var ErrNotLedger = errors.New("not a norman ledger") //nostyle:repetition
@@ -566,6 +570,50 @@ func (l *Ledger) MergeJob(ctx context.Context, id string) error {
 	return fmt.Errorf("gave up merging jobs/%s", id)
 }
 
+// LockIssues is held by a command that changes an issue on main (stop, retry, approve, clean) for
+// as long as it acts, and by the server while it starts a job or releases the claims of finished
+// issues. A stop that read no job branch would otherwise cancel on main while the job starts, and
+// the job branch could never merge. On a shared ledger a command acts under the issue's job claim,
+// which the server would otherwise release under it.
+//
+// It polls rather than blocks in flock, so that a command waiting behind another one, such as a
+// clean closing slow panes, still stops on Ctrl-C.
+func (l *Ledger) LockIssues(ctx context.Context) (func(), error) {
+	for {
+		unlock, ok, err := l.TryLockIssues()
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("waiting for another norman command to finish: %w", ctx.Err())
+		case <-time.After(issuesLockPoll):
+		}
+	}
+}
+
+const issuesLockPoll = 50 * time.Millisecond
+
+// TryLockIssues is LockIssues that returns ok false at once when the lock is held, so that the
+// server never waits on a command that is talking to the mirror.
+func (l *Ledger) TryLockIssues() (unlock func(), ok bool, err error) {
+	if !l.issuesMu.TryLock() {
+		return nil, false, nil
+	}
+	unlockFile, ok, err := tryLockFile(filepath.Join(l.Path, "norman-issues.lock"))
+	if err != nil || !ok {
+		l.issuesMu.Unlock()
+		return nil, false, err
+	}
+	return func() {
+		unlockFile()
+		l.issuesMu.Unlock()
+	}, true, nil
+}
+
 func (l *Ledger) write(ctx context.Context, tx *Tx) (string, error) {
 	issueChanged := false
 	for _, c := range tx.changes {
@@ -660,7 +708,9 @@ func (l *Ledger) claimCommit(ctx context.Context, jobID string) (string, error) 
 	}
 	msg := "claim " + jobID + "\n\njob: " + jobID + "\n"
 	if l.Node != "" {
-		msg += "node: " + l.Node + "\n"
+		// The server tells the claim it checked from a later one by its commit, and two claims of
+		// one job made in the same second would otherwise be the same commit.
+		msg += "node: " + l.Node + "\nnonce: " + uuid.NewString() + "\n"
 	}
 	return l.Repo.CommitTree(ctx, tree, nil, msg, l.Now())
 }

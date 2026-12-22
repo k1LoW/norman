@@ -235,14 +235,18 @@ func TestSharedRetryDuringAReleaseKeepsTheClaim(t *testing.T) {
 	a.startSync()
 	waitFile(t, filepath.Join(mirror, "held"))
 
-	if err := ops.Retry(a.ctx, a.l, x.ID); err != nil {
-		t.Fatalf("retry on a: %v", err)
-	}
+	// The retry waits for the claim lock the sweep holds, so it runs in its own goroutine, as it
+	// would in its own process.
+	retried := make(chan error, 1)
+	go func() { retried <- ops.Retry(a.ctx, a.l, x.ID) }()
 	a.passes(1)
 	startedDuringRelease := a.hasJob(x.ID)
 
 	release()
 	a.settle()
+	if err := <-retried; err != nil {
+		t.Fatalf("retry on a: %v", err)
+	}
 	t.Logf("a started x while the release of its claim was in flight: %v", startedDuringRelease)
 	t.Logf("claim on the mirror after the release: %q", mirrorClaim(t, mirror, ledger.JobClaimRef(x.ID)))
 	localClaim, _ := a.l.Repo.Resolve(a.ctx, ledger.JobClaimRef(x.ID))

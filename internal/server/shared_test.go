@@ -223,7 +223,7 @@ func TestSharedLedgerRefusesToStopAnotherNodesJob(t *testing.T) {
 		b.dump(x.ID)
 		t.Fatal("b must run x")
 	}
-	if err := ops.Stop(a.ctx, a.l, x.ID, "from a"); err == nil || !strings.Contains(err.Error(), "runs on node b") {
+	if err := ops.Stop(a.ctx, a.l, x.ID, "from a"); err == nil || !strings.Contains(err.Error(), "held by node b") {
 		t.Fatalf("stopping b's job from a must be refused, got %v", err)
 	}
 	if _, err := ops.Answer(a.ctx, a.l, x.ID, "q1", "yes"); err == nil || !strings.Contains(err.Error(), "runs on node b") {

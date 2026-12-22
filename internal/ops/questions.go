@@ -254,45 +254,32 @@ func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
 	if node, err := runningElsewhere(ctx, l, id, true); err != nil {
 		return err
 	} else if node != "" {
-		return fmt.Errorf("issue %s runs on node %s; stop it there", id, node)
+		return fmt.Errorf("issue %s is held by node %s; stop it there", id, node)
 	}
 	ref, _, err := l.Head(ctx, id)
 	if err != nil {
 		return err
 	}
-	// A running job is canceled on its branch, which main has no say in, so it can be stopped even
-	// while main conflicts with the mirror's.
-	if ref == ledger.MainRef && l.Shared(ctx) {
-		// Another node may claim and start the issue before this cancel reaches the mirror, so the
-		// cancel is made under the job claim. The server releases it once main on the mirror has
-		// the cancel. A stop that fails gives back a claim it took, or this node would hold an
-		// issue it may not run, or start the job the stop was meant to prevent.
-		held, _, _ := l.ClaimOwner(ctx, ledger.JobClaimRef(id))
-		ok, err := l.ClaimShared(ctx, []string{ledger.JobClaimRef(id)}, id)
-		if err != nil {
-			return fmt.Errorf("taking the claim of issue %s on the mirror: %w", id, err)
-		}
-		if !ok {
-			return fmt.Errorf("issue %s is held by another node; stop it there", id)
-		}
-		canceled := false
-		if held != id {
-			defer func() {
-				if !canceled {
-					_ = l.ReleaseOwned(ctx, ledger.JobClaimRef(id), id)
-				}
-			}()
-		}
-		if err := catchUp(ctx, l); err != nil {
-			return err
-		}
-		if err := cancel(ctx, l, ref, id, reason); err != nil {
-			return err
-		}
-		canceled = true
-		return nil
+	// A job that runs stays on its branch until the server ends it, so its stop needs no lock, and
+	// the server's own stop of a job answered "stop" never waits on a command in another process.
+	// It can be stopped even while main conflicts with the mirror's.
+	if ref != ledger.MainRef {
+		return cancel(ctx, l, ref, id, reason)
 	}
-	return cancel(ctx, l, ref, id, reason)
+	unlock, err := l.LockIssues(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return underClaim(ctx, l, id, func() error {
+		// The server starts no job while the issue lock is held, so the job branch read again
+		// here is still the one the cancel goes to when it is committed.
+		ref, _, err := l.Head(ctx, id)
+		if err != nil {
+			return err
+		}
+		return cancel(ctx, l, ref, id, reason)
+	})
 }
 
 func cancel(ctx context.Context, l *ledger.Ledger, ref, id, reason string) error {
@@ -321,9 +308,15 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	} else if node != "" {
 		return fmt.Errorf("node %s still holds issue %s; retry it there, or once that node has released it", node, id)
 	}
-	if err := catchUp(ctx, l); err != nil {
+	unlock, err := l.LockIssues(ctx)
+	if err != nil {
 		return err
 	}
+	defer unlock()
+	return underClaim(ctx, l, id, func() error { return retry(ctx, l, id) })
+}
+
+func retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	is, err := l.IssueAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
 	if err != nil {
 		return err

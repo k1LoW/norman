@@ -12,7 +12,6 @@ import (
 	"github.com/k1LoW/norman/internal/ops"
 )
 
-
 // b stops a queued issue for a that nobody holds yet. a, which syncs only later, never starts it,
 // and its main keeps syncing once b's cancel arrives.
 func TestSharedStopFromOtherNodeIsNeverRun(t *testing.T) {
@@ -87,8 +86,6 @@ func TestSharedRetryOnOtherNodeRunsOnOwner(t *testing.T) {
 		t.Fatalf("x must end done on both nodes with no claim left")
 	}
 }
-
-
 
 // norman stop does not fail because the server's sync fetches the mirror at the same moment.
 func TestSharedStopDuringTheServersSync(t *testing.T) {

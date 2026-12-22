@@ -196,6 +196,15 @@ func parentDepth(ctx context.Context, l *ledger.Ledger, id string) (int, error) 
 
 // Approve moves a proposed issue to queued.
 func Approve(ctx context.Context, l *ledger.Ledger, id string) error {
+	unlock, err := l.LockIssues(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return underClaim(ctx, l, id, func() error { return approve(ctx, l, id) })
+}
+
+func approve(ctx context.Context, l *ledger.Ledger, id string) error {
 	_, err := Emit(ctx, l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueApproved, id, "", nil, func(tx *ledger.Tx, is *ledger.Issue) error {
 		if is.State != ledger.StateProposed {
 			return fmt.Errorf("issue %s is %s, not proposed", id, is.State)
