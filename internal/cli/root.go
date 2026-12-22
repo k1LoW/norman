@@ -76,6 +76,7 @@ func loadApp(ctx context.Context) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w\n%s", err, resolveHelp)
 	}
+	l.Node = cfg.Node.Name
 	sd := g.stateFlag
 	if sd == "" {
 		if sd, err = config.StateDir(l.Path); err != nil {

@@ -2763,18 +2763,23 @@ func (r *retryDuringClose) CloseWorkspace(ctx context.Context, id string) error 
 	return r.Herdr.CloseWorkspace(ctx, id)
 }
 
+// A retry from another process during a clean's teardown waits for the clean, and is then refused.
 func TestRetryDuringCleanIsRefused(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
 	wt, _ := cleanJobWorktree(t, e, id, id, false)
-	var retryErr error
-	e.srv.H = &retryDuringClose{Herdr: e.fake, fn: func() { retryErr = ops.Retry(e.ctx, e.l, id) }}
-	err := e.srv.Clean(e.ctx, id, time.Time{})
+	cli, err := ledger.Open(e.ctx, e.l.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retried := make(chan error, 1)
+	e.srv.H = &retryDuringClose{Herdr: e.fake, fn: func() { go func() { retried <- ops.Retry(e.ctx, cli, id) }() }}
+	err = e.srv.Clean(e.ctx, id, time.Time{})
 	e.srv.H = e.fake
 	if err != nil {
 		t.Fatalf("clean: %v", err)
 	}
-	if retryErr == nil {
+	if err := <-retried; err == nil {
 		t.Fatal("a retry during the teardown must be refused")
 	}
 	if _, err := os.Stat(wt.Path); !os.IsNotExist(err) {
@@ -2785,36 +2790,39 @@ func TestRetryDuringCleanIsRefused(t *testing.T) {
 	}
 }
 
+// A clean asked for while a retry is between its checks and its commit waits for the retry, and is
+// then refused, since the issue is queued again.
 func TestCleanBetweenRetrysCheckAndCommit(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
-	// Commit reads the clock after Retry's own checks, which makes it the point where a clean
-	// from the server gets in.
+	// Commit reads the clock after Retry's own checks.
 	fired := false
-	var cleanErr error
+	cleaned := make(chan error, 1)
 	e.l.Now = func() time.Time {
 		if !fired {
 			fired = true
-			cleanErr = e.srv.Clean(e.ctx, id, time.Time{})
+			go func() { cleaned <- e.srv.Clean(e.ctx, id, time.Time{}) }()
 		}
 		return time.Now()
 	}
 	retryErr := ops.Retry(e.ctx, e.l, id)
+	cleanErr := <-cleaned
 	e.l.Now = time.Now
-	if cleanErr != nil {
-		t.Fatalf("clean: %v", cleanErr)
+	if retryErr != nil {
+		t.Fatalf("retry: %v", retryErr)
 	}
-	if retryErr == nil {
-		t.Fatal("a retry must be refused once the clean is committed")
+	if cleanErr == nil {
+		t.Fatal("a clean of an issue retried meanwhile must be refused")
 	}
 	evs, _ := e.l.JobEvents(e.ctx, id)
 	for _, ev := range evs {
-		if ev.Type == ledger.EvIssueRetried {
-			t.Fatal("issue.retried must not follow issue.cleaned")
+		if ev.Type == ledger.EvIssueCleaned {
+			t.Fatal("issue.cleaned must not follow issue.retried")
 		}
 	}
 }
 
+// A retry of a cleaned issue is refused as cleaned and holds no subject claim.
 func TestRetryRefusedByCleanReleasesTheSubjectClaim(t *testing.T) {
 	e := newEnv(t)
 	e.push(map[string]string{"workflows/one/main.ts": oneAgent})
@@ -2825,52 +2833,33 @@ func TestRetryRefusedByCleanReleasesTheSubjectClaim(t *testing.T) {
 	if err := ops.Stop(e.ctx, e.l, is.ID, "test"); err != nil {
 		t.Fatal(err)
 	}
-	fired := false
-	e.l.Now = func() time.Time {
-		if !fired {
-			fired = true
-			if err := e.srv.Clean(e.ctx, is.ID, time.Time{}); err != nil {
-				t.Errorf("clean: %v", err)
-			}
-		}
-		return time.Now()
+	if err := e.srv.Clean(e.ctx, is.ID, time.Time{}); err != nil {
+		t.Fatalf("clean: %v", err)
 	}
-	retryErr := ops.Retry(e.ctx, e.l, is.ID)
-	e.l.Now = time.Now
-	if !errors.Is(retryErr, ops.ErrCleaned) {
+	if retryErr := ops.Retry(e.ctx, e.l, is.ID); !errors.Is(retryErr, ops.ErrCleaned) {
 		t.Fatalf("want the retry refused as cleaned, got %v", retryErr)
 	}
 	ref, _ := ledger.SubjectClaimRef("one", "o/r#9")
 	if owner, _, _ := e.l.ClaimOwner(e.ctx, ref); owner != "" {
-		t.Fatalf("the subject claim taken by the refused retry must be released: %q", owner)
+		t.Fatalf("a refused retry must hold no subject claim: %q", owner)
 	}
 }
 
+// The job is retried and stopped again an hour later, after clean --older-than selected it and
+// before the clean of it runs. The clean checks the cutoff again and leaves the job.
 func TestCleanRechecksTheCutoffWhenItRetiresTheJob(t *testing.T) {
 	e := newEnv(t)
 	id := stoppedJob(e)
 	before := time.Now().Add(time.Minute)
-	// The job is retried and stopped again an hour later, after clean selected it and before its
-	// retiring commit lands.
-	phase := 0
-	e.l.Now = func() time.Time {
-		switch phase {
-		case 0:
-			phase = 1
-			if err := ops.Retry(e.ctx, e.l, id); err != nil {
-				t.Errorf("retry: %v", err)
-			}
-			if err := ops.Stop(e.ctx, e.l, id, "again"); err != nil {
-				t.Errorf("stop: %v", err)
-			}
-			phase = 2
-		case 1:
-			return time.Now().Add(time.Hour)
-		}
-		return time.Now()
+	e.l.Now = func() time.Time { return time.Now().Add(time.Hour) }
+	if err := ops.Retry(e.ctx, e.l, id); err != nil {
+		t.Fatalf("retry: %v", err)
 	}
-	err := e.srv.Clean(e.ctx, id, before)
+	if err := ops.Stop(e.ctx, e.l, id, "again"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
 	e.l.Now = time.Now
+	err := e.srv.Clean(e.ctx, id, before)
 	if err == nil || !strings.Contains(err.Error(), "cutoff") {
 		t.Fatalf("a job that ended again after the cutoff must not be cleaned: %v", err)
 	}

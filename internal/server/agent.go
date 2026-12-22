@@ -771,7 +771,10 @@ func (s *Server) finishAgent(ctx context.Context, a *agentCtx, status string, r 
 	if status != "succeeded" {
 		status = "failed"
 	}
-	adopted := s.adoptWorktrees(ctx, a)
+	adopted, err := s.adoptWorktrees(ctx, a)
+	if err != nil {
+		return err
+	}
 	return s.finishStep(ctx, a.v, a.st, status, out, reason, func(_ *ledger.Tx, is *ledger.Issue) error {
 		// Later steps default to the first worktree, so adopted ones go first.
 		is.Worktrees = append(adopted, is.Worktrees...)
@@ -783,16 +786,20 @@ func (s *Server) finishAgent(ctx context.Context, a *agentCtx, status string, r 
 // the difference from the list taken when the prompt was sent counts, so worktrees that existed
 // before (a human's) are never adopted. Without that list (after a server restart) nothing is
 // adopted.
-func (s *Server) adoptWorktrees(ctx context.Context, a *agentCtx) []ledger.Worktree {
+//
+// A claim that fails, which on a shared ledger means the mirror did not answer, fails the call
+// with the list put back, so the step stays in flight and the next pass adopts again. The claims
+// taken meanwhile are the job's own and count as taken then.
+func (s *Server) adoptWorktrees(ctx context.Context, a *agentCtx) ([]ledger.Worktree, error) {
 	if len(a.v.Issue.Worktrees) == 0 {
-		return nil
+		return nil, nil
 	}
 	s.mu.Lock()
 	before, ok := s.wtBefore[a.st.Attempt]
 	delete(s.wtBefore, a.st.Attempt)
 	s.mu.Unlock()
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	main := a.v.Issue.Worktrees[0]
 	var adopted []ledger.Worktree
@@ -800,13 +807,20 @@ func (s *Server) adoptWorktrees(ctx context.Context, a *agentCtx) []ledger.Workt
 		if _, existed := before[path]; existed || branch == "" {
 			continue
 		}
-		if ok, _ := ops.ClaimFor(ctx, s.L, ledger.WorktreeClaimRef(main.Repo, branch), a.v.Issue.ID); !ok {
+		ok, err := ops.ClaimFor(ctx, s.L, ledger.WorktreeClaimRef(main.Repo, branch), a.v.Issue.ID)
+		if err != nil {
+			s.mu.Lock()
+			s.wtBefore[a.st.Attempt] = before
+			s.mu.Unlock()
+			return nil, fmt.Errorf("claim the worktree %s: %w", path, err)
+		}
+		if !ok {
 			continue
 		}
 		adopted = append(adopted, ledger.Worktree{Repo: main.Repo, Branch: branch, Path: path})
 		s.logf(slog.LevelInfo, "adopted worktree", "job", ledger.ShortID(a.v.Issue.ID), "path", path)
 	}
-	return adopted
+	return adopted, nil
 }
 
 // sendAnswers delivers the answers once every question is answered.

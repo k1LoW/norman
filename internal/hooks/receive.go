@@ -3,6 +3,7 @@ package hooks
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -82,6 +83,10 @@ func checkMain(ctx context.Context, repo *gitx.Repo, u RefUpdate, warn func(stri
 	if err != nil {
 		return err
 	}
+	// A push that brings in the mirror's main is a human resolving a conflict between the two, and
+	// the issue files it changes are theirs to settle.
+	mirror, _ := repo.Resolve(ctx, ledger.MirrorMainRef)
+	mergesMirror := mirror != "" && repo.IsAncestor(ctx, mirror, u.New) && (old == "" || !repo.IsAncestor(ctx, mirror, old))
 	workflowsChanged := false
 	for _, p := range changed {
 		if strings.HasPrefix(p, "workflows/") {
@@ -93,6 +98,10 @@ func checkMain(ctx context.Context, repo *gitx.Repo, u RefUpdate, warn func(stri
 		id := strings.TrimSuffix(path.Base(p), ".md")
 		if sha, _ := repo.Resolve(ctx, ledger.JobRef(id)); sha != "" {
 			errs = append(errs, fmt.Errorf("%s: the issue has a running job (jobs/%s); change it with norman commands", p, id))
+			continue
+		}
+		if node, held := claimedElsewhere(ctx, repo, u.New, p, id); held && !mergesMirror {
+			errs = append(errs, fmt.Errorf("%s: the issue is held by node %s on a shared ledger; change it with norman commands there", p, node))
 			continue
 		}
 		data, ok, err := repo.ReadFile(ctx, u.New, p)
@@ -131,4 +140,35 @@ func checkMain(ctx context.Context, repo *gitx.Repo, u RefUpdate, warn func(stri
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// claimedElsewhere reports whether a pushed change to an issue file meets a job claim of a shared
+// ledger, here or as the last fetch saw it on the mirror, and names the node that holds it. The node
+// holding the claim may be running the job, and a change made here would conflict with its job
+// branch when it merges. A file that reads as it does on the mirror's main came from the mirror, as
+// when a human merges the mirror's main to resolve a conflict, and passes.
+func claimedElsewhere(ctx context.Context, repo *gitx.Repo, rev, p, id string) (string, bool) {
+	claim, _ := repo.Resolve(ctx, ledger.JobClaimRef(id))
+	if claim == "" {
+		claim, _ = repo.Resolve(ctx, ledger.MirrorClaimRef(ledger.JobClaimRef(id)))
+	}
+	if claim == "" {
+		return "", false
+	}
+	if mirror, _ := repo.Resolve(ctx, ledger.MirrorMainRef); mirror != "" {
+		pushed, pok, _ := repo.ReadFile(ctx, rev, p)
+		there, tok, _ := repo.ReadFile(ctx, mirror, p)
+		if pok == tok && bytes.Equal(pushed, there) {
+			return "", false
+		}
+	}
+	node := "(unnamed)"
+	if c, err := repo.CommitInfo(ctx, claim); err == nil {
+		for line := range strings.SplitSeq(c.Message, "\n") {
+			if v, ok := strings.CutPrefix(line, "node: "); ok {
+				node = strings.TrimSpace(v)
+			}
+		}
+	}
+	return node, true
 }

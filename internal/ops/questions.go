@@ -145,7 +145,7 @@ func ResolveAnswer(q *job.QState, answer string) string {
 func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (resolved string, err error) {
 	ref := ledger.JobRef(id)
 	if sha, _ := l.Repo.Resolve(ctx, ref); sha == "" {
-		return "", fmt.Errorf("issue %s has no running job", id)
+		return "", noRunningJob(ctx, l, id)
 	}
 	_, err = l.Commit(ctx, ref, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
 		v, err := loadTx(tx, id)
@@ -202,7 +202,7 @@ func Answer(ctx context.Context, l *ledger.Ledger, id, qid, answer string) (reso
 func AskBack(ctx context.Context, l *ledger.Ledger, id, qid, text string) error {
 	ref := ledger.JobRef(id)
 	if sha, _ := l.Repo.Resolve(ctx, ref); sha == "" {
-		return fmt.Errorf("issue %s has no running job", id)
+		return noRunningJob(ctx, l, id)
 	}
 	_, err := l.Commit(ctx, ref, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
 		v, err := loadTx(tx, id)
@@ -249,7 +249,7 @@ func Tell(ctx context.Context, l *ledger.Ledger, id, text string) (string, error
 	// A message committed on main before the job branch exists could miss the branch, so a
 	// queued job is refused rather than told.
 	if sha, _ := l.Repo.Resolve(ctx, ref); sha == "" {
-		return "", fmt.Errorf("issue %s has no running job", id)
+		return "", noRunningJob(ctx, l, id)
 	}
 	var mid string
 	_, err := l.Commit(ctx, ref, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
@@ -274,11 +274,39 @@ func Tell(ctx context.Context, l *ledger.Ledger, id, text string) (string, error
 // Stop cancels an issue. A running job is canceled on its branch; the server then interrupts the
 // agent or command and merges the branch. Other states are canceled on main.
 func Stop(ctx context.Context, l *ledger.Ledger, id, reason string) error {
+	if node, err := runningElsewhere(ctx, l, id, true); err != nil {
+		return err
+	} else if node != "" {
+		return fmt.Errorf("issue %s is held by node %s; stop it there", id, node)
+	}
 	ref, _, err := l.Head(ctx, id)
 	if err != nil {
 		return err
 	}
-	_, err = Emit(ctx, l, ref, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", map[string]any{"reason": reason}, func(tx *ledger.Tx, is *ledger.Issue) error {
+	// A job that runs stays on its branch until the server ends it, so its stop needs no lock, and
+	// the server's own stop of a job answered "stop" never waits on a command in another process.
+	// It can be stopped even while main conflicts with the mirror's.
+	if ref != ledger.MainRef {
+		return cancel(ctx, l, ref, id, reason)
+	}
+	unlock, err := l.LockIssues(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return underClaim(ctx, l, id, func() error {
+		// The server starts no job while the issue lock is held, so the job branch read again
+		// here is still the one the cancel goes to when it is committed.
+		ref, _, err := l.Head(ctx, id)
+		if err != nil {
+			return err
+		}
+		return cancel(ctx, l, ref, id, reason)
+	})
+}
+
+func cancel(ctx context.Context, l *ledger.Ledger, ref, id, reason string) error {
+	_, err := Emit(ctx, l, ref, ledger.CommitOptions{}, ledger.EvIssueCanceled, id, "", map[string]any{"reason": reason}, func(tx *ledger.Tx, is *ledger.Issue) error {
 		switch is.State {
 		case ledger.StateDone, ledger.StateCanceled:
 			return fmt.Errorf("issue %s is already %s", id, is.State)
@@ -298,6 +326,20 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	if sha, _ := l.Repo.Resolve(ctx, ledger.JobRef(id)); sha != "" {
 		return fmt.Errorf("issue %s still has a job branch; wait for it to finish", id)
 	}
+	if node, err := runningElsewhere(ctx, l, id, true); err != nil {
+		return err
+	} else if node != "" {
+		return fmt.Errorf("node %s still holds issue %s; retry it there, or once that node has released it", node, id)
+	}
+	unlock, err := l.LockIssues(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return underClaim(ctx, l, id, func() error { return retry(ctx, l, id) })
+}
+
+func retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	is, err := l.IssueAt(ctx, mustResolve(ctx, l, ledger.MainRef), id)
 	if err != nil {
 		return err
@@ -310,7 +352,10 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 	} else if cleaned {
 		return errCleaned(id)
 	}
-	if is.Subject != "" {
+	// On a shared ledger the node that starts the job takes the subject claim together with the job
+	// claim. Taken here, it would name this node, which the issue's affinity may exclude, and no
+	// node could start the job.
+	if is.Subject != "" && !l.Shared(ctx) {
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
 		ok, err := ClaimFor(ctx, l, ref, id)
 		if err != nil {
@@ -333,6 +378,15 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 			return errCleaned(id)
 		}
 		is.State = ledger.StateQueued
+		// A retry resumes in the job directory, panes and worktrees of the node that ran the job,
+		// so it runs there again.
+		if l.Shared(tx.Context()) {
+			if node, err := ranOn(tx.Context(), l, tx.Base, id); err != nil {
+				return err
+			} else if node != "" {
+				is.Node = node
+			}
+		}
 		is.Body = ledger.AppendToSection(is.Body, ledger.SectionDecisions, fmt.Sprintf("- %s retrying", ledger.Timestamp(tx.Time)))
 		return tx.PutIssue(is)
 	})
@@ -348,7 +402,9 @@ func Retry(ctx context.Context, l *ledger.Ledger, id string) error {
 // ClaimFor takes a claim for job id; a claim the job already holds counts as taken.
 func ClaimFor(ctx context.Context, l *ledger.Ledger, ref, id string) (bool, error) {
 	ok, err := l.Claim(ctx, ref, id)
-	if err != nil || ok {
+	// A shared ledger's Claim already counts a claim the job holds, and the local ref alone does
+	// not say who holds it on the mirror.
+	if err != nil || ok || l.Shared(ctx) {
 		return ok, err
 	}
 	owner, _, err := l.ClaimOwner(ctx, ref)

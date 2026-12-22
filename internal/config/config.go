@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +18,9 @@ import (
 )
 
 type Duration time.Duration
+
+// nodeNameRe matches ledger.ValidNodeName, which config cannot import.
+var nodeNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 func (d *Duration) UnmarshalYAML(unmarshal func(any) error) error {
 	var s string
@@ -66,7 +70,11 @@ func FormatDuration(d time.Duration) string {
 
 type Config struct {
 	Ledger string `yaml:"ledger,omitempty"`
-	Herdr  struct {
+	// Node names this machine when the ledger is shared with other machines through its mirror.
+	Node struct {
+		Name string `yaml:"name,omitempty"`
+	} `yaml:"node,omitempty"`
+	Herdr struct {
 		Session string `yaml:"session"`
 	} `yaml:"herdr"`
 	Limits struct {
@@ -157,6 +165,9 @@ func Load() (*Config, error) {
 	case "auto", "dontAsk":
 	default:
 		return nil, fmt.Errorf("%s: claude.permission_mode must be auto or dontAsk, got %q", p, c.Claude.PermissionMode)
+	}
+	if n := c.Node.Name; n != "" && (!nodeNameRe.MatchString(n) || n == "any") {
+		return nil, fmt.Errorf("%s: node.name must be letters, digits, _ and -, starting with a letter or digit, and not \"any\", got %q", p, n)
 	}
 	return c, nil
 }

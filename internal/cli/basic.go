@@ -92,7 +92,7 @@ the templates; a repo with commits, such as a clone of that GitHub repo, becomes
 
 func newNewCmd() *cobra.Command {
 	var params []string
-	var message, file string
+	var message, file, node string
 	cmd := &cobra.Command{
 		Use:   "new <workflow> [subject]",
 		Short: "File an issue",
@@ -100,14 +100,17 @@ func newNewCmd() *cobra.Command {
 
 The subject is what the job is about, such as a PR, issue, Discussion or comment URL,
 owner/repo#123, or any other text such as ENG-123. Only one unfinished job may exist per workflow
-and subject. The body comes from -m, or from a file with -F (-F - reads stdin).`,
+and subject. The body comes from -m, or from a file with -F (-F - reads stdin).
+
+On a ledger shared by several machines, --node chooses where the job runs: a node name, "any",
+"!<name>" for any node but that one, or "!" for any node but this one. By default it runs here.`,
 		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("message") && cmd.Flags().Changed("file") {
 				return errors.New("-m and -F cannot be used together")
 			}
 			ctx := cmd.Context()
-			o := ops.NewOptions{Workflow: args[0], Body: message, Params: map[string]any{}}
+			o := ops.NewOptions{Workflow: args[0], Body: message, Params: map[string]any{}, Node: node}
 			if len(args) > 1 {
 				o.Subject = args[1]
 			}
@@ -145,6 +148,7 @@ and subject. The body comes from -m, or from a file with -F (-F - reads stdin).`
 	cmd.Flags().StringVarP(&message, "message", "m", "", "body of the issue")
 	cmd.Flags().StringVarP(&file, "file", "F", "", "read the body from a file (- for stdin)")
 	cmd.Flags().StringArrayVar(&params, "param", nil, "job parameter k=v (repeatable)")
+	cmd.Flags().StringVar(&node, "node", "", "where the job runs on a shared ledger: <name>, !<name>, ! or any")
 	return cmd
 }
 

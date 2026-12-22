@@ -50,10 +50,13 @@ type Issue struct {
 	State       string         `yaml:"state" json:"state"`
 	Parent      string         `yaml:"parent" json:"parent,omitempty"`
 	CreatedBy   string         `yaml:"created_by" json:"created_by,omitempty"`
-	Sessions    []string       `yaml:"sessions" json:"sessions"`
-	Tab         string         `yaml:"tab" json:"tab,omitempty"`
-	Panes       []string       `yaml:"panes" json:"panes"`
-	Worktrees   []Worktree     `yaml:"worktrees" json:"worktrees"`
+	// Node is which nodes may run the issue when the ledger is shared, as "<name>", "!<name>" or
+	// "any". Empty means any node.
+	Node      string     `yaml:"node" json:"node,omitempty"`
+	Sessions  []string   `yaml:"sessions" json:"sessions"`
+	Tab       string     `yaml:"tab" json:"tab,omitempty"`
+	Panes     []string   `yaml:"panes" json:"panes"`
+	Worktrees []Worktree `yaml:"worktrees" json:"worktrees"`
 
 	Body string `yaml:"-" json:"body,omitempty"`
 	// Path is where the file lives in the ledger tree (issues/<id>.md or the done archive).
@@ -68,22 +71,27 @@ func orEmpty(s []string) []any {
 	return out
 }
 
-var keyOrder = []string{"id", "workflow", "workflow_rev", "subject", "subject_raw", "params", "state", "parent", "created_by", "sessions", "tab", "panes", "worktrees"}
+var keyOrder = []string{"id", "workflow", "workflow_rev", "subject", "subject_raw", "params", "state", "parent", "created_by", "node", "sessions", "tab", "panes", "worktrees"}
 
 func (is *Issue) Marshal() ([]byte, error) {
 	m := is.frontmatterMap()
 	fm := make(yaml.MapSlice, 0, len(keyOrder))
 	for _, k := range keyOrder {
 		v := m[k]
-		// The schema of a norman built before subject_raw rejects the key even as null, and such
-		// a server may still be reading the ledger.
-		if k == "subject_raw" && is.SubjectRaw == "" {
+		// The schema of a norman built before subject_raw or node rejects the key even as null,
+		// and such a server may still be reading the ledger.
+		if (k == "subject_raw" && is.SubjectRaw == "") || (k == "node" && is.Node == "") {
 			continue
 		}
 		switch k {
 		case "subject", "subject_raw":
 			// A subject is free text, and go-yaml writes some text plain that it cannot read
 			// back, such as "? x".
+			if s, ok := v.(string); ok {
+				v = doubleQuoted(s)
+			}
+		case "node":
+			// "!a" would be read back as a YAML tag.
 			if s, ok := v.(string); ok {
 				v = doubleQuoted(s)
 			}
@@ -148,6 +156,7 @@ func (is *Issue) frontmatterMap() map[string]any {
 		"state":        is.State,
 		"parent":       nullable(is.Parent),
 		"created_by":   nullable(is.CreatedBy),
+		"node":         nullable(is.Node),
 		"sessions":     orEmpty(is.Sessions),
 		"tab":          nullable(is.Tab),
 		"panes":        orEmpty(is.Panes),

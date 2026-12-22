@@ -27,7 +27,15 @@ type Remains struct {
 //
 // A non-zero before is the --older-than cutoff. It is checked again in the retiring commit,
 // because the job may have been retried and failed anew since it was selected.
-func Clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error)) error {
+//
+// The caller holds the issue lock, and on a shared ledger the issue's job claim is taken for it.
+// within wraps the commits and the teardown but not the claim, so that a caller may hold a lock
+// of its own there without holding it while the mirror answers. It may be nil.
+func Clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error), within func(func() error) error) error {
+	return underClaimWithin(ctx, l, id, within, func() error { return clean(ctx, l, id, before, teardown) })
+}
+
+func clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, teardown func(*ledger.Issue) (Remains, error)) error {
 	is, last, cleaned, err := cleanable(ctx, l, id)
 	if err != nil {
 		return err
@@ -133,6 +141,11 @@ func cleanable(ctx context.Context, l *ledger.Ledger, id string) (*ledger.Issue,
 	}
 	if is.State != ledger.StateFailed && is.State != ledger.StateCanceled {
 		return nil, time.Time{}, false, fmt.Errorf("issue %s is %s; only failed or canceled issues can be cleaned", id, is.State)
+	}
+	if node, err := ranElsewhere(ctx, l, head, id); err != nil {
+		return nil, time.Time{}, false, err
+	} else if node != "" {
+		return nil, time.Time{}, false, fmt.Errorf("issue %s ran on node %s, which holds its panes and worktrees; clean it there", id, node)
 	}
 	last, cleaned, err := lastEvent(ctx, l, head, id)
 	if err != nil {
