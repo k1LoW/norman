@@ -68,7 +68,8 @@ func (l *Ledger) mirrorGit(ctx context.Context, args ...string) (string, error) 
 	ctx, cancel := context.WithTimeout(ctx, mirrorTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Env = append(append(os.Environ(), "GIT_DIR="+l.Repo.Dir, "GIT_TERMINAL_PROMPT=0"), l.Repo.Env...)
+	// rejected reads git's messages, which a locale would translate.
+	cmd.Env = append(append(os.Environ(), "GIT_DIR="+l.Repo.Dir, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"), l.Repo.Env...)
 	killGroupOnCancel(cmd)
 	cmd.WaitDelay = 5 * time.Second
 	var stdout, stderr bytes.Buffer

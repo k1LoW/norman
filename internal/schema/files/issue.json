@@ -14,6 +14,7 @@
     "state": {"enum": ["proposed", "queued", "running", "waiting", "external", "done", "failed", "canceled"]},
     "parent": {"type": ["string", "null"]},
     "created_by": {"type": ["string", "null"]},
+    "node": {"type": ["string", "null"], "pattern": "^(any|!?[A-Za-z0-9][A-Za-z0-9_-]*)$"},
     "sessions": {"type": ["array", "null"], "items": {"type": "string", "format": "uuid"}},
     "tab": {"type": ["string", "null"]},
     "panes": {"type": ["array", "null"], "items": {"type": "string"}},

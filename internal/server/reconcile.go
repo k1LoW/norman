@@ -49,6 +49,8 @@ func (s *Server) Pass(ctx context.Context) {
 		}
 		return
 	}
+	shared := s.L.Shared(ctx)
+	claimable := !shared || s.caughtUp(ctx)
 	var queued []*ledger.Issue
 	for _, is := range issues {
 		if ctx.Err() != nil {
@@ -68,7 +70,7 @@ func (s *Server) Pass(ctx context.Context) {
 			if err := s.reconcileJob(ctx, is.ID); err != nil {
 				s.logf(slog.LevelError, "reconcile", "job", ledger.ShortID(is.ID), "err", err)
 			}
-		case is.State == ledger.StateQueued:
+		case is.State == ledger.StateQueued && claimable && (!shared || s.mayStart(ctx, is)):
 			queued = append(queued, is)
 		}
 		s.notifyState(ctx, is.ID)
@@ -80,6 +82,10 @@ func (s *Server) Pass(ctx context.Context) {
 		}
 		if err := s.startJob(ctx, is); err != nil {
 			s.logf(slog.LevelError, "start", "job", ledger.ShortID(is.ID), "err", err)
+			continue
+		}
+		// A job left queued, waiting for a claim, has no revision to run yet.
+		if sha, _ := s.L.Repo.Resolve(ctx, ledger.JobRef(is.ID)); sha == "" {
 			continue
 		}
 		if err := s.reconcileJob(ctx, is.ID); err != nil {
@@ -154,9 +160,32 @@ func firstLine(s string) string {
 // startJob takes the subject claim, cuts jobs/<id> from main and records issue.started with the
 // main commit as workflow_rev.
 func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
+	// On a shared ledger the job claim comes first, so that only the node holding it decides
+	// anything about the issue, even that its workflow is missing.
+	if s.L.Shared(ctx) {
+		s.mu.Lock()
+		claiming := s.shared.claiming == is.ID
+		s.mu.Unlock()
+		if claiming {
+			return nil // the claim is taken but not yet checked against the mirror's main
+		}
+		if owner, _, err := s.L.ClaimOwner(ctx, ledger.JobClaimRef(is.ID)); err != nil {
+			return err
+		} else if owner != is.ID {
+			s.claimShared(ctx, is)
+			return nil
+		}
+	}
 	mainHead, err := s.L.Repo.Resolve(ctx, ledger.MainRef)
 	if err != nil {
 		return err
+	}
+	// The job branches from main here, which must have what the mirror had when the claim was
+	// taken, such as an earlier run of the same issue on another node. The sync merges it soon.
+	if s.L.Shared(ctx) {
+		if mirror, _ := s.L.Repo.Resolve(ctx, ledger.MirrorMainRef); mirror != "" && !s.L.Repo.IsAncestor(ctx, mirror, mainHead) {
+			return nil
+		}
 	}
 	if ok, _ := s.L.Repo.Exists(ctx, mainHead, "workflows/"+is.Workflow+"/main.ts"); !ok {
 		_, err := ops.Emit(ctx, s.L, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueFailed, is.ID, is.Subject,
@@ -175,16 +204,22 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 	}
 	if is.Subject != "" {
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
-		ok, err := ops.ClaimFor(ctx, s.L, ref, is.ID)
-		if err != nil {
+		// On a shared ledger claimShared took it already, and asking the mirror again here would
+		// hold up the pass.
+		if owner, _, err := s.L.ClaimOwner(ctx, ref); err != nil {
 			return err
-		}
-		if !ok {
-			return nil // another job holds the subject; stay queued
+		} else if owner != is.ID {
+			ok, err := ops.ClaimFor(ctx, s.L, ref, is.ID)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil // another job holds the subject; stay queued
+			}
 		}
 	}
 	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
-		ledger.EvIssueStarted, is.ID, is.Subject, map[string]any{"workflow_rev": mainHead}, func(tx *ledger.Tx, cur *ledger.Issue) error {
+		ledger.EvIssueStarted, is.ID, is.Subject, startedData(mainHead, s.L.Node), func(tx *ledger.Tx, cur *ledger.Issue) error {
 			if cur.State != ledger.StateQueued {
 				return fmt.Errorf("issue is %s", cur.State)
 			}
@@ -197,6 +232,16 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		s.logf(slog.LevelInfo, "started", "job", ledger.ShortID(is.ID), "workflow", is.Workflow, "subject", is.Subject)
 	}
 	return err
+}
+
+// startedData is the data of issue.started. The node is recorded so that a later retry or clean of
+// the job goes to the node whose disk and Herdr hold what the job left.
+func startedData(rev, node string) map[string]any {
+	d := map[string]any{"workflow_rev": rev}
+	if node != "" {
+		d["node"] = node
+	}
+	return d
 }
 
 // reconcileJob is one reconcile step for a running job.

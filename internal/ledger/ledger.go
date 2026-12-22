@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/k1LoW/norman/internal/gitx"
@@ -60,6 +61,15 @@ type Ledger struct {
 	// Now is the clock for commit times; tests replace it.
 	Now func() time.Time
 	Log *slog.Logger
+	// Node names this machine when several machines share the ledger through its mirror. Empty
+	// means the ledger is used from one machine only.
+	Node string
+	// claimMu, with the lock file lockClaims takes for other processes, keeps SweepClaims from
+	// running while ClaimShared has pushed a claim and not yet written it here, which the sweep
+	// would take for a claim left behind.
+	claimMu sync.Mutex
+	// fetchMu keeps the fetches of one process from writing the same tracking refs at once.
+	fetchMu sync.Mutex
 }
 
 var ErrNotLedger = errors.New("not a norman ledger") //nostyle:repetition
@@ -222,13 +232,13 @@ func (l *Ledger) Commit(ctx context.Context, ref string, opts CommitOptions, fn 
 }
 
 // Claim takes a claim ref. It succeeds only when the ref does not exist yet. The claim points to
-// a commit that names the job.
+// a commit that names the job. A shared ledger takes the claim on the mirror too, and there a
+// claim the job already holds counts as taken.
 func (l *Ledger) Claim(ctx context.Context, ref, jobID string) (bool, error) {
-	tree, err := l.Repo.BuildTree(ctx, "", nil)
-	if err != nil {
-		return false, err
+	if l.Shared(ctx) {
+		return l.ClaimShared(ctx, []string{ref}, jobID)
 	}
-	sha, err := l.Repo.CommitTree(ctx, tree, nil, "claim "+jobID+"\n\njob: "+jobID+"\n", l.Now())
+	sha, err := l.claimCommit(ctx, jobID)
 	if err != nil {
 		return false, err
 	}
@@ -248,22 +258,25 @@ func (l *Ledger) Claim(ctx context.Context, ref, jobID string) (bool, error) {
 
 // ClaimOwner returns the job id a claim ref names, or "" when the ref does not exist.
 func (l *Ledger) ClaimOwner(ctx context.Context, ref string) (string, string, error) {
-	sha, err := l.Repo.Resolve(ctx, ref)
-	if err != nil || sha == "" {
-		return "", "", err
-	}
-	c, err := l.Repo.CommitInfo(ctx, sha)
-	if err != nil {
-		return "", "", err
-	}
-	for line := range strings.SplitSeq(c.Message, "\n") {
-		if v, ok := strings.CutPrefix(line, "job: "); ok {
-			return strings.TrimSpace(v), sha, nil
-		}
-	}
-	return "", sha, nil
+	job, _, sha, err := l.ClaimInfo(ctx, ref)
+	return job, sha, err
 }
 
+// ClaimInfo returns the job and the node a claim ref names. node is "" for a claim taken
+// without a node name.
+func (l *Ledger) ClaimInfo(ctx context.Context, ref string) (job, node, sha string, err error) {
+	sha, err = l.Repo.Resolve(ctx, ref)
+	if err != nil || sha == "" {
+		return "", "", "", err
+	}
+	job, node, err = l.claimAt(ctx, sha)
+	return job, node, sha, err
+}
+
+// Release deletes a claim ref. On a shared ledger only the local ref goes here, and SweepClaims
+// deletes the claim on the mirror at the next sync, so a release never waits on the mirror. A job
+// started in between finds no local claim and takes the claim again, under a new commit the sweep
+// does not delete.
 func (l *Ledger) Release(ctx context.Context, ref string) error {
 	sha, err := l.Repo.Resolve(ctx, ref)
 	if err != nil || sha == "" {
@@ -638,4 +651,32 @@ func (l *Ledger) issueAt(ctx context.Context, commit, id string, tx *Tx) (*Issue
 	}
 	is.Path = p
 	return is, nil
+}
+
+func (l *Ledger) claimCommit(ctx context.Context, jobID string) (string, error) {
+	tree, err := l.Repo.BuildTree(ctx, "", nil)
+	if err != nil {
+		return "", err
+	}
+	msg := "claim " + jobID + "\n\njob: " + jobID + "\n"
+	if l.Node != "" {
+		msg += "node: " + l.Node + "\n"
+	}
+	return l.Repo.CommitTree(ctx, tree, nil, msg, l.Now())
+}
+
+func (l *Ledger) claimAt(ctx context.Context, sha string) (job, node string, err error) {
+	c, err := l.Repo.CommitInfo(ctx, sha)
+	if err != nil {
+		return "", "", err
+	}
+	for line := range strings.SplitSeq(c.Message, "\n") {
+		if v, ok := strings.CutPrefix(line, "job: "); ok {
+			job = strings.TrimSpace(v)
+		}
+		if v, ok := strings.CutPrefix(line, "node: "); ok {
+			node = strings.TrimSpace(v)
+		}
+	}
+	return job, node, nil
 }
