@@ -214,6 +214,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		}
 		return err
 	}
+	claimed := ""
 	if is.Subject != "" {
 		ref, _ := ledger.SubjectClaimRef(is.Workflow, is.Subject)
 		// On a shared ledger claimShared took it already, and asking the mirror again here would
@@ -228,6 +229,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 			if !ok {
 				return nil // another job holds the subject; stay queued
 			}
+			claimed = ref
 		}
 	}
 	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
@@ -242,6 +244,13 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 			return tx.PutIssue(cur)
 		})
 	if errors.Is(err, ledger.ErrAbort) {
+		// The pass listed the issue before a stop canceled it, and no job will end to release
+		// the subject claim taken just now, so the next issue for the subject would never start.
+		// A shared ledger leaves it to ReleaseFinishedClaims, which waits until the mirror has
+		// the cancel.
+		if claimed != "" && !s.L.Shared(ctx) {
+			_ = s.L.ReleaseOwned(ctx, claimed, is.ID)
+		}
 		return nil
 	}
 	if err == nil {
