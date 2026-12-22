@@ -99,3 +99,34 @@ export default function (w: Workflow) {
 		})
 	}
 }
+
+// TestSessionModelIsFixedByTheStepThatLaunchedClaude fails the first step of a session before
+// claude runs, and gives the next step of the session another model.
+func TestSessionModelIsFixedByTheStepThatLaunchedClaude(t *testing.T) {
+	e := newEnv(t)
+	e.reply = func(string, string) any { return map[string]any{"status": "succeeded", "summary": "done"} }
+	e.push(map[string]string{"workflows/t/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const s = w.session();
+  w.agent({ prompt: "one", session: s, model: "opus", timeout: "1hd", allowFailure: true });
+  w.agent({ prompt: "two", session: s, model: "sonnet" });
+  w.agent({ prompt: "three", session: s, model: "opus" });
+}`})
+	is, err := ops.New(e.ctx, e.l, ops.NewOptions{Workflow: "t", Params: map[string]any{}, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.passes(8)
+	v, _ := job.Load(e.ctx, e.l, is.ID)
+	var reasons []string
+	for _, st := range v.Steps {
+		if st.Kind == job.KindAgent && st.Finished != nil {
+			reasons = append(reasons, st.Finished.Reason)
+		}
+	}
+	if len(reasons) != 3 || !strings.Contains(reasons[0], `invalid timeout "1hd"`) || reasons[1] != "" || reasons[2] != "a shared session cannot change model" {
+		e.dump(is.ID)
+		t.Fatalf("want the second step to fix the model, got %q", reasons)
+	}
+}

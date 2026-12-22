@@ -748,11 +748,21 @@ func (v *View) SessionPane(uuid string) string {
 	return pane
 }
 
-// SessionFirstStep returns the first agent step of a claude session (it fixed the cwd, addDirs
-// and pane name).
+// SessionFirstStep returns the first agent step of a claude session (it fixed the pane name).
 func (v *View) SessionFirstStep(uuid string) *Step {
 	for _, s := range v.Steps {
 		if s.Kind == KindAgent && s.Session == uuid {
+			return s
+		}
+	}
+	return nil
+}
+
+// SessionLaunchStep returns the first agent step of a claude session that launched claude, which
+// fixed the cwd, addDirs and model. A step that ended before claude ran fixes none of them.
+func (v *View) SessionLaunchStep(uuid string) *Step {
+	for _, s := range v.Steps {
+		if s.Kind == KindAgent && s.Session == uuid && slices.ContainsFunc(s.Deliveries, func(d Delivery) bool { return d.Launched }) {
 			return s
 		}
 	}

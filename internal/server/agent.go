@@ -38,7 +38,7 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	}
 	// A session keeps the cwd, add-dirs and model it was started with. A later step reuses the
 	// running claude without restarting it, so a model of its own would silently not apply.
-	if first := v.SessionFirstStep(st.Session); first != nil && first.Seq != st.Seq {
+	if first := v.SessionLaunchStep(st.Session); first != nil && first.Seq != st.Seq {
 		var fa job.AgentArgs
 		_ = json.Unmarshal(first.Args, &fa)
 		if s.cwd(v, fa.Cwd) != a.cwd || strings.Join(fa.AddDirs, "\x00") != strings.Join(a.args.AddDirs, "\x00") {
