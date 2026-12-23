@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.7.0](https://github.com/k1LoW/norman/compare/v0.6.1...v0.7.0) - 2026-12-23
+
+### New Features 🎉
+- feat: let several machines share one ledger through its mirror by @k1LoW in https://github.com/k1LoW/norman/pull/41
+- feat: let a workflow wait for whichever of several things happens first by @k1LoW in https://github.com/k1LoW/norman/pull/44
+### Fix bug 🐛
+- fix: keep a job from starting while norman stop cancels its issue by @k1LoW in https://github.com/k1LoW/norman/pull/47
+- fix: release the subject claim of an issue stopped before its job started by @k1LoW in https://github.com/k1LoW/norman/pull/51
+### Dependency Updates ⬆️
+- chore(deps): bump Songmu/tagpr from 1.22.0 to 1.22.1 in the dependencies group by @dependabot[bot] in https://github.com/k1LoW/norman/pull/53
+### Other Changes
+- fix: list checked in the step.started event schema by @k1LoW in https://github.com/k1LoW/norman/pull/52
+
 ## [v0.6.1](https://github.com/k1LoW/norman/compare/v0.6.0...v0.6.1) - 2026-12-20
 
 ## [v0.6.0](https://github.com/k1LoW/norman/compare/v0.5.1...v0.6.0) - 2026-12-17
