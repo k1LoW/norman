@@ -1,5 +1,7 @@
 # Changelog
 
+## [v0.7.1](https://github.com/k1LoW/norman/compare/v0.7.0...v0.7.1) - 2026-12-23
+
 ## [v0.7.0](https://github.com/k1LoW/norman/compare/v0.6.1...v0.7.0) - 2026-12-23
 
 ### New Features 🎉
