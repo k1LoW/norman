@@ -46,7 +46,8 @@ type ClaudeInput struct {
 	} `json:"tool_input"`
 }
 
-// findStep finds the running job and in-flight agent step of a claude session.
+// findStep finds the running job of a claude session and its in-flight agent step. The step is nil
+// while the job is between the session's steps, as during a poll.
 func findStep(ctx context.Context, l *ledger.Ledger, sessionID string) (*job.View, *job.Step, error) {
 	issues, err := l.ListIssues(ctx)
 	if err != nil {
@@ -60,9 +61,7 @@ func findStep(ctx context.Context, l *ledger.Ledger, sessionID string) (*job.Vie
 		if err != nil {
 			return nil, nil, err
 		}
-		if st := v.StepBySession(sessionID); st != nil {
-			return v, st, nil
-		}
+		return v, v.StepBySession(sessionID), nil
 	}
 	return nil, nil, nil
 }
@@ -83,8 +82,8 @@ func Trace(stateDir string, rec map[string]any) {
 	_, _ = f.Write(append(b, '\n')) // tracing is best effort
 }
 
-// Stop implements `norman hook stop`. It records what the session leaves running, and blocks the
-// stop while the step has no valid result.json, except while background work is still to report
+// Stop implements `norman hook stop`. It records what the session leaves running, also between
+// its steps, and blocks the stop of a step while the step has no valid result.json, except while background work is still to report
 // back, right after an AskUserQuestion was taken over (blocking then makes claude ask the same
 // question again) and on the second stop (stop_hook_active). It also blocks a stop that leaves
 // background work running after result.json is written.
@@ -101,10 +100,19 @@ func Stop(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, 
 	}
 	paths := job.Paths{State: stateDir}
 	bg := ci.background()
+	// Without a step there is no attempt, so no later step reads the record as its own.
+	var attempt string
+	if st != nil {
+		attempt = st.Attempt
+	}
 	// Recorded on every stop, the second one included, because the server reads it to tell a
-	// session waiting for its background work from one that stopped.
-	if err := job.WriteBackground(paths, ci.SessionID, st.Attempt, bg); err != nil {
+	// session waiting for its background work from one that stopped, and not to park a job whose
+	// work would die with its claude.
+	if err := job.WriteBackground(paths, ci.SessionID, attempt, bg); err != nil {
 		return err
+	}
+	if st == nil {
+		return nil
 	}
 	if v.Issue.State == ledger.StateWaiting && !st.PromptDeliveredSince(v.LastWaitingIdx) {
 		return nil
@@ -171,7 +179,7 @@ func Ask(ctx context.Context, l *ledger.Ledger, stateDir string, in io.Reader, o
 		return false, err
 	}
 	v, st, err := findStep(ctx, l, ci.SessionID)
-	if err != nil || v == nil {
+	if err != nil || st == nil {
 		Trace(stateDir, map[string]any{"hook": "ask", "session": ci.SessionID, "decision": "not a norman step"})
 		return false, err
 	}

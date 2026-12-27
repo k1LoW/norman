@@ -1,16 +1,19 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/k1LoW/norman/internal/config"
 	"github.com/k1LoW/norman/internal/herdr"
+	"github.com/k1LoW/norman/internal/hooks"
 	"github.com/k1LoW/norman/internal/job"
 	"github.com/k1LoW/norman/internal/ledger"
 	"github.com/k1LoW/norman/internal/ops"
@@ -197,6 +200,32 @@ func TestBackgroundWorkHoldsOffParkingWhileItsClaudeRuns(t *testing.T) {
 	e.wantOpen(id, before)
 	// The work died with the claude that ran it, and its record stays.
 	e.fake.ExitAgent(before.Panes[0])
+	e.passes(1)
+	e.wantParked(id, before, 1)
+}
+
+func TestBackgroundWorkBegunDuringTheWaitHoldsOffParking(t *testing.T) {
+	e := newEnv(t)
+	id, _ := e.parkJob(map[string]any{})
+	before := e.view(id).Issue
+	// A human talks to the idle claude, and its Stop hook runs while the poll is in flight.
+	stop := func(tasks string) {
+		t.Helper()
+		in := `{"session_id":"` + before.Sessions[0] + `","background_tasks":` + tasks + `}`
+		var out bytes.Buffer
+		if err := hooks.Stop(e.ctx, e.l, e.state, strings.NewReader(in), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("a stop between steps must not be blocked: %s", out.String())
+		}
+	}
+	stop(`[{"id":"b1","type":"shell"}]`)
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantOpen(id, before)
+	// The work reported back and claude ended its turn with nothing running.
+	stop(`[]`)
 	e.passes(1)
 	e.wantParked(id, before, 1)
 }
