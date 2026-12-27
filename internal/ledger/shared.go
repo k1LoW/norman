@@ -74,13 +74,10 @@ func NodeAllows(spec, node string) bool {
 // FetchMirror copies the mirror's branches and claims into MirrorHeadsPrefix and
 // MirrorClaimsPrefix.
 //
-// Two fetches that write the same tracking ref at once fail one of them with "cannot lock ref",
-// though the mirror answered, so the fetches of a ledger take turns, in this process and with
-// others such as a norman stop.
+// A fetch fails with "cannot lock ref" when another writes the same tracking ref meanwhile, though
+// the mirror answered, so every write of a tracking ref takes the fetch turn of lockFetch.
 func (l *Ledger) FetchMirror(ctx context.Context) error {
-	l.fetchMu.Lock()
-	defer l.fetchMu.Unlock()
-	unlock, err := lockFile(filepath.Join(l.Path, "norman-fetch.lock"))
+	unlock, err := l.lockFetch()
 	if err != nil {
 		return err
 	}
@@ -88,6 +85,36 @@ func (l *Ledger) FetchMirror(ctx context.Context) error {
 	_, err = l.mirrorGit(ctx, "fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", mirrorRemote,
 		"+refs/heads/*:"+MirrorHeadsPrefix+"*", "+"+ClaimsPrefix+"*:"+MirrorClaimsPrefix+"*")
 	return err
+}
+
+// lockFetch takes fetchMu and the ledger's fetch lock file, so that writers of the tracking refs
+// take turns, in this process and with others such as a norman stop.
+func (l *Ledger) lockFetch() (func(), error) {
+	l.fetchMu.Lock()
+	unlock, err := lockFile(filepath.Join(l.Path, "norman-fetch.lock"))
+	if err != nil {
+		l.fetchMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		l.fetchMu.Unlock()
+	}, nil
+}
+
+// trackPushed sets the tracking ref ref from old to the pushed value next, or deletes it when next
+// is "". It is best effort, because the next fetch writes what the mirror has.
+func (l *Ledger) trackPushed(ctx context.Context, ref, next, old string) {
+	unlock, err := l.lockFetch()
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if next == "" {
+		_ = l.Repo.DeleteRef(ctx, ref, old)
+		return
+	}
+	_ = l.Repo.UpdateRef(ctx, ref, next, old)
 }
 
 // lockClaims takes claimMu and the ledger's claim lock file.
@@ -213,7 +240,7 @@ func (l *Ledger) ClaimShared(ctx context.Context, refs []string, jobID string) (
 			}
 		}
 		if p.next != p.remote {
-			_ = l.Repo.UpdateRef(ctx, MirrorClaimRef(ref), p.next, p.remote)
+			l.trackPushed(ctx, MirrorClaimRef(ref), p.next, p.remote)
 		}
 	}
 	return true, nil
@@ -305,7 +332,7 @@ func (l *Ledger) GiveBack(ctx context.Context, ref, jobID string) error {
 	}
 	var errs []error
 	if _, err := l.mirrorGit(ctx, "push", "--quiet", mirrorRemote, "--force-with-lease="+ref+":"+sha, ":"+ref); err == nil {
-		_ = l.Repo.DeleteRef(ctx, MirrorClaimRef(ref), sha)
+		l.trackPushed(ctx, MirrorClaimRef(ref), "", sha)
 	} else if !rejected(err) {
 		errs = append(errs, err)
 	}
@@ -434,7 +461,7 @@ func (l *Ledger) SyncMain(ctx context.Context) (changed bool, err error) {
 			}
 			return changed, err
 		}
-		_ = l.Repo.UpdateRef(ctx, MirrorMainRef, next, remote)
+		l.trackPushed(ctx, MirrorMainRef, next, remote)
 		return changed, nil
 	}
 	return changed, fmt.Errorf("gave up syncing main after %d tries", maxRetries)

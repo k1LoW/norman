@@ -48,3 +48,37 @@ func TestConcurrentFetchMirror(t *testing.T) {
 		t.Fatalf("first failure: %v", failed[0])
 	}
 }
+
+// A fetch succeeds while the sync records the main it has just pushed, as when a claim fetches
+// right after a command changed main.
+func TestFetchMirrorWhileSyncMainPushes(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newSharedPair(t)
+	for i := range 30 {
+		if _, err := a.Commit(ctx, MainRef, CommitOptions{}, func(tx *Tx) error {
+			tx.Put(fmt.Sprintf("notes/%d.md", i), []byte("x"))
+			tx.SetMessage("note\n")
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := a.SyncMain(ctx)
+			done <- err
+		}()
+		for syncing := true; syncing; {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+				syncing = false
+			default:
+				if err := a.FetchMirror(ctx); err != nil {
+					t.Fatalf("round %d: %v", i, err)
+				}
+			}
+		}
+	}
+}

@@ -69,7 +69,7 @@ type Ledger struct {
 	// running while ClaimShared has pushed a claim and not yet written it here, which the sweep
 	// would take for a claim left behind.
 	claimMu sync.Mutex
-	// fetchMu keeps the fetches of one process from writing the same tracking refs at once.
+	// fetchMu keeps the writers of one process from writing the same tracking refs at once.
 	fetchMu sync.Mutex
 	// issuesMu, with the lock file of LockIssues, keeps the server from starting a job or
 	// releasing a claim while a command changes an issue on main.
