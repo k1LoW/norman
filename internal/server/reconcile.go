@@ -737,10 +737,22 @@ func (s *Server) park(ctx context.Context, v *job.View, st *job.Step) error {
 	if s.inUse(v, agents) {
 		return nil
 	}
+	// Panes that are all gone already were lost outside norman, and their record stays so that the
+	// job is not told as parked. A tab recorded alone is what an earlier park could not close.
+	if len(is.Panes) > 0 {
+		open, err := s.H.ListPanes(ctx, "")
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(open, func(p herdr.Pane) bool { return slices.Contains(is.Panes, p.PaneID) }) {
+			return nil
+		}
+	}
 	panes, tab, closeErr := s.closePanes(ctx, is)
 	if !slices.Equal(panes, is.Panes) || tab != is.Tab {
 		// The state is not checked, because the panes are gone also when a stop landed meanwhile.
-		if _, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueParked, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
+		// A shutdown must not drop the record, because panes closed without it pass for lost ones.
+		if _, err := ops.Emit(context.WithoutCancel(ctx), s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueParked, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
 			cur.Panes, cur.Tab = panes, tab
 			return tx.PutIssue(cur)
 		}); err != nil {

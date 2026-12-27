@@ -230,6 +230,24 @@ func TestBackgroundWorkBegunDuringTheWaitHoldsOffParking(t *testing.T) {
 	e.wantParked(id, before, 1)
 }
 
+func TestPanesLostOutsideNormanAreNotToldAsParked(t *testing.T) {
+	e := newEnv(t)
+	id, _ := e.parkJob(map[string]any{})
+	before := e.view(id).Issue
+	for _, p := range before.Panes {
+		if err := e.fake.ClosePane(e.ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.later(70 * time.Minute)
+	e.passes(2)
+	v := e.view(id)
+	if v.Parked || parkedEvents(v) != 0 || !slices.Equal(v.Issue.Panes, before.Panes) || v.Issue.Tab != before.Tab {
+		e.dump(id)
+		t.Fatalf("the record of the lost panes must stay: parked %v, panes %v, tab %q", v.Parked, v.Issue.Panes, v.Issue.Tab)
+	}
+}
+
 func TestWorkingClaudeHoldsOffParking(t *testing.T) {
 	e := newEnv(t)
 	id, _ := e.parkJob(map[string]any{})
