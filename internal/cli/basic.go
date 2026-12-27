@@ -229,8 +229,8 @@ func newLsCmd() *cobra.Command {
 				rows := []row{}
 				for _, is := range shown {
 					r := row{ID: is.ID, Short: ledger.ShortID(is.ID), State: is.State, Workflow: is.Workflow, Subject: is.Subject, Request: ledger.Request(is.Body)}
-					// Only an external job can be parked, so the history of the others is not read.
-					if is.State == ledger.StateExternal {
+					// A finished job or one with a pane or tab is never parked, so its history is not read.
+					if is.State != ledger.StateDone && is.State != ledger.StateCanceled && len(is.Panes) == 0 && is.Tab == "" {
 						if v, err := job.Load(ctx, app.Ledger, is.ID); err == nil {
 							r.Parked = v.Parked
 						}
@@ -334,7 +334,7 @@ func newShowCmd() *cobra.Command {
 				}
 			}
 			if view.Parked {
-				fmt.Fprintln(w, "\n# parked\nnorman closed the job's panes and tab during the long external wait. The next step opens new ones.")
+				fmt.Fprintln(w, "\n# parked\nnorman closed the job's panes and tab during a long external wait. A later agent or command step opens new ones.")
 			}
 			if duErr == nil {
 				fmt.Fprintf(w, "\n# job directory\n%s (scratch %s, steps %s)\n", paths.JobDir(id), humanBytes(scratch), humanBytes(steps))

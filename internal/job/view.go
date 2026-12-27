@@ -204,8 +204,9 @@ type View struct {
 	LastWaiting    time.Time // last issue.waiting
 	LastWaitingIdx int
 	Cleaned        bool
-	// Parked is set while the job waits in external with its panes and tab closed by norman, until
-	// the next step opens new ones.
+	// Parked is set from when norman closes the panes and tab of a job waiting in external until a
+	// step opens new ones, also when the job has left external by then. A finished job is never
+	// parked.
 	Parked bool
 	// Commit times and positions of the events after which a prompt must be (re)sent.
 	lastAnswered     time.Time
@@ -362,7 +363,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			parked = true
 		}
 	}
-	v.Parked = parked && is.State == ledger.StateExternal && len(is.Panes) == 0 && is.Tab == ""
+	v.Parked = parked && is.State != ledger.StateDone && is.State != ledger.StateCanceled && len(is.Panes) == 0 && is.Tab == ""
 	seqs := make([]int, 0, len(steps))
 	for s := range steps {
 		seqs = append(seqs, s)

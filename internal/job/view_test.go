@@ -124,7 +124,11 @@ func TestParked(t *testing.T) {
 		{"never parked, as when its panes were lost", external, []*ledger.Event{started(0, KindAgent), delivered(0), started(1, KindPoll)}, false},
 		{"a pane could not be closed", ledger.Issue{State: ledger.StateExternal, Panes: []string{"p1"}}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
 		{"the tab could not be closed", ledger.Issue{State: ledger.StateExternal, Tab: "t1"}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
-		{"the wait is over", ledger.Issue{State: ledger.StateRunning}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
+		{"running with no new pane yet", ledger.Issue{State: ledger.StateRunning}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, true},
+		{"the wait ended in a question", ledger.Issue{State: ledger.StateWaiting}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked), event(ledger.EvIssueWaiting)}, true},
+		{"the wait ended in a failure", ledger.Issue{State: ledger.StateFailed}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked), event(ledger.EvIssueFailed)}, true},
+		{"done", ledger.Issue{State: ledger.StateDone}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
+		{"canceled", ledger.Issue{State: ledger.StateCanceled}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
 		{"a later step opened a pane", external, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked), started(1, KindAgent), delivered(1), started(2, KindPoll)}, false},
 	}
 	for _, tt := range tests {
