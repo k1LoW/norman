@@ -138,6 +138,12 @@ func ranOn(ctx context.Context, l *ledger.Ledger, rev, id string) (string, error
 	return node, nil
 }
 
+// RanElsewhere returns the node, other than this one, that holds the panes and worktrees of issue
+// id's job, so that it can be cleaned only there, or "" when this node can clean it.
+func RanElsewhere(ctx context.Context, l *ledger.Ledger, id string) (string, error) {
+	return ranElsewhere(ctx, l, mustResolve(ctx, l, ledger.MainRef), id)
+}
+
 // ranElsewhere returns the node that last ran issue id's job when that is another node. The panes,
 // worktrees and job directory the job left are on that node.
 func ranElsewhere(ctx context.Context, l *ledger.Ledger, rev, id string) (string, error) {

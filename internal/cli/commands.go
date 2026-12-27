@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -114,18 +115,50 @@ func newStopCmd() *cobra.Command {
 		}
 		// writeCmd kicks only after this returns, and the wait below needs the server to act now.
 		app.Kick(ctx)
-		err := ops.WaitEnded(ctx, app.Ledger, id, stopCleanWait)
-		if err == nil {
-			err = cleanJob(ctx, app, id, nil)
+		if err := ops.WaitEnded(ctx, app.Ledger, id, stopCleanWait); err != nil {
+			return stopCleanError(ctx, app.Ledger, id, err)
 		}
-		if err != nil {
-			return fmt.Errorf("issue %s is stopped but not cleaned; run `norman clean %s` later: %w", id, ledger.ShortID(id), err)
+		if err := cleanJob(ctx, app, id, nil); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("interrupted before the server reported on cleaning issue %s; a request it already received goes on, and `norman show %s` tells where the issue stands: %w", id, ledger.ShortID(id), ctx.Err())
+			}
+			return stopCleanError(ctx, app.Ledger, id, err)
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "%s cleaned\n", ledger.ShortID(id))
 		return nil
 	})
 	cmd.Flags().BoolVar(&clean, "clean", false, "also clean the job as norman clean does; it can no longer be retried")
 	return cmd
+}
+
+// stopCleanError reports err, which kept norman stop --clean from cleaning job id, with where the
+// ledger says the job was left, which err alone may not tell. It points at norman clean only where
+// that can still work.
+func stopCleanError(ctx context.Context, l *ledger.Ledger, id string, err error) error {
+	// The ledger is read also after Ctrl-C.
+	ctx = context.WithoutCancel(ctx)
+	is, _, lerr := l.Current(ctx, id)
+	if lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	if is.State != ledger.StateCanceled {
+		return fmt.Errorf("issue %s was stopped but is %s again, so it was not cleaned: %w", id, is.State, err)
+	}
+	evs, lerr := l.EventsAt(ctx, ledger.MainRef, id)
+	if lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	if slices.ContainsFunc(evs, func(e ledger.EventCommit) bool { return e.Type == ledger.EvIssueCleaned }) {
+		return err
+	}
+	node, lerr := ops.RanElsewhere(ctx, l, id)
+	if lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	if node != "" {
+		return fmt.Errorf("issue %s is stopped but not cleaned; clean it on node %s: %w", id, node, err)
+	}
+	return fmt.Errorf("issue %s is stopped but not cleaned; run `norman clean %s` later: %w", id, ledger.ShortID(id), err)
 }
 
 func newRetryCmd() *cobra.Command {

@@ -22,7 +22,78 @@ const oneAgent = `
 import type { Workflow } from "norman";
 export default function (w: Workflow) { w.agent({ prompt: "work", timeout: "1h" }); }`
 
-func TestStopCleanRetiresARunningJob(t *testing.T) {
+func TestStopCleanErrorTellsWhereTheJobWasLeft(t *testing.T) {
+	cause := errors.New("cause")
+	tests := []struct {
+		name  string
+		setup func(ctx context.Context, l *ledger.Ledger, id string) error
+		want  func(id string) string
+	}{
+		{
+			name:  "canceled and not cleaned",
+			setup: func(context.Context, *ledger.Ledger, string) error { return nil },
+			want: func(id string) string {
+				return "issue " + id + " is stopped but not cleaned; run `norman clean " + ledger.ShortID(id) + "` later: cause"
+			},
+		},
+		{
+			name: "ran on another node",
+			setup: func(ctx context.Context, l *ledger.Ledger, id string) error {
+				if err := l.SetMirror(ctx, "/nonexistent/mirror.git"); err != nil {
+					return err
+				}
+				l.Node = "a"
+				_, err := ops.Emit(ctx, l, ledger.MainRef, ledger.CommitOptions{}, ledger.EvIssueStarted, id, "", map[string]any{"node": "b", "workflow_rev": "abc"}, func(tx *ledger.Tx, is *ledger.Issue) error {
+					return tx.PutIssue(is)
+				})
+				return err
+			},
+			want: func(id string) string {
+				return "issue " + id + " is stopped but not cleaned; clean it on node b: cause"
+			},
+		},
+		{
+			name: "already retired by a clean",
+			setup: func(ctx context.Context, l *ledger.Ledger, id string) error {
+				return ops.Clean(ctx, l, id, time.Time{}, func(*ledger.Issue) (ops.Remains, error) { return ops.Remains{}, nil }, nil)
+			},
+			want: func(string) string { return "cause" },
+		},
+		{
+			name:  "queued again by a retry",
+			setup: ops.Retry,
+			want: func(id string) string {
+				return "issue " + id + " was stopped but is queued again, so it was not cleaned: cause"
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, l := newLedger(t)
+			is, err := ops.New(ctx, l, ops.NewOptions{Workflow: "one", Body: "please"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ops.Stop(ctx, l, is.ID, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.setup(ctx, l, is.ID); err != nil {
+				t.Fatal(err)
+			}
+			got := stopCleanError(ctx, l, is.ID, cause)
+			if want := tt.want(is.ID); got.Error() != want {
+				t.Errorf("want %q, got %q", want, got)
+			}
+			if !errors.Is(got, cause) {
+				t.Errorf("the cause must be kept: %v", got)
+			}
+		})
+	}
+}
+
+// newLedger returns a ledger with the oneAgent workflow in a temporary directory, apart from the developer's own settings.
+func newLedger(t *testing.T) (context.Context, *ledger.Ledger) {
+	t.Helper()
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
@@ -34,13 +105,6 @@ func TestStopCleanRetiresARunningJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// t.TempDir is too long for a unix socket on macOS.
-	state, err := os.MkdirTemp("", "norman")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(state) })
-
 	if _, err := l.Commit(ctx, ledger.MainRef, ledger.CommitOptions{}, func(tx *ledger.Tx) error {
 		tx.Put("workflows/one/main.ts", []byte(oneAgent))
 		tx.SetMessage("add workflow\n")
@@ -48,6 +112,18 @@ func TestStopCleanRetiresARunningJob(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return ctx, l
+}
+
+func TestStopCleanRetiresARunningJob(t *testing.T) {
+	ctx, l := newLedger(t)
+	// t.TempDir is too long for a unix socket on macOS.
+	state, err := os.MkdirTemp("", "norman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+
 	is, err := ops.New(ctx, l, ops.NewOptions{Workflow: "one", Body: "please"})
 	if err != nil {
 		t.Fatal(err)
