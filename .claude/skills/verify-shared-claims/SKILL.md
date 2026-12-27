@@ -66,7 +66,8 @@ Main is modeled as the sequence of edits to the one issue file. Two mains where 
 - One issue, any affinity, and no subject or worktree claims. Approve, clean and requests are left out, since approve and clean use the same `underClaim` as stop and retry. The issue is filed before the steps start.
 - Fetch, a leased push, and a local `update-ref` are each atomic, as git makes them. A push may reach the mirror without its answer reaching the node (`ClaimPushNoAnswer`).
 - `CliGiveBack` is one step, while `GiveBack` deletes the claim on the mirror and then the local ref. A process killed between the two leaves a local claim with no claim on the mirror, which `ClaimShared` takes again as this node's own. That case is not modeled.
-- A push is recorded in the tracking refs (`trackPushed`) only when the fetch turn is free, so `ClaimLocal`, `CliPush`, `CliGiveBack`, `Sweep` and `SyncMain` may each leave the tracking ref as it was.\n- Only safety is checked. Liveness is not, for example whether a queued issue is eventually started.
+- A push is recorded in the tracking refs (`trackPushed`) only when the fetch turn is free, so `ClaimLocal`, `CliPush`, `CliGiveBack`, `Sweep` and `SyncMain` may each leave the tracking ref as it was.
+- Only safety is checked. Liveness is not, for example whether a queued issue is eventually started.
 - A pass covers this model within its bounds. It does not cover the Go code line by line.
 
 ## Findings
