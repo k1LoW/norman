@@ -326,7 +326,7 @@ func (l *Ledger) SweepClaims(ctx context.Context) error {
 			errs = append(errs, err)
 			continue
 		}
-		_ = l.Repo.DeleteRef(ctx, r.Name, r.SHA)
+		l.trackPushed(ctx, r.Name, "", r.SHA)
 	}
 	return errors.Join(errs...)
 }

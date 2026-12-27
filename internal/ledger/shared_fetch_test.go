@@ -108,8 +108,7 @@ func TestGiveBackDuringASlowFetch(t *testing.T) {
 		}
 	case <-time.After(time.Minute):
 		unlock()
-		<-done
-		t.Fatal("GiveBack waited for the fetch turn")
+		t.Fatalf("GiveBack waited for the fetch turn, and returned %v once it was free", <-done)
 	}
 	if sha, err := a.Repo.Resolve(ctx, ref); err != nil || sha != "" {
 		t.Fatalf("the local claim must be gone: %q %v", sha, err)
