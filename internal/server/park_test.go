@@ -230,6 +230,46 @@ func TestBackgroundWorkBegunDuringTheWaitHoldsOffParking(t *testing.T) {
 	e.wantParked(id, before, 1)
 }
 
+// A retry drops the step that ran the session from what replay sees, while its claude and pane stay.
+func TestBackgroundWorkOfARewoundStepHoldsOffParking(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/rewind/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const s = w.session();
+  w.agent({ prompt: "plan it", session: s, timeout: "100h" });
+}`})
+	e.reply = func(string, string) any { return map[string]any{"status": "failed", "summary": "broken"} }
+	id := e.file("rewind", "")
+	e.passes(2)
+	failed := e.view(id).Issue
+	if failed.State != ledger.StateFailed || len(failed.Panes) != 1 || len(failed.Sessions) != 1 {
+		e.dump(id)
+		t.Fatalf("setup: want a failed job that keeps its pane: %+v", failed)
+	}
+	if err := job.WriteBackground(e.srv.Paths, failed.Sessions[0], "the failed attempt", []job.BackgroundTask{{Type: "shell"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.push(map[string]string{"workflows/rewind/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  const s = w.session();
+  w.poll(["echo", "{}"], { every: "1m", timeout: "100h", state: "external", until: () => false });
+}`})
+	if err := ops.Retry(e.ctx, e.l, id); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	before := e.view(id).Issue
+	if before.State != ledger.StateExternal || !slices.Equal(before.Panes, failed.Panes) {
+		e.dump(id)
+		t.Fatalf("setup: want the retried job waiting on its poll with the old pane: %+v", before)
+	}
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantOpen(id, before)
+}
+
 func TestPanesLostOutsideNormanAreNotToldAsParked(t *testing.T) {
 	e := newEnv(t)
 	id, _ := e.parkJob(map[string]any{})

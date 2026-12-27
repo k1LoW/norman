@@ -757,6 +757,31 @@ func (v *View) SessionPane(uuid string) string {
 	return pane
 }
 
+// PaneSessions maps each pane to the claude session last delivered to it, over the whole history.
+// Replay drops the steps that a retry rewinds past, but their claude may still be in its pane.
+func (v *View) PaneSessions() map[string]string {
+	sessions := map[int]string{}
+	panes := map[string]string{}
+	for _, e := range v.Events {
+		switch e.Type {
+		case ledger.EvStepStarted:
+			var d StartedData
+			if e.Decode(&d) == nil {
+				sessions[d.Seq] = ""
+				if d.Kind == KindAgent {
+					sessions[d.Seq] = d.Session
+				}
+			}
+		case ledger.EvStepDelivered:
+			var d DeliveredData
+			if e.Decode(&d) == nil && d.Pane != "" && sessions[d.Seq] != "" {
+				panes[d.Pane] = sessions[d.Seq]
+			}
+		}
+	}
+	return panes
+}
+
 // SessionFirstStep returns the first agent step of a claude session (it fixed the pane name).
 func (v *View) SessionFirstStep(uuid string) *Step {
 	for _, s := range v.Steps {

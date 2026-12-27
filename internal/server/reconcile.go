@@ -776,11 +776,10 @@ func (s *Server) inUse(v *job.View, agents []herdr.Agent) bool {
 	}
 	// Any attempt's record counts, but only while its claude runs, since the work died with it. A
 	// step that timed out leaves such a record.
-	return slices.ContainsFunc(v.Issue.Sessions, func(uuid string) bool {
-		pane := v.SessionPane(uuid)
-		return len(job.LastBackground(s.Paths, uuid).Tasks) > 0 && slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
-			return ag.Kind != "" && ag.PaneID == pane
-		})
+	sessions := v.PaneSessions()
+	return slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
+		uuid := sessions[ag.PaneID]
+		return ag.Kind != "" && uuid != "" && len(job.LastBackground(s.Paths, uuid).Tasks) > 0
 	})
 }
 
