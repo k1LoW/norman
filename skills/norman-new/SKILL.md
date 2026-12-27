@@ -44,7 +44,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 | `norman answer <id> <qid> <answer>` | Answer an open question with an option number (from 1) or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question. It replaces the question with a new one |
 | `norman tell <id> <message>` | Tell a running job something new, such as an afterthought for its PR. What the job does with it is up to its workflow |
-| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean` |
+| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean`. `--clean` cleans it right away, and it can no longer be retried |
 | `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
 | `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them, and remove the scratch files in its job directory. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
 | `norman approve <id>` | Move a proposed issue to queued |
