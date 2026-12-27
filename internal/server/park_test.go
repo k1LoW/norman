@@ -276,6 +276,42 @@ export default function (w: Workflow) {
 	e.wantOpen(id, before)
 }
 
+// A claude started just before a crash is recorded on the job by the next launch, with no delivery
+// to tell its session.
+func TestBackgroundWorkHoldsOffParkingForAClaudeOfUnknownSession(t *testing.T) {
+	e := newEnv(t)
+	id, _ := e.parkJob(map[string]any{})
+	v := e.view(id)
+	known := v.Issue.Panes[0]
+	adopted, err := e.fake.SplitPane(e.ctx, known, herdr.SplitDown, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.fake.Panes[adopted].Kind, e.fake.Panes[adopted].Status = "claude", herdr.StatusIdle
+	// The event is one that leaves the job where it is.
+	if _, err := ops.Emit(e.ctx, e.l, v.Ref, ledger.CommitOptions{}, ledger.EvIssueTold, id, "", job.ToldData{Text: "adopt"}, func(tx *ledger.Tx, is *ledger.Issue) error {
+		addPane(is, adopted)
+		return tx.PutIssue(is)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.fake.ExitAgent(known)
+	before := e.view(id).Issue
+	record := func(tasks []job.BackgroundTask) {
+		t.Helper()
+		if err := job.WriteBackground(e.srv.Paths, before.Sessions[0], "", tasks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record([]job.BackgroundTask{{Type: "shell"}})
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantOpen(id, before)
+	record(nil)
+	e.passes(1)
+	e.wantParked(id, before, 1)
+}
+
 func TestPanesLostOutsideNormanAreNotToldAsParked(t *testing.T) {
 	e := newEnv(t)
 	id, _ := e.parkJob(map[string]any{})

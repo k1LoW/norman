@@ -777,9 +777,17 @@ func (s *Server) inUse(v *job.View, agents []herdr.Agent) bool {
 	// Any attempt's record counts, but only while its claude runs, since the work died with it. A
 	// step that timed out leaves such a record.
 	sessions := v.PaneSessions()
+	pending := func(uuid string) bool { return len(job.LastBackground(s.Paths, uuid).Tasks) > 0 }
 	return slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
-		uuid := sessions[ag.PaneID]
-		return ag.Kind != "" && uuid != "" && len(job.LastBackground(s.Paths, uuid).Tasks) > 0
+		if ag.Kind == "" {
+			return false
+		}
+		if uuid := sessions[ag.PaneID]; uuid != "" {
+			return pending(uuid)
+		}
+		// A claude adopted after a crash is recorded with no delivery, so it may be of any
+		// session of the job.
+		return slices.Contains(v.Issue.Panes, ag.PaneID) && slices.ContainsFunc(v.Issue.Sessions, pending)
 	})
 }
 
