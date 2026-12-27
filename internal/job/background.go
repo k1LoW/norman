@@ -47,15 +47,25 @@ func WriteBackground(p Paths, uuid, attempt string, tasks []BackgroundTask) erro
 // PendingBackground returns the work the session was last seen leaving running in attempt. A
 // record of another attempt, or none, means nothing is known to be running.
 func PendingBackground(p Paths, uuid, attempt string) []BackgroundTask {
-	b, err := os.ReadFile(p.Background(uuid))
-	if err != nil {
-		return nil
-	}
-	var bg Background
-	if json.Unmarshal(b, &bg) != nil || bg.Attempt != attempt {
+	bg := LastBackground(p, uuid)
+	if bg.Attempt != attempt {
 		return nil
 	}
 	return bg.Tasks
+}
+
+// LastBackground returns the session's record whatever attempt it is of, and an empty one when
+// there is none. It outlives the claude that ran the work, so the caller checks that claude runs.
+func LastBackground(p Paths, uuid string) Background {
+	b, err := os.ReadFile(p.Background(uuid))
+	if err != nil {
+		return Background{}
+	}
+	var bg Background
+	if json.Unmarshal(b, &bg) != nil {
+		return Background{}
+	}
+	return bg
 }
 
 // ClearBackground forgets the session's background work, as when claude is started again and

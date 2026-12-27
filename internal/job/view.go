@@ -204,6 +204,9 @@ type View struct {
 	LastWaiting    time.Time // last issue.waiting
 	LastWaitingIdx int
 	Cleaned        bool
+	// Parked is set while the job waits in external with its panes and tab closed by norman, until
+	// the next step opens new ones.
+	Parked bool
 	// Commit times and positions of the events after which a prompt must be (re)sent.
 	lastAnswered     time.Time
 	lastAskedBack    time.Time
@@ -235,6 +238,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 	qs := map[string]*QState{}
 	thrown := false  // whether the job last ended because its workflow threw
 	stepped := false // whether a step started since the last retry
+	parked := false  // whether nothing was sent to a pane since norman last closed them
 	for i, e := range evs {
 		switch e.Type {
 		case ledger.EvIssueStarted:
@@ -249,6 +253,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				stepped = true
 			}
 		case ledger.EvStepDelivered:
+			parked = false
 			var d DeliveredData
 			if e.Decode(&d) == nil {
 				if s := steps[d.Seq]; s != nil {
@@ -353,8 +358,11 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			}
 		case ledger.EvIssueCleaned:
 			v.Cleaned = true
+		case ledger.EvIssueParked:
+			parked = true
 		}
 	}
+	v.Parked = parked && is.State == ledger.StateExternal && len(is.Panes) == 0 && is.Tab == ""
 	seqs := make([]int, 0, len(steps))
 	for s := range steps {
 		seqs = append(seqs, s)

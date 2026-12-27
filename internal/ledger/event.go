@@ -28,6 +28,7 @@ const (
 	EvIssueCanceled  = "issue.canceled"
 	EvIssueRetried   = "issue.retried"
 	EvIssueCleaned   = "issue.cleaned"
+	EvIssueParked    = "issue.parked"
 )
 
 type Event struct {

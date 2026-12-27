@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/k1LoW/norman/internal/herdr"
 	"github.com/k1LoW/norman/internal/job"
 	"github.com/k1LoW/norman/internal/ledger"
 	"github.com/k1LoW/norman/internal/ops"
@@ -127,10 +128,11 @@ func (s *Server) notifyState(ctx context.Context, id string) {
 	if err != nil {
 		return
 	}
-	// issue.told does not move the job, so a tell must not make an old state look newly entered.
+	// issue.told and issue.parked do not move the job, so they must not make an old state look
+	// newly entered.
 	last := time.Time{}
 	for _, e := range slices.Backward(v.Events) {
-		if e.Type != ledger.EvIssueTold {
+		if e.Type != ledger.EvIssueTold && e.Type != ledger.EvIssueParked {
 			last = e.Time
 			break
 		}
@@ -615,19 +617,16 @@ func (s *Server) sweepScratch(ctx context.Context) {
 	}
 }
 
-// teardown closes the panes and tab recorded on is, removes its worktrees and releases their
-// claims, and returns what it left open with why. Each part is harmless to repeat, so a crash or
-// a failure is retried by running it again. The worktrees are left alone when a pane may still be
-// open, since a process in that pane may still be working in them.
-func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, error) {
-	all := ops.Remains{Panes: is.Panes, Tab: is.Tab, Worktrees: is.Worktrees}
+// closePanes closes the panes and tab recorded on is, and their workspace when it holds nothing
+// else, and returns the panes and tab it left open with why. It is harmless to repeat.
+func (s *Server) closePanes(ctx context.Context, is *ledger.Issue) (leftPanes []string, leftTab string, err error) {
 	// Herdr closes a tab with its last pane, and the tab is the only way back to the workspace, so
 	// the workspace is looked up first and nothing is closed when that fails.
 	var ws string
 	if is.Tab != "" {
 		t, ok, err := s.H.GetTab(ctx, is.Tab)
 		if err != nil {
-			return all, fmt.Errorf("look up tab %s: %w", is.Tab, err)
+			return is.Panes, is.Tab, fmt.Errorf("look up tab %s: %w", is.Tab, err)
 		}
 		if ok {
 			ws = t.WorkspaceID
@@ -637,7 +636,7 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 	if ws != "" {
 		panes, err := s.H.ListPanes(ctx, ws)
 		if err != nil {
-			return all, fmt.Errorf("list panes of workspace %s: %w", ws, err)
+			return is.Panes, is.Tab, fmt.Errorf("list panes of workspace %s: %w", ws, err)
 		}
 		sole = true
 		for _, p := range panes {
@@ -646,38 +645,48 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 			}
 		}
 	}
-	var left ops.Remains
 	var errs []error
 	if sole {
 		// When the job's tab is all the workspace holds, one call closes the panes, the tab and the
 		// workspace. Closing them one by one would leave an empty workspace behind on a failure,
 		// with nothing recorded to find it again.
 		if err := s.H.CloseWorkspace(ctx, ws); err != nil {
-			return all, fmt.Errorf("close workspace %s: %w", ws, err)
+			return is.Panes, is.Tab, fmt.Errorf("close workspace %s: %w", ws, err)
 		}
 	} else {
 		for _, p := range is.Panes {
 			if err := s.H.ClosePane(ctx, p); err != nil {
 				errs = append(errs, fmt.Errorf("close pane %s: %w", p, err))
-				left.Panes = append(left.Panes, p)
+				leftPanes = append(leftPanes, p)
 			}
 		}
 		switch {
-		case len(left.Panes) > 0:
+		case len(leftPanes) > 0:
 			// Closing the tab would close the panes left open too, and the record would then list
-			// panes that are gone, so the tab waits for the next clean.
-			left.Tab = is.Tab
+			// panes that are gone, so the tab waits for the next try.
+			leftTab = is.Tab
 		case ws != "":
 			if err := s.H.CloseTab(ctx, is.Tab); err != nil {
 				errs = append(errs, fmt.Errorf("close tab %s: %w", is.Tab, err))
-				left.Tab = is.Tab
+				leftTab = is.Tab
 			}
 		}
 	}
-	if len(errs) > 0 {
+	return leftPanes, leftTab, errors.Join(errs...)
+}
+
+// teardown closes the panes and tab recorded on is, removes its worktrees and releases their
+// claims, and returns what it left open with why. Each part is harmless to repeat, so a crash or
+// a failure is retried by running it again. The worktrees are left alone when a pane may still be
+// open, since a process in that pane may still be working in them.
+func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, error) {
+	panes, tab, err := s.closePanes(ctx, is)
+	left := ops.Remains{Panes: panes, Tab: tab}
+	if err != nil {
 		left.Worktrees = is.Worktrees
-		return left, errors.Join(errs...)
+		return left, err
 	}
+	var errs []error
 	for _, w := range is.Worktrees {
 		ref := ledger.WorktreeClaimRef(w.Repo, w.Branch)
 		owner, _, err := s.L.ClaimOwner(ctx, ref)
@@ -701,6 +710,66 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 		}
 	}
 	return left, errors.Join(errs...)
+}
+
+// park closes the panes and tab of a job whose poll st has waited in external for longer than
+// s.Park, and records issue.parked with what is still open. The worktrees, claims and scratch
+// stay, and the next agent step resumes its session in a new pane.
+func (s *Server) park(ctx context.Context, v *job.View, st *job.Step) error {
+	due := func(v *job.View) bool {
+		cur := v.InFlight()
+		return v.Issue.State == ledger.StateExternal && (len(v.Issue.Panes) > 0 || v.Issue.Tab != "") &&
+			cur != nil && cur.Attempt == st.Attempt
+	}
+	if s.Park <= 0 || s.Now().Sub(st.Started) <= s.Park || !due(v) {
+		return nil
+	}
+	// The poll check just before may have taken minutes or failed the job.
+	v, err := job.Load(ctx, s.L, v.Issue.ID)
+	if err != nil || !due(v) {
+		return err
+	}
+	is := v.Issue
+	agents, err := s.H.ListAgents(ctx)
+	if err != nil {
+		return err
+	}
+	if s.inUse(v, agents) {
+		return nil
+	}
+	panes, tab, closeErr := s.closePanes(ctx, is)
+	if !slices.Equal(panes, is.Panes) || tab != is.Tab {
+		// The state is not checked, because the panes are gone also when a stop landed meanwhile.
+		if _, err := ops.Emit(ctx, s.L, v.Ref, ledger.CommitOptions{}, ledger.EvIssueParked, is.ID, is.Subject, nil, func(tx *ledger.Tx, cur *ledger.Issue) error {
+			cur.Panes, cur.Tab = panes, tab
+			return tx.PutIssue(cur)
+		}); err != nil {
+			return errors.Join(closeErr, err)
+		}
+	}
+	if closeErr != nil {
+		return fmt.Errorf("park: %w", closeErr)
+	}
+	s.logf(slog.LevelInfo, "parked", "job", ledger.ShortID(is.ID))
+	return nil
+}
+
+// inUse reports whether closing the job's panes would cut off a claude that works, for a human
+// talking to it or on background work that reported back, or one with background work running.
+func (s *Server) inUse(v *job.View, agents []herdr.Agent) bool {
+	if slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
+		return ag.Kind != "" && ag.Status == herdr.StatusWorking && slices.Contains(v.Issue.Panes, ag.PaneID)
+	}) {
+		return true
+	}
+	// Any attempt's record counts, but only while its claude runs, since the work died with it. A
+	// step that timed out leaves such a record.
+	return slices.ContainsFunc(v.Issue.Sessions, func(uuid string) bool {
+		pane := v.SessionPane(uuid)
+		return len(job.LastBackground(s.Paths, uuid).Tasks) > 0 && slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
+			return ag.Kind != "" && ag.PaneID == pane
+		})
+	})
 }
 
 // Clean tears down a failed or canceled job and records issue.cleaned. A non-zero before is the
