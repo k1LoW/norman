@@ -102,11 +102,29 @@ func (l *Ledger) lockFetch() (func(), error) {
 	}, nil
 }
 
+// tryLockFetch is lockFetch that returns ok false at once when the fetch turn is taken.
+func (l *Ledger) tryLockFetch() (func(), bool, error) {
+	if !l.fetchMu.TryLock() {
+		return nil, false, nil
+	}
+	unlock, ok, err := tryLockFile(filepath.Join(l.Path, "norman-fetch.lock"))
+	if err != nil || !ok {
+		l.fetchMu.Unlock()
+		return nil, false, err
+	}
+	return func() {
+		unlock()
+		l.fetchMu.Unlock()
+	}, true, nil
+}
+
 // trackPushed sets the tracking ref ref from old to the pushed value next, or deletes it when next
-// is "". It is best effort, because the next fetch writes what the mirror has.
+// is "". It is best effort, because the next fetch writes what the mirror has, so it skips a fetch
+// turn that is taken. A fetch can wait minutes for the mirror, and callers hold the claim lock, or
+// have a deadline for what they do next.
 func (l *Ledger) trackPushed(ctx context.Context, ref, next, old string) {
-	unlock, err := l.lockFetch()
-	if err != nil {
+	unlock, ok, err := l.tryLockFetch()
+	if err != nil || !ok {
 		return
 	}
 	defer unlock()

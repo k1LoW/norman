@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Fetches of one ledger at the same moment, such as the sync's and a claim's right after another
@@ -80,5 +81,43 @@ func TestFetchMirrorWhileSyncMainPushes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// GiveBack releases a claim without waiting for a fetch that holds the fetch turn, as one does
+// while the mirror is slow to answer.
+func TestGiveBackDuringASlowFetch(t *testing.T) {
+	ctx := context.Background()
+	a, _ := newSharedPair(t)
+	id := newIssue(t).ID
+	ref := JobClaimRef(id)
+	if ok, err := a.ClaimShared(ctx, []string{ref}, id); err != nil || !ok {
+		t.Fatalf("%v %v", ok, err)
+	}
+	unlock, err := a.lockFetch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- a.GiveBack(ctx, ref, id) }()
+	select {
+	case err := <-done:
+		unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Minute):
+		unlock()
+		<-done
+		t.Fatal("GiveBack waited for the fetch turn")
+	}
+	if sha, err := a.Repo.Resolve(ctx, ref); err != nil || sha != "" {
+		t.Fatalf("the local claim must be gone: %q %v", sha, err)
+	}
+	if err := a.FetchMirror(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sha, err := a.Repo.Resolve(ctx, MirrorClaimRef(ref)); err != nil || sha != "" {
+		t.Fatalf("the claim on the mirror must be gone: %q %v", sha, err)
 	}
 }
