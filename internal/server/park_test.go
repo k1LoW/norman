@@ -247,8 +247,14 @@ export default function (w: Workflow) {
 		e.dump(id)
 		t.Fatalf("setup: want a failed job that keeps its pane: %+v", failed)
 	}
-	if err := job.WriteBackground(e.srv.Paths, failed.Sessions[0], "the failed attempt", []job.BackgroundTask{{Type: "shell"}}); err != nil {
+	// A human has the claude of the failed job start work.
+	var out bytes.Buffer
+	in := `{"session_id":"` + failed.Sessions[0] + `","background_tasks":[{"id":"b1","type":"shell"}]}`
+	if err := hooks.Stop(e.ctx, e.l, e.state, strings.NewReader(in), &out); err != nil {
 		t.Fatal(err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("a failed job's claude must not be blocked: %s", out.String())
 	}
 	e.push(map[string]string{"workflows/rewind/main.ts": `
 import type { Workflow } from "norman";

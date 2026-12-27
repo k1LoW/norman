@@ -46,20 +46,24 @@ type ClaudeInput struct {
 	} `json:"tool_input"`
 }
 
-// findStep finds the running job of a claude session and its in-flight agent step. The step is nil
-// while the job is between the session's steps, as during a poll.
+// findStep finds the unfinished job of a claude session and its in-flight agent step. The step is
+// nil while the job is between the session's steps, as during a poll, and on a failed or canceled
+// job, whose claude may stay in its pane until a retry.
 func findStep(ctx context.Context, l *ledger.Ledger, sessionID string) (*job.View, *job.Step, error) {
 	issues, err := l.ListIssues(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, is := range issues {
-		if !ledger.Active(is.State) || !slices.Contains(is.Sessions, sessionID) {
+		if is.State == ledger.StateDone || !slices.Contains(is.Sessions, sessionID) {
 			continue
 		}
 		v, err := job.Load(ctx, l, is.ID)
 		if err != nil {
 			return nil, nil, err
+		}
+		if !ledger.Active(is.State) {
+			return v, nil, nil
 		}
 		return v, v.StepBySession(sessionID), nil
 	}
