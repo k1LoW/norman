@@ -103,7 +103,7 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		// Resuming again would only open one more pane each time, and a fresh claude would not
 		// know what the text refers to.
 		if last := lastLaunch(st); last != nil && last.Kind == job.DeliverResume && !st.PromptDeliveredSince(last.Idx) &&
-			!v.ParkedSinceDelivery && promptReached(st) && (v.AskedBackPending(st) || v.PendingAnswerDelivery(st)) {
+			!v.ParkedSinceDelivery && promptReached(st) && (v.AskedBackPending(st) || v.PendingAnswerDelivery(st) || answerHeld(v, st, last)) {
 			if _, _, err := s.lookupPane(ctx, pane); err != nil {
 				return false, err
 			}
@@ -240,6 +240,15 @@ func (s *Server) starting(st *job.Step, ag herdr.Agent) bool {
 	}
 	last := lastLaunch(st)
 	return last != nil && s.Now().Sub(last.Time) < s.Grace
+}
+
+// answerHeld reports whether claude was resumed to deliver an answer it has not been sent. A
+// screen met at that resume asks its own question, after which PendingAnswerDelivery no longer
+// sees the answer.
+func answerHeld(v *job.View, st *job.Step, resumed *job.Delivery) bool {
+	return slices.ContainsFunc(v.Questions, func(q *job.QState) bool {
+		return q.Answered && q.Source != "blocked" && q.AskedIdx > st.LastPromptIdx() && q.AnsweredIdx < resumed.Idx
+	})
 }
 
 // lastLines keeps the bottom of a screen. The top of a freshly started pane is the echoed claude

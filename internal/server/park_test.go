@@ -937,3 +937,18 @@ export default function (w: Workflow) {
 		t.Fatalf("the step after the failed one must succeed: %s", flags(*runs))
 	}
 }
+
+func TestAResumeThatExitsBehindAScreenFailsTheStep(t *testing.T) {
+	e := newEnv(t)
+	id, runs := e.parkedThenResumed(func(string) any { return nil }, stopAtScreen)
+	e.answer(id, "q1", "B")
+	e.passes(2)
+	e.wantOpenQuestions(id, "q2 blocked")
+	e.fake.ExitAgent((*runs)[1].pane.ID)
+	e.passes(6)
+	e.wantOpenQuestions(id)
+	if got := e.state_(id); got != ledger.StateFailed || flags(*runs) != "--session-id --resume" {
+		e.dump(id)
+		t.Fatalf("want failed after one resume, got %s, %s", got, flags(*runs))
+	}
+}
