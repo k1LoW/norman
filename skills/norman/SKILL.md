@@ -48,7 +48,7 @@ The user may answer a question with a question of their own, such as "why that o
 1. **Find out first.** Read the question and its reason, the files and pull requests they name, the code in the job's `worktrees`, the step files and the worker's transcript. Explain what you found, then ask the question again. Nothing reaches the worker and the job stays `waiting`.
 2. **Ask the worker back** when only the worker knows, such as what it tried before recommending an option. With the user's approval, run `norman askback <id> <qid> "<question>"`. The worker's revised question replaces the old one and comes back through the wait as a new question.
 
-The user can also open the worker's pane in Herdr and ask it with `/btw`, which leaves the job unchanged. A job with `parked: true` has no pane to open until its next step, or until the user answers or asks back, so ask the worker back instead.
+The user can also open the worker's pane in Herdr and ask it with `/btw`, which leaves the job unchanged. A job with `parked: true` has no pane to open until its next step, or until the user answers or asks back. For a question from a worker, ask the worker back instead. A question from `w.ask()` or `w.wait.ask()` takes no ask-back, so it can only be answered.
 
 ## When the user asks
 

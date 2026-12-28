@@ -351,6 +351,15 @@ func TestWaitThatNeedsItsClaudeIsNotParked(t *testing.T) {
 		e.passes(1)
 		e.wantOpen(id, before)
 	})
+	t.Run("the worker stopped at a screen during the wait", func(t *testing.T) {
+		e := newEnv(t)
+		id, _ := e.needsHumanJob(func(string) any { return nil })
+		before := e.view(id).Issue
+		e.fake.SetStatus(before.Panes[0], herdr.StatusBlocked)
+		e.later(70 * time.Minute)
+		e.passes(1)
+		e.wantOpen(id, before)
+	})
 	t.Run("an ask-back is being answered", func(t *testing.T) {
 		e := newEnv(t)
 		id, _ := e.needsHumanJob(func(string) any { return nil })
@@ -664,5 +673,226 @@ func TestParkingAfterARestartDoesNotNotifyTheWaitAgain(t *testing.T) {
 	e.wantParked(id, before, 1)
 	if _, after := e.fake.Snapshot(); len(after) != len(notices) {
 		t.Fatalf("parking is no news to the human: %q", after[len(notices):])
+	}
+}
+
+// promptRefusingHerdr refuses a prompt to a blocked agent, as Herdr does and the Fake does not.
+type promptRefusingHerdr struct{ *herdr.Fake }
+
+func (h *promptRefusingHerdr) Prompt(ctx context.Context, target, text string) error {
+	if ag, ok, _ := h.GetAgent(ctx, target); ok && ag.Status == herdr.StatusBlocked {
+		return &herdr.APIError{Method: "agent.prompt", Code: "agent_blocked", Message: target}
+	}
+	return h.Fake.Prompt(ctx, target, text)
+}
+
+// parkedThenResumed parks a needsHumanJob and has every resumed claude changed by resumed.
+func (e *env) parkedThenResumed(reply func(string) any, resumed func(*herdr.FakePane)) (string, *[]claudeRun) {
+	e.t.Helper()
+	id, runs := e.needsHumanJob(reply)
+	before := e.view(id).Issue
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantParked(id, before, 1)
+	// A clock that stands still would keep a resumed claude within its grace for good.
+	e.srv.Now = time.Now
+	start := e.fake.OnStart
+	e.fake.OnStart = func(p *herdr.FakePane, args []string) {
+		start(p, args)
+		if args[0] == "--resume" {
+			resumed(p)
+		}
+	}
+	e.srv.H = &promptRefusingHerdr{e.fake}
+	return id, runs
+}
+
+func stopAtScreen(p *herdr.FakePane) {
+	p.Status, p.Screen = herdr.StatusBlocked, "Adding a new directory\n Yes, add it\n No"
+}
+
+func (e *env) wantOpenQuestions(id string, want ...string) {
+	e.t.Helper()
+	var got []string
+	for _, q := range e.view(id).OpenQuestions() {
+		got = append(got, q.QID+" "+q.Source)
+	}
+	if !slices.Equal(got, want) {
+		e.dump(id)
+		e.t.Fatalf("open questions: got %q, want %q", got, want)
+	}
+}
+
+func (e *env) answer(id, qid, answer string) {
+	e.t.Helper()
+	if _, err := ops.Answer(e.ctx, e.l, id, qid, answer); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestAnswerSurvivesAScreenThatStopsTheResume(t *testing.T) {
+	e := newEnv(t)
+	id, runs := e.parkedThenResumed(func(string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }, stopAtScreen)
+	e.answer(id, "q1", "B")
+	e.passes(2)
+	e.wantOpenQuestions(id, "q2 blocked")
+
+	pane := (*runs)[1].pane
+	e.fake.SetStatus(pane.ID, herdr.StatusIdle)
+	e.answer(id, "q2", ops.AnswerRetry)
+	e.passes(2)
+	wantOnlyPrompt(t, (*runs)[1], "The human answered.\n- q1 (which way?): B\n\nResume")
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", got)
+	}
+}
+
+func TestAskBackSurvivesAScreenThatStopsTheResume(t *testing.T) {
+	reply := func(prompt string) any {
+		if strings.HasPrefix(prompt, "The human asks back about q1. why?") {
+			return askWhichWay("which way, now with facts?")
+		}
+		return map[string]any{"status": "succeeded", "summary": "ok"}
+	}
+	ask := func(t *testing.T) (*env, string, *[]claudeRun) {
+		t.Helper()
+		e := newEnv(t)
+		id, runs := e.parkedThenResumed(reply, stopAtScreen)
+		if err := ops.AskBack(e.ctx, e.l, id, "q1", "why?"); err != nil {
+			t.Fatal(err)
+		}
+		e.passes(3)
+		e.wantOpenQuestions(id, "q1 needs_human", "q2 blocked")
+		return e, id, runs
+	}
+
+	t.Run("retry delivers it", func(t *testing.T) {
+		e, id, runs := ask(t)
+		e.fake.SetStatus((*runs)[1].pane.ID, herdr.StatusIdle)
+		e.answer(id, "q2", ops.AnswerRetry)
+		e.passes(3)
+		wantOnlyPrompt(t, (*runs)[1], "The human asks back about q1. why?\nAnswer it")
+		e.wantOpenQuestions(id, "q3 needs_human")
+		e.answer(id, "q3", "B")
+		e.passes(3)
+		if got := e.state_(id); got != ledger.StateDone || flags(*runs) != "--session-id --resume" {
+			e.dump(id)
+			t.Fatalf("want done after one resume, got %s, %s", got, flags(*runs))
+		}
+	})
+	// The human clears the screen first, so the ask-back is on its way when the screen's question
+	// gets its answer.
+	for _, answer := range []string{ops.AnswerRetry, ops.AnswerStop} {
+		t.Run("answered after its delivery with "+answer, func(t *testing.T) {
+			e := newEnv(t)
+			id, runs := e.parkedThenResumed(func(string) any { return nil }, stopAtScreen)
+			if err := ops.AskBack(e.ctx, e.l, id, "q1", "why?"); err != nil {
+				t.Fatal(err)
+			}
+			e.passes(3)
+			e.srv.NoResult = 100 * time.Hour
+			e.fake.SetStatus((*runs)[1].pane.ID, herdr.StatusIdle)
+			e.passes(1)
+			e.answer(id, "q2", answer)
+			e.passes(2)
+			wantOnlyPrompt(t, (*runs)[1], "The human asks back about q1. why?")
+			want := ledger.StateWaiting
+			if answer == ops.AnswerStop {
+				want = ledger.StateCanceled
+			}
+			if got := e.state_(id); got != want {
+				e.dump(id)
+				t.Fatalf("want %s, got %s", want, got)
+			}
+		})
+	}
+	t.Run("stop stops the job", func(t *testing.T) {
+		e, id, _ := ask(t)
+		e.answer(id, "q2", ops.AnswerStop)
+		e.passes(3)
+		if got := e.state_(id); got != ledger.StateCanceled {
+			e.dump(id)
+			t.Fatalf("want canceled, got %s", got)
+		}
+	})
+}
+
+func TestResumeThatDoesNotComeBackFailsTheStep(t *testing.T) {
+	exit := func(p *herdr.FakePane) { p.Kind, p.Name, p.Status = "", "", herdr.StatusUnknown }
+	for _, tt := range []struct {
+		name string
+		act  func(e *env, id string)
+	}{
+		{"with an answer to deliver", func(e *env, id string) { e.answer(id, "q1", "B") }},
+		{"with an ask-back to deliver", func(e *env, id string) {
+			if err := ops.AskBack(e.ctx, e.l, id, "q1", "why?"); err != nil {
+				e.t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			id, runs := e.parkedThenResumed(func(string) any { return nil }, exit)
+			tt.act(e, id)
+			e.passes(6)
+			e.wantOpenQuestions(id)
+			if got := e.state_(id); got != ledger.StateFailed || flags(*runs) != "--session-id --resume" {
+				e.dump(id)
+				t.Fatalf("want failed after one resume, got %s, %s", got, flags(*runs))
+			}
+		})
+	}
+}
+
+func TestAWaitMadeFromALateJudgedResultOutlivesAClaudeStillComingUp(t *testing.T) {
+	e := newEnv(t)
+	e.srv.Grace = time.Hour
+	id, runs := e.needsHumanJob(func(string) any { return askWhichWay("again?") })
+	// The deadline of the step passes while its question is open, as when the result was judged late.
+	v := e.view(id)
+	e.srv.Now = func() time.Time { return v.Steps[0].Started.Add(200 * time.Hour) }
+	e.srv.Grace = 0
+	e.passes(1)
+	e.wantParked(id, v.Issue, 1)
+	if err := ops.AskBack(e.ctx, e.l, id, "q1", "why?"); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.Grace = 1000 * time.Hour
+	e.fake.Undetected = true
+	e.passes(2)
+	if got := e.view(id).Steps[0].Finished; got != nil {
+		e.dump(id)
+		t.Fatalf("the step ended before the ask-back reached claude: %s", got.Reason)
+	}
+	(*runs)[1].pane.Kind = "claude"
+	e.passes(1)
+	wantOnlyPrompt(t, (*runs)[1], "The human asks back about q1. why?")
+}
+
+func TestLongWaitOnAnAskOfAnAnyIsParked(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/any/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.agent({ prompt: "work", timeout: "100h" });
+  w.any([w.wait.ask("ship?", ["yes"]), w.wait.messages()]);
+}`})
+	e.reply = succeed
+	id := e.file("any", "")
+	e.passes(3)
+	before := e.view(id).Issue
+	if before.State != ledger.StateWaiting || len(before.Panes) == 0 {
+		e.dump(id)
+		t.Fatalf("setup: want waiting with panes open, got %s", before.State)
+	}
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantParked(id, before, 1)
+	e.answer(id, "q1", "yes")
+	e.passes(2)
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", got)
 	}
 }

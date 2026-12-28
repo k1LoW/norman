@@ -54,7 +54,10 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 		}
 		return false, s.park(ctx, v, st)
 	case job.KindAny:
-		return s.stepAny(ctx, v, st)
+		if again, err := s.stepAny(ctx, v, st); again || err != nil {
+			return again, err
+		}
+		return false, s.park(ctx, v, st)
 	case job.KindCommand:
 		return s.stepCommand(ctx, v, st)
 	case job.KindAgent:

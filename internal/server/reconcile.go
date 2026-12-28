@@ -713,7 +713,7 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 }
 
 // park closes the panes and tab of a job whose step st has waited for longer than s.Park, a poll
-// in external or an ask or agent step for a human's answer, and records issue.parked with what is
+// in external or an ask, any or agent step for a human's answer, and records issue.parked with what is
 // still open. The worktrees, claims and scratch stay, and the next agent step, or the agent step
 // that asked once the human answers or asks back, resumes its session in a new pane.
 func (s *Server) park(ctx context.Context, v *job.View, st *job.Step) error {
@@ -744,6 +744,13 @@ func (s *Server) park(ctx context.Context, v *job.View, st *job.Step) error {
 		return err
 	}
 	if s.inUse(v, agents) {
+		return nil
+	}
+	// A claude that stopped at a screen while its question waits gets no question of its own, so
+	// only its status tells that the human is needed in the pane.
+	if is.State == ledger.StateWaiting && slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
+		return ag.Kind != "" && ag.Status == herdr.StatusBlocked && slices.Contains(is.Panes, ag.PaneID)
+	}) {
 		return nil
 	}
 	// Panes that are all gone already were lost outside norman, and their record stays so that the
@@ -784,7 +791,7 @@ func parkableWait(v *job.View, st *job.Step) bool {
 			return false
 		}
 		switch {
-		case st.Kind == job.KindAsk && q.Source == "ask":
+		case (st.Kind == job.KindAsk || st.Kind == job.KindAny) && q.Source == "ask":
 		case st.Kind == job.KindAgent && q.Source == "needs_human":
 		default:
 			return false

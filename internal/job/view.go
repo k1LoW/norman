@@ -184,6 +184,8 @@ type QState struct {
 	// Withdrawn is set on a question of a w.any() step that another branch won.
 	Withdrawn bool
 	AskedBack []string
+	// holdsAskBack is set on the question for a screen that kept an ask-back from being delivered.
+	holdsAskBack bool
 }
 
 func (q *QState) Open() bool { return !q.Answered && !q.Replaced && !q.Withdrawn }
@@ -202,7 +204,7 @@ type View struct {
 	StartedAt      time.Time // last issue.started
 	RetriedAt      time.Time
 	LastWaiting    time.Time // last issue.waiting
-	LastWaitingIdx int
+	LastWaitingIdx int       // its position, unless it is for a screen met after an ask-back
 	Cleaned        bool
 	// Parked is set from when norman closes the panes and tab of a job waiting in external or for
 	// a human until a step opens new ones, also when the job has stopped waiting by then. A
@@ -269,9 +271,9 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				if s := steps[d.Seq]; s != nil {
 					s.Finished = &d
 					s.FinishedAt = e.Time
-					if s.Kind == KindAny {
+					if s.Kind == KindAny || s.Kind == KindAgent {
 						for _, q := range v.Questions {
-							if q.Source == "ask" && q.Seq != nil && *q.Seq == d.Seq && q.AskedIdx > s.StartedIdx && q.Open() {
+							if (s.Kind == KindAgent || q.Source == "ask") && q.Seq != nil && *q.Seq == d.Seq && q.AskedIdx > s.StartedIdx && q.Open() {
 								q.Withdrawn = true
 							}
 						}
@@ -288,14 +290,20 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 		case ledger.EvIssueWaiting:
 			var d WaitingData
 			if e.Decode(&d) == nil {
-				v.LastWaiting, v.LastWaitingIdx = e.Time, i
+				v.LastWaiting = e.Time
+				// A screen that holds an ask-back up does not answer it, so the ask-back stays the
+				// newer of the two and is still delivered and its reply awaited.
+				holdsAskBack := d.Source == "blocked" && v.lastAskedBackIdx > v.LastWaitingIdx
+				if !holdsAskBack {
+					v.LastWaitingIdx = i
+				}
 				for _, r := range d.Replaces {
 					if q := qs[r]; q != nil {
 						q.Replaced = true
 					}
 				}
 				for _, q := range d.Questions {
-					st := &QState{Question: q, Source: d.Source, Seq: d.Seq, AskedAt: e.Time, AskedIdx: i, AnsweredIdx: -1}
+					st := &QState{Question: q, Source: d.Source, Seq: d.Seq, AskedAt: e.Time, AskedIdx: i, AnsweredIdx: -1, holdsAskBack: holdsAskBack}
 					qs[q.QID] = st
 					v.Questions = append(v.Questions, st)
 				}
@@ -314,7 +322,11 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 						}
 					}
 				}
-				v.lastAnswered, v.lastAnsweredIdx = e.Time, i
+				// The answer to a screen met after an ask-back carries nothing for claude, and may
+				// come while claude writes its reply.
+				if q := qs[d.QID]; q == nil || !q.holdsAskBack {
+					v.lastAnswered, v.lastAnsweredIdx = e.Time, i
+				}
 			}
 		case ledger.EvIssueAskedBack:
 			var d AskedBackData
