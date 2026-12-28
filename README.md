@@ -112,7 +112,7 @@ Watch the job in the `norman` workspace of your Herdr session, or follow it with
 | `norman answer <id> <qid> <answer>` | Answer a question with an option number or text |
 | `norman askback <id> <qid> <question>` | Ask the worker back about an open question |
 | `norman tell <id> <message>` | Tell a running job something new. Its workflow receives it with `w.messages()`, from a `w.poll()` with `wakeOnMessage`, or from a `w.wait.messages()` branch of `w.any()`, and `norman show` lists it until then |
-| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean` |
+| `norman stop <id>` | Cancel a job. Its panes and worktrees are kept until `norman clean`. `--clean` cleans it right away, and it can no longer be retried |
 | `norman retry <id>` | Queue a failed or canceled job again, resuming from the failed step |
 | `norman clean <id>` / `norman clean --older-than <duration>` | Close a failed or canceled job's panes and tab, remove its worktrees and release them, and remove the scratch files in its job directory. A cleaned job cannot be retried. `--older-than` (such as `7d`) cleans every such job that ended longer ago |
 | `norman approve <id>` | Move a proposed issue to queued |

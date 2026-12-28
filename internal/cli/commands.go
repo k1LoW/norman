@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -99,10 +100,65 @@ func newTellCmd() *cobra.Command {
 	})
 }
 
+// stopCleanWait is how long norman stop --clean waits for the server to end the canceled job. It
+// must stay above the 10 seconds the server gives claude to exit before closing its pane.
+const stopCleanWait = 30 * time.Second
+
 func newStopCmd() *cobra.Command {
-	return writeCmd("stop <id>", "Cancel an issue (panes and worktrees are kept)", 1, func(ctx context.Context, app *App, id string, args []string, cmd *cobra.Command) error {
-		return ops.Stop(ctx, app.Ledger, id, "norman stop")
+	var clean bool
+	cmd := writeCmd("stop <id>", "Cancel an issue (panes and worktrees are kept unless --clean is given)", 1, func(ctx context.Context, app *App, id string, args []string, cmd *cobra.Command) error {
+		if err := ops.Stop(ctx, app.Ledger, id, "norman stop"); err != nil {
+			return err
+		}
+		if !clean {
+			return nil
+		}
+		// writeCmd kicks only after this returns, and the wait below needs the server to act now.
+		app.Kick(ctx)
+		if err := ops.WaitEnded(ctx, app.Ledger, id, stopCleanWait); err != nil {
+			return stopCleanError(ctx, app.Ledger, id, err)
+		}
+		if err := cleanJob(ctx, app, id, nil); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("interrupted before the server reported on cleaning issue %s; a request it already received goes on, and `norman show %s` tells where the issue stands: %w", id, ledger.ShortID(id), ctx.Err())
+			}
+			return stopCleanError(ctx, app.Ledger, id, err)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "%s cleaned\n", ledger.ShortID(id))
+		return nil
 	})
+	cmd.Flags().BoolVar(&clean, "clean", false, "also clean the job as norman clean does; it can no longer be retried")
+	return cmd
+}
+
+// stopCleanError reports err, which kept norman stop --clean from cleaning job id, with where the
+// ledger says the job was left, which err alone may not tell. It points at norman clean only where
+// that can still work.
+func stopCleanError(ctx context.Context, l *ledger.Ledger, id string, err error) error {
+	// The ledger is read also after Ctrl-C.
+	ctx = context.WithoutCancel(ctx)
+	is, _, lerr := l.Current(ctx, id)
+	if lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	if is.State != ledger.StateCanceled {
+		return fmt.Errorf("issue %s was stopped but is %s again, so it was not cleaned: %w", id, is.State, err)
+	}
+	evs, lerr := l.EventsAt(ctx, ledger.MainRef, id)
+	if lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	if slices.ContainsFunc(evs, func(e ledger.EventCommit) bool { return e.Type == ledger.EvIssueCleaned }) {
+		return err
+	}
+	node, lerr := ops.RanElsewhere(ctx, l, id)
+	if lerr != nil {
+		return errors.Join(err, lerr)
+	}
+	if node != "" {
+		return fmt.Errorf("issue %s is stopped but not cleaned; clean it on node %s: %w", id, node, err)
+	}
+	return fmt.Errorf("issue %s is stopped but not cleaned; run `norman clean %s` later: %w", id, ledger.ShortID(id), err)
 }
 
 func newRetryCmd() *cobra.Command {
@@ -152,11 +208,7 @@ func newCleanCmd() *cobra.Command {
 			}
 			var errs []error
 			for _, id := range ids {
-				resp, err := server.Ask(ctx, app.Sock(), server.Request{Op: "clean", ID: id, Before: before})
-				if err == nil && resp.Error != "" {
-					err = errors.New(resp.Error)
-				}
-				if err != nil {
+				if err := cleanJob(ctx, app, id, before); err != nil {
 					errs = append(errs, err)
 					continue
 				}
@@ -167,6 +219,12 @@ func newCleanCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&olderThan, "older-than", "", "clean every failed or canceled job that ended longer ago than this (e.g. 72h, 7d)")
 	return cmd
+}
+
+// cleanJob asks the server to clean job id. A non-nil before is the --older-than cutoff.
+func cleanJob(ctx context.Context, app *App, id string, before *time.Time) error {
+	_, err := server.Ask(ctx, app.Sock(), server.Request{Op: "clean", ID: id, Before: before})
+	return err
 }
 
 func newWaitCmd() *cobra.Command {

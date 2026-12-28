@@ -91,6 +91,36 @@ func clean(ctx context.Context, l *ledger.Ledger, id string, before time.Time, t
 	return nil
 }
 
+const endedPoll = 100 * time.Millisecond
+
+// WaitEnded waits until the server has ended canceled job id and merged its branch, which is when
+// the job can be cleaned. It returns at once for an issue that has no job branch.
+func WaitEnded(ctx context.Context, l *ledger.Ledger, id string, timeout time.Duration) error {
+	// time.Now rather than l.Now, which is the clock of commit times.
+	deadline := time.Now().Add(timeout)
+	for {
+		sha, err := l.Repo.Resolve(ctx, ledger.JobRef(id))
+		// Checked before sha, because a git call cut off by ctx reads as "no such ref".
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		if sha == "" {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("the server is still ending the job after %s", timeout)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(endedPoll):
+		}
+	}
+}
+
 // CleanCutoff returns the time before which a job must have ended to be cleaned by
 // --older-than. A duration that is not positive would put the cutoff at or after now and select
 // jobs that just ended, so it is refused.

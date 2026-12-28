@@ -64,6 +64,9 @@ State(m) == IF m = <<>> THEN "queued"
 Prefix(a, b) == Len(a) <= Len(b) /\ SubSeq(b, 1, Len(a)) = a
 
 Ours(c, n) == c /= None /\ c.n = n
+\* trackPushed records a push in a tracking ref, and skips it while a fetch
+\* holds the fetch turn, so the ref may keep what it had.
+Tracked(new, old) == {new, old}
 \* caughtUp in internal/server/shared.go
 CaughtUp(n) == Prefix(sMain[n], lMain[n])
 
@@ -156,7 +159,7 @@ ClaimPushNoAnswer(n) ==
 ClaimLocal(n) ==
     /\ srv[n] = "writing"
     /\ lClaim' = [lClaim EXCEPT ![n] = sNew[n]]
-    /\ sClaim' = [sClaim EXCEPT ![n] = sNew[n]]
+    /\ \E c \in Tracked(sNew[n], sClaim[n]) : sClaim' = [sClaim EXCEPT ![n] = c]
     /\ lock' = [lock EXCEPT ![n] = "free"]
     /\ srv' = [srv EXCEPT ![n] = IF Mutant = "no-still-queued" THEN "idle" ELSE "checking"]
     /\ own' = [own EXCEPT ![n] = IF Mutant = "no-still-queued" THEN sNew[n] ELSE own[n]]
@@ -228,7 +231,8 @@ SyncMain(n) ==
             /\ UNCHANGED <<mMain, sMain, conflict>>
        ELSE IF Prefix(r, l)
        THEN /\ IF Prefix(mMain, l)
-               THEN /\ mMain' = l /\ sMain' = [sMain EXCEPT ![n] = l]
+               THEN /\ mMain' = l
+                    /\ \E m \in Tracked(l, sMain[n]) : sMain' = [sMain EXCEPT ![n] = m]
                ELSE UNCHANGED <<mMain, sMain>>
             /\ UNCHANGED <<lMain, conflict>>
        ELSE /\ conflict' = TRUE
@@ -254,7 +258,7 @@ Sweep(n) ==
     /\ Ours(sClaim[n], n) /\ lClaim[n] = None
     /\ mClaim = sClaim[n]
     /\ mClaim' = None
-    /\ sClaim' = [sClaim EXCEPT ![n] = None]
+    /\ \E c \in Tracked(None, sClaim[n]) : sClaim' = [sClaim EXCEPT ![n] = c]
     /\ UNCHANGED <<mMain, lClaim, lMain, sMain, running, base, lock, startLock, srv, sNew, sLease, own, ownFlag, cli, cKind, cNew, cLease, cHeld, nextId, nextEdit, conflict, starts, retries>>
 
 (***************************************************************************)
@@ -300,7 +304,7 @@ CliPush(n) ==
     /\ IF mClaim = cLease[n]
        THEN /\ mClaim' = cNew[n]
             /\ lClaim' = [lClaim EXCEPT ![n] = cNew[n]]
-            /\ sClaim' = [sClaim EXCEPT ![n] = cNew[n]]
+            /\ \E c \in Tracked(cNew[n], sClaim[n]) : sClaim' = [sClaim EXCEPT ![n] = c]
             /\ cli' = [cli EXCEPT ![n] = "claimed"]
             /\ UNCHANGED startLock
        ELSE /\ cli' = [cli EXCEPT ![n] = "idle"]
@@ -345,7 +349,7 @@ CliGiveBack(n) ==
     /\ cli[n] = "givingback"
     /\ \/ /\ mClaim = lClaim[n] /\ mClaim /= None
           /\ mClaim' = None
-          /\ sClaim' = [sClaim EXCEPT ![n] = None]
+          /\ \E c \in Tracked(None, sClaim[n]) : sClaim' = [sClaim EXCEPT ![n] = c]
        \/ UNCHANGED <<mClaim, sClaim>>
     /\ lClaim' = [lClaim EXCEPT ![n] = None]
     /\ cli' = [cli EXCEPT ![n] = "idle"]
