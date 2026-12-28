@@ -142,7 +142,22 @@ func TestLongExternalWaitIsParkedAndTheNextStepResumes(t *testing.T) {
 	// 72 minutes ago, which would park it at once.
 	at := func() time.Time { return time.Now().Add(72 * time.Minute) }
 	e.srv.Now, e.l.Now = at, at
+	// A result file carries the real time, and would pass for one from before the step.
+	prompt := e.fake.OnPrompt
+	e.fake.OnPrompt = func(p *herdr.FakePane, text string) {
+		prompt(p, text)
+		if m := resultPathRe.FindStringSubmatch(text); m != nil {
+			written := at().Add(time.Second)
+			if err := os.Chtimes(filepath.Join(m[1], "result.json"), written, written); err != nil {
+				t.Error(err)
+			}
+		}
+	}
 	e.passes(2)
+	if cur := e.view(id).InFlight(); cur == nil || cur.Kind != job.KindAsk {
+		e.dump(id)
+		t.Fatal("the resumed step's result must be taken, up to the question at the end")
+	}
 	if got := flags(*runs); got != "--session-id --resume" || (*runs)[1].session != (*runs)[0].session {
 		e.dump(id)
 		t.Fatalf("the next step must resume the same session once: %+v", *runs)
