@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.8.0](https://github.com/k1LoW/norman/compare/v0.7.0...v0.8.0) - 2026-12-28
+
+### New Features 🎉
+- feat: park a job that waits long in external by @k1LoW in https://github.com/k1LoW/norman/pull/58
+- feat: add --clean to norman stop by @k1LoW in https://github.com/k1LoW/norman/pull/57
+
 ## [v0.7.0](https://github.com/k1LoW/norman/compare/v0.6.1...v0.7.0) - 2026-12-23
 
 ### New Features 🎉
