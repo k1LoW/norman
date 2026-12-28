@@ -61,18 +61,18 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 | `queued` | Waits for a worker slot |
 | `running` | A step is running |
 | `waiting` | A question waits for a human answer |
-| `external` | Waits on something outside norman, such as a merge or an approval. Takes no worker slot |
+| `external` | Waits on something outside norman, such as a merge or an approval. Takes no worker slot. After a long wait norman parks the job, which closes its panes and tab until the next step |
 | `failed` | Waits for a human to `retry` or `stop` it |
 | `done`, `canceled` | Finished |
 
-**`norman ls --json`** is an array of `{id, short, state, workflow, subject, request}`.
+**`norman ls --json`** is an array of `{id, short, state, workflow, subject, request}`, with `parked: true` on a parked job.
 
-**`norman show <id> --json`** is the issue (`id`, `workflow`, `subject`, `params`, `state`, `sessions`, `panes`, `worktrees`, `body`) with `ref`, the ledger ref that holds it, and `events`, each `{type, time, commit, data}`. While the job directory exists, `job_dir` is its path, and `scratch_bytes` and `steps_bytes` are the sizes of its scratch files and of its `steps/`. `pending_messages` lists the messages told with `norman tell` that the workflow has not received yet, each `{id, text}`.
+**`norman show <id> --json`** is the issue (`id`, `workflow`, `subject`, `params`, `state`, `sessions`, `panes`, `worktrees`, `body`) with `ref`, the ledger ref that holds it, and `events`, each `{type, time, commit, data}`. While the job directory exists, `job_dir` is its path, and `scratch_bytes` and `steps_bytes` are the sizes of its scratch files and of its `steps/`. `pending_messages` lists the messages told with `norman tell` that the workflow has not received yet, each `{id, text}`. `parked` is `true` from when norman parks the job until a step opens new panes, also when the job is then `waiting` or `failed`, so its empty `panes` do not mean that its panes were lost.
 
 - The body has a `## Decisions` section with what norman did and why a step failed, and `## Questions` and `## Answers` sections. Questions there number their options from 1 and mark the recommended one.
 - `issue.waiting` holds the questions in `data.questions`, each with `qid`, `question`, `options`, `recommended` and `reason`. `recommended` counts from 0 there, while `norman answer` counts from 1.
 - `step.started` has the step's `seq`, `kind` and `session`. `step.finished` has its `status` and, in `result`, its `summary`, `outputs` and `dir`.
-- Other events are `issue.created`, `issue.started`, `issue.answered`, `issue.asked_back`, `issue.told`, `issue.failed`, `issue.canceled`, `issue.retried`, `issue.done`, `step.delivered` and `step.polled`.
+- Other events are `issue.created`, `issue.started`, `issue.answered`, `issue.asked_back`, `issue.told`, `issue.failed`, `issue.canceled`, `issue.retried`, `issue.parked`, `issue.done`, `step.delivered` and `step.polled`.
 
 **Step files.** A finished step's `result.json` and the files its worker wrote are in the ledger at `jobs/<id>/steps/<seq>/` on `ref`, without logs. Read them with `git --git-dir "$LEDGER" show <ref>:jobs/<id>/steps/<seq>/result.json`. While the step runs they are in its `dir` on disk. A worker's transcript is `projects/*/<session>.jsonl` in Claude Code's config directory, `$CLAUDE_CONFIG_DIR` when it is set and `~/.claude` otherwise, with the session from `step.started`. If it is not found there, say so rather than guess.
 

@@ -40,6 +40,8 @@ type Server struct {
 	Grace time.Duration
 	// NoResult is how long an agent stays idle without a result before the human is asked.
 	NoResult time.Duration
+	// Park is how long a poll waits in external before the job is parked, 0 or less for never.
+	Park time.Duration
 
 	wake chan struct{}
 
@@ -68,7 +70,7 @@ func New(l *ledger.Ledger, cfg *config.Config, stateDir, exe string, h herdr.Her
 		L: l, Cfg: cfg, Paths: job.Paths{State: stateDir}, Exe: exe, H: h,
 		Loader: workflow.NewLoader(l.Repo, func(m string) { log.Warn(m) }),
 		Engine: workflow.Ekuma{}, Log: log, Now: time.Now,
-		Tick: 10 * time.Second, Grace: 20 * time.Second, NoResult: time.Duration(cfg.Timeouts.NoResult),
+		Tick: 10 * time.Second, Grace: 20 * time.Second, NoResult: time.Duration(cfg.Timeouts.NoResult), Park: time.Duration(cfg.Timeouts.Park),
 		idleSince:  map[string]time.Time{},
 		background: map[string]string{},
 		exiting:    map[string]time.Time{},

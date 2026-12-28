@@ -204,6 +204,10 @@ type View struct {
 	LastWaiting    time.Time // last issue.waiting
 	LastWaitingIdx int
 	Cleaned        bool
+	// Parked is set from when norman closes the panes and tab of a job waiting in external until a
+	// step opens new ones, also when the job has left external by then. A finished job is never
+	// parked.
+	Parked bool
 	// Commit times and positions of the events after which a prompt must be (re)sent.
 	lastAnswered     time.Time
 	lastAskedBack    time.Time
@@ -235,6 +239,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 	qs := map[string]*QState{}
 	thrown := false  // whether the job last ended because its workflow threw
 	stepped := false // whether a step started since the last retry
+	parked := false  // whether nothing was sent to a pane since norman last closed them
 	for i, e := range evs {
 		switch e.Type {
 		case ledger.EvIssueStarted:
@@ -249,6 +254,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				stepped = true
 			}
 		case ledger.EvStepDelivered:
+			parked = false
 			var d DeliveredData
 			if e.Decode(&d) == nil {
 				if s := steps[d.Seq]; s != nil {
@@ -353,8 +359,11 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			}
 		case ledger.EvIssueCleaned:
 			v.Cleaned = true
+		case ledger.EvIssueParked:
+			parked = true
 		}
 	}
+	v.Parked = parked && is.State != ledger.StateDone && is.State != ledger.StateCanceled && len(is.Panes) == 0 && is.Tab == ""
 	seqs := make([]int, 0, len(steps))
 	for s := range steps {
 		seqs = append(seqs, s)
@@ -746,6 +755,31 @@ func (v *View) SessionPane(uuid string) string {
 		}
 	}
 	return pane
+}
+
+// PaneSessions maps each pane to the claude session last delivered to it, over the whole history.
+// Replay drops the steps that a retry rewinds past, but their claude may still be in its pane.
+func (v *View) PaneSessions() map[string]string {
+	sessions := map[int]string{}
+	panes := map[string]string{}
+	for _, e := range v.Events {
+		switch e.Type {
+		case ledger.EvStepStarted:
+			var d StartedData
+			if e.Decode(&d) == nil {
+				sessions[d.Seq] = ""
+				if d.Kind == KindAgent {
+					sessions[d.Seq] = d.Session
+				}
+			}
+		case ledger.EvStepDelivered:
+			var d DeliveredData
+			if e.Decode(&d) == nil && d.Pane != "" && sessions[d.Seq] != "" {
+				panes[d.Pane] = sessions[d.Seq]
+			}
+		}
+	}
+	return panes
 }
 
 // SessionFirstStep returns the first agent step of a claude session (it fixed the pane name).

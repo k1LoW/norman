@@ -224,10 +224,18 @@ func newLsCmd() *cobra.Command {
 					Workflow string `json:"workflow"`
 					Subject  string `json:"subject,omitempty"`
 					Request  string `json:"request"`
+					Parked   bool   `json:"parked,omitempty"`
 				}
 				rows := []row{}
 				for _, is := range shown {
-					rows = append(rows, row{is.ID, ledger.ShortID(is.ID), is.State, is.Workflow, is.Subject, ledger.Request(is.Body)})
+					r := row{ID: is.ID, Short: ledger.ShortID(is.ID), State: is.State, Workflow: is.Workflow, Subject: is.Subject, Request: ledger.Request(is.Body)}
+					// A finished job or one with a pane or tab is never parked, so its history is not read.
+					if is.State != ledger.StateDone && is.State != ledger.StateCanceled && len(is.Panes) == 0 && is.Tab == "" {
+						if v, err := job.Load(ctx, app.Ledger, is.ID); err == nil {
+							r.Parked = v.Parked
+						}
+					}
+					rows = append(rows, r)
 				}
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(rows)
 			}
@@ -278,7 +286,8 @@ func newShowCmd() *cobra.Command {
 			}
 			paths := job.Paths{State: app.StateDir}
 			scratch, steps, duErr := paths.DiskUsage(id)
-			pending := job.Build(is, ref, "", evs).PendingMessages()
+			view := job.Build(is, ref, "", evs)
+			pending := view.PendingMessages()
 			if asJSON {
 				type ev struct {
 					Type   string          `json:"type"`
@@ -292,11 +301,12 @@ func newShowCmd() *cobra.Command {
 					Events []ev   `json:"events"`
 					// Messages told to the job that its workflow has not received.
 					PendingMessages []job.Message `json:"pending_messages"`
+					Parked          bool          `json:"parked,omitempty"`
 					JobDir          string        `json:"job_dir,omitempty"`
 					// Pointers, so that 0 bytes is shown for a directory that exists.
 					ScratchBytes *int64 `json:"scratch_bytes,omitempty"`
 					StepsBytes   *int64 `json:"steps_bytes,omitempty"`
-				}{Issue: is, Ref: ref, Events: []ev{}, PendingMessages: pending}
+				}{Issue: is, Ref: ref, Events: []ev{}, PendingMessages: pending, Parked: view.Parked}
 				for _, e := range evs {
 					out.Events = append(out.Events, ev{e.Type, ledger.Timestamp(e.Time), e.SHA, e.Data})
 				}
@@ -322,6 +332,9 @@ func newShowCmd() *cobra.Command {
 					// Quoted, so that a multi-line message stays on one row like in the events above.
 					fmt.Fprintf(w, "%s %s\n", m.ID, strconv.Quote(m.Text))
 				}
+			}
+			if view.Parked {
+				fmt.Fprintln(w, "\n# parked\nnorman closed the job's panes and tab during a long external wait. A later agent or command step opens new ones.")
 			}
 			if duErr == nil {
 				fmt.Fprintf(w, "\n# job directory\n%s (scratch %s, steps %s)\n", paths.JobDir(id), humanBytes(scratch), humanBytes(steps))

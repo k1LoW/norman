@@ -101,3 +101,45 @@ func TestRetryRewindsToTheLastThrownFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestParked(t *testing.T) {
+	started := func(seq int, kind string) *ledger.Event {
+		b, _ := json.Marshal(StartedData{Seq: seq, Kind: kind})
+		return &ledger.Event{Type: ledger.EvStepStarted, Data: b}
+	}
+	delivered := func(seq int) *ledger.Event {
+		b, _ := json.Marshal(DeliveredData{Seq: seq, Pane: "p1"})
+		return &ledger.Event{Type: ledger.EvStepDelivered, Data: b}
+	}
+	event := func(typ string) *ledger.Event { return &ledger.Event{Type: typ, Data: []byte("{}")} }
+	external := ledger.Issue{State: ledger.StateExternal}
+	tests := []struct {
+		name  string
+		issue ledger.Issue
+		evs   []*ledger.Event
+		want  bool
+	}{
+		{"parked", external, []*ledger.Event{started(0, KindAgent), delivered(0), started(1, KindPoll), event(ledger.EvIssueParked)}, true},
+		{"what follows without a pane keeps it parked", external, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked), event(ledger.EvStepPolled), event(ledger.EvIssueTold)}, true},
+		{"never parked, as when its panes were lost", external, []*ledger.Event{started(0, KindAgent), delivered(0), started(1, KindPoll)}, false},
+		{"a pane could not be closed", ledger.Issue{State: ledger.StateExternal, Panes: []string{"p1"}}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
+		{"the tab could not be closed", ledger.Issue{State: ledger.StateExternal, Tab: "t1"}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
+		{"running with no new pane yet", ledger.Issue{State: ledger.StateRunning}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, true},
+		{"the wait ended in a question", ledger.Issue{State: ledger.StateWaiting}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked), event(ledger.EvIssueWaiting)}, true},
+		{"the wait ended in a failure", ledger.Issue{State: ledger.StateFailed}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked), event(ledger.EvIssueFailed)}, true},
+		{"done", ledger.Issue{State: ledger.StateDone}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
+		{"canceled", ledger.Issue{State: ledger.StateCanceled}, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked)}, false},
+		{"a later step opened a pane", external, []*ledger.Event{started(0, KindPoll), event(ledger.EvIssueParked), started(1, KindAgent), delivered(1), started(2, KindPoll)}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var evs []ledger.EventCommit
+			for _, e := range tt.evs {
+				evs = append(evs, ledger.EventCommit{Event: e})
+			}
+			if got := Build(&tt.issue, "", "", evs).Parked; got != tt.want {
+				t.Fatalf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

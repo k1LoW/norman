@@ -116,7 +116,9 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	if v.PendingAnswerDelivery(st) {
 		return s.sendAnswers(ctx, a, pane)
 	}
-	if last := lastLaunch(st); last != nil && last.Kind == job.DeliverResume && !st.PromptDeliveredSince(last.Idx) && ag.Status != herdr.StatusWorking {
+	// A claude resumed for a later step of its session has not seen that step's prompt, which is
+	// sent below instead.
+	if last := lastLaunch(st); last != nil && last.Kind == job.DeliverResume && !st.PromptDeliveredSince(last.Idx) && ag.Status != herdr.StatusWorking && promptReached(st) {
 		if _, err := job.ReadResult(a.dir, trigger, a.args.Outputs); err != nil {
 			text := fmt.Sprintf("Resume the interrupted work where you left off. When the work is done, write %s/result.json.\nattempt: %s\n", a.dir, st.Attempt)
 			return false, s.sendPrompt(ctx, a, pane, text, job.DeliverResume)
@@ -255,6 +257,12 @@ func isRule(l string) bool {
 	return utf8.RuneCountInString(t) >= 10 && strings.Trim(t, "─") == ""
 }
 
+// promptReached reports whether the prompt of the step's attempt reached claude. The transcript
+// tells of one sent before a crash kept it off the record.
+func promptReached(st *job.Step) bool {
+	return st.PromptDeliveredSince(st.StartedIdx) || job.TranscriptContains(st.Session, st.Attempt)
+}
+
 func lastLaunch(st *job.Step) *job.Delivery {
 	for i := len(st.Deliveries) - 1; i >= 0; i-- {
 		if st.Deliveries[i].Launched {
@@ -370,6 +378,14 @@ func (s *Server) launch(ctx context.Context, a *agentCtx, resume bool) error {
 		opened = true
 	}
 	resume = resume || a.sessionUsedBefore()
+	// Herdr reports a start even when claude finds no transcript to resume, as after Claude Code
+	// removed an old one, and exits at once, so resuming again would only repeat that. A transcript
+	// not found here is not enough to tell, because the panes may run with another
+	// CLAUDE_CONFIG_DIR than norman, so the resume is always tried first.
+	if last := lastLaunch(st); resume && last != nil && last.Kind == job.DeliverResume && !promptReached(st) && job.TranscriptPath(st.Session) == "" {
+		s.logf(slog.LevelWarn, "claude did not come back from --resume and its transcript is not found; starting it afresh", "job", ledger.ShortID(v.Issue.ID), "session", st.Session)
+		resume = false
+	}
 	// Background work dies with the claude process that ran it.
 	job.ClearBackground(s.Paths, st.Session)
 	args := s.claudeArgs(a, settings, resume)
