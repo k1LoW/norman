@@ -896,3 +896,44 @@ export default function (w: Workflow) {
 		t.Fatalf("want done, got %s", got)
 	}
 }
+
+func TestAFailedStepsAskBackDoesNotReachTheNextStep(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{"workflows/two/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.agent({ prompt: "work", timeout: "100h", allowFailure: true });
+  w.agent({ prompt: "report", timeout: "100h" });
+  w.ask("done?", ["yes"]);
+}`})
+	runs := e.claudeRuns()
+	e.reply = func(_, prompt string) any {
+		if strings.HasPrefix(prompt, "work") {
+			return askWhichWay("which way?")
+		}
+		return map[string]any{"status": "succeeded", "summary": "ok"}
+	}
+	id := e.file("two", "")
+	e.passes(3)
+	before := e.view(id).Issue
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantParked(id, before, 1)
+	e.srv.Now = time.Now
+	start := e.fake.OnStart
+	e.fake.OnStart = func(p *herdr.FakePane, args []string) {
+		start(p, args)
+		if args[0] == "--resume" {
+			p.Kind, p.Name, p.Status = "", "", herdr.StatusUnknown
+		}
+	}
+	if err := ops.AskBack(e.ctx, e.l, id, "q1", "why?"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(8)
+	v := e.view(id)
+	if len(*runs) != 3 || len(v.Steps) < 2 || v.Steps[1].Finished == nil || v.Steps[1].Finished.Status != "succeeded" {
+		e.dump(id)
+		t.Fatalf("the step after the failed one must succeed: %s", flags(*runs))
+	}
+}

@@ -252,6 +252,9 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				v.StartedAt = e.Time
 			}
 		case ledger.EvStepStarted:
+			// An ask-back belongs to the step whose question it was about, which may have ended
+			// before the reply came.
+			v.lastAskedBackIdx = -1
 			var d StartedData
 			if e.Decode(&d) == nil {
 				steps[d.Seq] = &Step{StartedData: d, Started: e.Time, StartedIdx: i}
