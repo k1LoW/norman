@@ -104,7 +104,9 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		// know what the text refers to.
 		if last := lastLaunch(st); last != nil && last.Kind == job.DeliverResume && !st.PromptDeliveredSince(last.Idx) &&
 			!v.ParkedSinceDelivery && promptReached(st) && (v.AskedBackPending(st) || v.PendingAnswerDelivery(st) || answerHeld(v, st, last)) {
-			if _, _, err := s.lookupPane(ctx, pane); err != nil {
+			// The lookup that found claude gone may have failed, which paneAlive does not tell.
+			ag, alive, err := s.lookupPane(ctx, pane)
+			if err != nil || (alive && (ag.Kind != "" || ag.LaunchPending)) {
 				return false, err
 			}
 			return true, s.finishAgent(ctx, a, "failed", nil, "claude did not come back from --resume, so what the human wrote was not delivered")

@@ -952,3 +952,46 @@ func TestAResumeThatExitsBehindAScreenFailsTheStep(t *testing.T) {
 		t.Fatalf("want failed after one resume, got %s, %s", got, flags(*runs))
 	}
 }
+
+// lostLookupHerdr fails one agent lookup and the pane listing that backs it up.
+type lostLookupHerdr struct {
+	*herdr.Fake
+	agent, panes bool
+}
+
+func (h *lostLookupHerdr) GetAgent(ctx context.Context, target string) (herdr.Agent, bool, error) { //nostyle:getters
+	if h.agent {
+		h.agent = false
+		return herdr.Agent{}, false, errors.New("no answer")
+	}
+	return h.Fake.GetAgent(ctx, target)
+}
+
+func (h *lostLookupHerdr) ListPanes(ctx context.Context, ws string) ([]herdr.Pane, error) {
+	if h.panes {
+		h.panes = false
+		return nil, errors.New("no answer")
+	}
+	return h.Fake.ListPanes(ctx, ws)
+}
+
+func TestALostLookupDoesNotFailAResumedStep(t *testing.T) {
+	e := newEnv(t)
+	id, runs := e.parkedThenResumed(func(string) any { return map[string]any{"status": "succeeded", "summary": "ok"} }, func(*herdr.FakePane) {})
+	// The resumed claude does not take the prompt yet, so the answer is still to be delivered.
+	e.fake.PromptNotReady = 100
+	e.answer(id, "q1", "B")
+	e.passes(2)
+	if len(*runs) != 2 || len((*runs)[1].pane.Prompts) != 0 {
+		e.dump(id)
+		t.Fatalf("setup: want a resumed claude not yet prompted: %s", flags(*runs))
+	}
+	e.fake.PromptNotReady = 0
+	e.srv.H = &lostLookupHerdr{Fake: e.fake, agent: true, panes: true}
+	e.passes(3)
+	wantOnlyPrompt(t, (*runs)[1], "The human answered.\n- q1 (which way?): B\n")
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", got)
+	}
+}
