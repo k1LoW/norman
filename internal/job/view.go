@@ -204,10 +204,13 @@ type View struct {
 	LastWaiting    time.Time // last issue.waiting
 	LastWaitingIdx int
 	Cleaned        bool
-	// Parked is set from when norman closes the panes and tab of a job waiting in external until a
-	// step opens new ones, also when the job has left external by then. A finished job is never
-	// parked.
+	// Parked is set from when norman closes the panes and tab of a job waiting in external or for
+	// a human until a step opens new ones, also when the job has stopped waiting by then. A
+	// finished job is never parked.
 	Parked bool
+	// ParkedSinceDelivery is whether issue.parked came after the last step.delivered, also when
+	// the park left a pane it could not close, so that Parked is false.
+	ParkedSinceDelivery bool
 	// Commit times and positions of the events after which a prompt must be (re)sent.
 	lastAnswered     time.Time
 	lastAskedBack    time.Time
@@ -239,7 +242,6 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 	qs := map[string]*QState{}
 	thrown := false  // whether the job last ended because its workflow threw
 	stepped := false // whether a step started since the last retry
-	parked := false  // whether nothing was sent to a pane since norman last closed them
 	for i, e := range evs {
 		switch e.Type {
 		case ledger.EvIssueStarted:
@@ -254,7 +256,7 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 				stepped = true
 			}
 		case ledger.EvStepDelivered:
-			parked = false
+			v.ParkedSinceDelivery = false
 			var d DeliveredData
 			if e.Decode(&d) == nil {
 				if s := steps[d.Seq]; s != nil {
@@ -360,10 +362,10 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 		case ledger.EvIssueCleaned:
 			v.Cleaned = true
 		case ledger.EvIssueParked:
-			parked = true
+			v.ParkedSinceDelivery = true
 		}
 	}
-	v.Parked = parked && is.State != ledger.StateDone && is.State != ledger.StateCanceled && len(is.Panes) == 0 && is.Tab == ""
+	v.Parked = v.ParkedSinceDelivery && is.State != ledger.StateDone && is.State != ledger.StateCanceled && len(is.Panes) == 0 && is.Tab == ""
 	seqs := make([]int, 0, len(steps))
 	for s := range steps {
 		seqs = append(seqs, s)

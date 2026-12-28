@@ -89,8 +89,8 @@ type Config struct {
 		// NoResult is how long an agent may sit idle without a valid result.json before the
 		// human is asked.
 		NoResult Duration `yaml:"no_result"`
-		// Park is how long a poll waits in external before the job's panes and tab are closed. 0 or
-		// less never closes them.
+		// Park is how long a poll waits in external, or a question from w.ask() or a worker waits
+		// for a human, before the job's panes and tab are closed. 0 or less never closes them.
 		Park Duration `yaml:"park"`
 	} `yaml:"timeouts"`
 	Wait struct {

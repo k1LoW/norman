@@ -334,7 +334,7 @@ func newShowCmd() *cobra.Command {
 				}
 			}
 			if view.Parked {
-				fmt.Fprintln(w, "\n# parked\nnorman closed the job's panes and tab during a long external wait. A later agent or command step opens new ones.")
+				fmt.Fprintln(w, "\n# parked\nnorman closed the job's panes and tab during a long external wait or a long wait for an answer. A later agent or command step, or an answer or ask-back to the worker that asked, opens new ones.")
 			}
 			if duErr == nil {
 				fmt.Fprintf(w, "\n# job directory\n%s (scratch %s, steps %s)\n", paths.JobDir(id), humanBytes(scratch), humanBytes(steps))

@@ -138,7 +138,10 @@ func TestLongExternalWaitIsParkedAndTheNextStepResumes(t *testing.T) {
 	}
 
 	e.setPoll(marker, "MERGED")
-	e.later(72 * time.Minute)
+	// The ledger's clock moves too, so that the question at the end is asked now rather than
+	// 72 minutes ago, which would park it at once.
+	at := func() time.Time { return time.Now().Add(72 * time.Minute) }
+	e.srv.Now, e.l.Now = at, at
 	e.passes(2)
 	if got := flags(*runs); got != "--session-id --resume" || (*runs)[1].session != (*runs)[0].session {
 		e.dump(id)
@@ -171,21 +174,243 @@ func TestOnlyALongExternalPollIsParked(t *testing.T) {
 			e.wantOpen(id, before)
 		})
 	}
-	t.Run("the job waits for a human", func(t *testing.T) {
-		e := newEnv(t)
-		id, marker := e.parkJob(map[string]any{})
-		e.setPoll(marker, "MERGED")
-		e.later(2 * time.Minute)
-		e.passes(2)
-		before := e.view(id).Issue
-		if before.State != ledger.StateWaiting {
-			e.dump(id)
-			t.Fatalf("setup: want waiting, got %s", before.State)
+}
+
+func TestLongWaitOnAnAskIsParked(t *testing.T) {
+	e := newEnv(t)
+	id, marker := e.parkJob(map[string]any{})
+	e.setPoll(marker, "MERGED")
+	e.later(2 * time.Minute)
+	e.passes(2)
+	before := e.view(id).Issue
+	if before.State != ledger.StateWaiting || len(before.Panes) == 0 {
+		e.dump(id)
+		t.Fatalf("setup: want waiting with panes open, got %s", before.State)
+	}
+	// The clock runs from the question, not from the start of the step before it.
+	e.later(50 * time.Minute)
+	e.passes(1)
+	e.wantOpen(id, before)
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantParked(id, before, 1)
+	if _, err := ops.Answer(e.ctx, e.l, id, "q1", "yes"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(1)
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", got)
+	}
+}
+
+// needsHumanFlow has a worker ask a question and finish once it is answered.
+const needsHumanFlow = `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.agent({ prompt: "work", timeout: "100h" });
+}`
+
+func askWhichWay(q string) any {
+	return map[string]any{"status": "needs_human", "summary": "?", "questions": []any{map[string]any{"question": q}}}
+}
+
+// needsHumanJob runs a needsHumanFlow job until its worker waits for an answer to q1. reply
+// answers every prompt after the first.
+func (e *env) needsHumanJob(reply func(prompt string) any) (string, *[]claudeRun) {
+	e.t.Helper()
+	runs := e.claudeRuns()
+	e.push(map[string]string{"workflows/nh/main.ts": needsHumanFlow})
+	turn := 0
+	e.reply = func(_, prompt string) any {
+		turn++
+		if turn == 1 {
+			return askWhichWay("which way?")
 		}
-		e.later(50 * time.Hour)
+		return reply(prompt)
+	}
+	id := e.file("nh", "")
+	e.passes(3)
+	if v := e.view(id); v.Issue.State != ledger.StateWaiting || len(v.Issue.Panes) == 0 {
+		e.dump(id)
+		e.t.Fatal("setup: the worker must wait for an answer with its pane open")
+	}
+	return id, runs
+}
+
+func TestLongWaitForAWorkersAnswerIsParkedAndTheAnswerResumes(t *testing.T) {
+	e := newEnv(t)
+	id, runs := e.needsHumanJob(func(string) any { return map[string]any{"status": "succeeded", "summary": "ok"} })
+	before := e.view(id).Issue
+
+	e.later(50 * time.Minute)
+	e.passes(1)
+	e.wantOpen(id, before)
+
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantParked(id, before, 1)
+	// The question stays open, and the gone claude is not brought back for it.
+	e.passes(2)
+	e.wantParked(id, before, 1)
+	if len(*runs) != 1 {
+		e.dump(id)
+		t.Fatalf("a parked worker must not be resumed before the answer: %s", flags(*runs))
+	}
+
+	if _, err := ops.Answer(e.ctx, e.l, id, "q1", "B"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	if got := flags(*runs); got != "--session-id --resume" || (*runs)[1].session != (*runs)[0].session {
+		e.dump(id)
+		t.Fatalf("the answer must resume the same session once: %+v", *runs)
+	}
+	wantOnlyPrompt(t, (*runs)[1], "The human answered.\n- q1 (which way?): B\n")
+	v := e.view(id)
+	if v.Parked || v.Issue.State != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done and no longer parked, got %s, parked %v", v.Issue.State, v.Parked)
+	}
+}
+
+func TestAskBackToAParkedWorkerResumesItAndItsNewQuestionWaits(t *testing.T) {
+	e := newEnv(t)
+	id, runs := e.needsHumanJob(func(prompt string) any {
+		if strings.HasPrefix(prompt, "The human asks back about q1. why?") {
+			return askWhichWay("which way, now with facts?")
+		}
+		return map[string]any{"status": "succeeded", "summary": "ok"}
+	})
+	before := e.view(id).Issue
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantParked(id, before, 1)
+
+	e.later(0)
+	if err := ops.AskBack(e.ctx, e.l, id, "q1", "why?"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	if got := flags(*runs); got != "--session-id --resume" || (*runs)[1].session != (*runs)[0].session {
+		e.dump(id)
+		t.Fatalf("the ask-back must resume the same session once: %+v", *runs)
+	}
+	wantOnlyPrompt(t, (*runs)[1], "The human asks back about q1. why?")
+	v := e.view(id)
+	if open := v.OpenQuestions(); v.Parked || len(open) != 1 || open[0].QID != "q2" {
+		e.dump(id)
+		t.Fatalf("the reply must wait as q2 with the resumed claude open: parked %v, %+v", v.Parked, open)
+	}
+
+	// The new question is parked in turn.
+	resumed := v.Issue
+	e.later(70 * time.Minute)
+	e.passes(1)
+	e.wantParked(id, resumed, 2)
+	if _, err := ops.Answer(e.ctx, e.l, id, "q2", "B"); err != nil {
+		t.Fatal(err)
+	}
+	e.passes(2)
+	if got := flags(*runs); got != "--session-id --resume --resume" {
+		e.dump(id)
+		t.Fatalf("starts: %s", got)
+	}
+	wantOnlyPrompt(t, (*runs)[2], "The human answered.\n- q2 (which way, now with facts?): B\n")
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", got)
+	}
+}
+
+func TestWaitThatNeedsItsClaudeIsNotParked(t *testing.T) {
+	t.Run("a worker stopped without a result", func(t *testing.T) {
+		e := newEnv(t)
+		e.push(map[string]string{"workflows/nh/main.ts": needsHumanFlow})
+		e.reply = func(string, string) any { return nil }
+		id := e.file("nh", "")
+		e.passes(1)
+		pane := e.view(id).Issue.Panes[0]
+		e.fake.SetStatus(pane, herdr.StatusIdle)
+		e.passes(1)
+		before := e.view(id).Issue
+		if q := e.view(id).OpenQuestions(); before.State != ledger.StateWaiting || len(q) != 1 || q[0].Source != "no_result" {
+			e.dump(id)
+			t.Fatalf("setup: want a no_result question, got %s", before.State)
+		}
+		e.later(70 * time.Minute)
 		e.passes(1)
 		e.wantOpen(id, before)
 	})
+	t.Run("a human talks to the worker", func(t *testing.T) {
+		e := newEnv(t)
+		id, _ := e.needsHumanJob(func(string) any { return nil })
+		before := e.view(id).Issue
+		e.fake.SetStatus(before.Panes[0], herdr.StatusWorking)
+		e.later(70 * time.Minute)
+		e.passes(1)
+		e.wantOpen(id, before)
+	})
+	t.Run("an ask-back is being answered", func(t *testing.T) {
+		e := newEnv(t)
+		id, _ := e.needsHumanJob(func(string) any { return nil })
+		if err := ops.AskBack(e.ctx, e.l, id, "q1", "why?"); err != nil {
+			t.Fatal(err)
+		}
+		e.passes(1)
+		before := e.view(id).Issue
+		pane := e.fake.Panes[before.Panes[0]]
+		if len(pane.Prompts) != 2 {
+			e.dump(id)
+			t.Fatalf("setup: the ask-back must be delivered: %q", pane.Prompts)
+		}
+		// The claude went idle without writing its reply yet.
+		e.fake.SetStatus(before.Panes[0], herdr.StatusIdle)
+		e.srv.NoResult = 100 * time.Hour
+		e.later(70 * time.Minute)
+		e.passes(1)
+		e.wantOpen(id, before)
+	})
+}
+
+func TestParkedWorkerWithAPaneLeftOpenIsNotResumed(t *testing.T) {
+	e := newEnv(t)
+	id, runs := e.needsHumanJob(func(string) any { return nil })
+	v := e.view(id)
+	extra, err := e.fake.SplitPane(e.ctx, v.Issue.Panes[0], herdr.SplitDown, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ops.Emit(e.ctx, e.l, v.Ref, ledger.CommitOptions{}, ledger.EvIssueTold, id, "", job.ToldData{Text: "extra"}, func(tx *ledger.Tx, is *ledger.Issue) error {
+		addPane(is, extra)
+		return tx.PutIssue(is)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := e.view(id).Issue
+	// Another job in the workspace keeps the park from closing the whole workspace in one call.
+	e.push(map[string]string{"workflows/one/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) { w.agent({ prompt: "work", timeout: "100h" }); }`})
+	e.reply = func(string, string) any { return nil }
+	e.file("one", "")
+	e.passes(1)
+	*runs = (*runs)[:1]
+	stuck := &stuckPane{Fake: e.fake, pane: extra}
+	e.srv.H = stuck
+	e.later(70 * time.Minute)
+	e.passes(2)
+	v = e.view(id)
+	if v.Parked || !slices.Equal(v.Issue.Panes, []string{extra}) || parkedEvents(v) != 1 || len(*runs) != 1 {
+		e.dump(id)
+		t.Fatalf("the worker's pane must be closed and not reopened: panes %v, starts %s", v.Issue.Panes, flags(*runs))
+	}
+	stuck.pane = ""
+	e.passes(1)
+	e.wantParked(id, before, 2)
+	if len(*runs) != 1 {
+		t.Fatalf("starts: %s", flags(*runs))
+	}
 }
 
 func TestBackgroundWorkHoldsOffParkingWhileItsClaudeRuns(t *testing.T) {

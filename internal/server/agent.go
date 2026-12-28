@@ -82,6 +82,11 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		if restarting {
 			return false, nil
 		}
+		if v.ParkedSinceDelivery && v.Issue.State == ledger.StateWaiting && !v.AskedBackPending(st) {
+			// Resumed once there is an answer or an ask-back to deliver. A pane the park could not
+			// close is tried again.
+			return false, s.park(ctx, v, st)
+		}
 		s.logf(slog.LevelInfo, "claude is gone; resuming", "job", ledger.ShortID(v.Issue.ID), "pane", pane)
 		return false, s.launch(ctx, a, true)
 	}
@@ -109,7 +114,7 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 			return false, s.sendAskBack(ctx, a, pane)
 		}
 		if !v.AwaitingAskedBackAnswer() {
-			return false, nil // waiting for answers; the timeout does not run
+			return false, s.park(ctx, v, st) // waiting for answers; the timeout does not run
 		}
 		// An ask-back was delivered, its reply (a needs_human result.json) is judged below.
 	}

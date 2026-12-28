@@ -44,7 +44,10 @@ func (s *Server) checkInFlight(ctx context.Context, v *job.View, st *job.Step) (
 	case job.KindMessages:
 		return true, s.finishStep(ctx, v, st, "succeeded", v.PendingMessages(), "", nil)
 	case job.KindAsk:
-		return s.stepAsk(ctx, v, st)
+		if again, err := s.stepAsk(ctx, v, st); again || err != nil {
+			return again, err
+		}
+		return false, s.park(ctx, v, st)
 	case job.KindPoll:
 		if again, err := s.stepPoll(ctx, v, st); again || err != nil {
 			return again, err
