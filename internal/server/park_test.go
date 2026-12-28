@@ -1010,3 +1010,28 @@ func TestALostLookupDoesNotFailAResumedStep(t *testing.T) {
 		t.Fatalf("want done, got %s", got)
 	}
 }
+
+func TestStopAnsweredToAScreenStopsTheJob(t *testing.T) {
+	for _, cleared := range []bool{true, false} {
+		name := "with the screen still up"
+		if cleared {
+			name = "after the screen was cleared"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			id, runs := e.parkedThenResumed(func(string) any { return nil }, stopAtScreen)
+			e.answer(id, "q1", ops.AnswerRetry)
+			e.passes(2)
+			e.wantOpenQuestions(id, "q2 blocked")
+			if cleared {
+				e.fake.SetStatus((*runs)[1].pane.ID, herdr.StatusIdle)
+			}
+			e.answer(id, "q2", ops.AnswerStop)
+			e.passes(3)
+			if got := e.state_(id); got != ledger.StateCanceled || len((*runs)[1].pane.Prompts) != 0 {
+				e.dump(id)
+				t.Fatalf("want canceled with no prompt, got %s, %q", got, (*runs)[1].pane.Prompts)
+			}
+		})
+	}
+}

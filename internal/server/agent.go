@@ -51,13 +51,11 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		a.args.Model = fa.Model
 	}
 
-	// Answers wait until every question has one, and a stop to the screen that holds an ask-back
-	// up must not wait for the question asked back about.
-	if v.Issue.State == ledger.StateWaiting {
-		for _, q := range v.Questions {
-			if q.Source == "blocked" && q.Answered && q.Answer == ops.AnswerStop && q.AskedIdx > st.StartedIdx {
-				return false, ops.Stop(ctx, s.L, v.Issue.ID, "answered stop to "+q.QID)
-			}
+	// A stop answered to a screen is judged before anything else. It must not wait for a question
+	// still open beside it, nor come after the retry of an earlier answer in sendAnswers.
+	for _, q := range v.Questions {
+		if q.Source == "blocked" && q.Answered && q.Answer == ops.AnswerStop && q.AskedIdx > st.StartedIdx {
+			return false, ops.Stop(ctx, s.L, v.Issue.ID, "answered stop to "+q.QID)
 		}
 	}
 
