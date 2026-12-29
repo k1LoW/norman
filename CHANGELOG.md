@@ -1,5 +1,10 @@
 # Changelog
 
+## [v0.9.0](https://github.com/k1LoW/norman/compare/v0.8.0...v0.9.0) - 2026-12-29
+
+### New Features 🎉
+- feat: park a job that waits long for a human answer by @k1LoW in https://github.com/k1LoW/norman/pull/60
+
 ## [v0.8.0](https://github.com/k1LoW/norman/compare/v0.7.0...v0.8.0) - 2026-12-28
 
 ### New Features 🎉
