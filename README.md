@@ -160,7 +160,7 @@ $ norman new review you/repo#123
 
 The job is in `external` state while it waits for a push, which means it waits on the world outside norman. When the PR is merged or closed, the workflow returns, the job is `done`, and its branch is merged into the ledger's `main`.
 
-A job that waits in `external` for longer than `timeouts.park` is parked. norman closes its panes and tab, along with any pane you opened in that tab, and keeps its worktrees and scratch files. A later worker step opens a new pane, and one that shares a `w.session()` with an earlier step resumes the same conversation there. A job is not parked while one of its workers is working or has background work running. `norman show` tells whether a job is parked, and so does `norman ls --json`.
+A job that waits in `external` for longer than `timeouts.park` is parked. So is a job whose question, from `w.ask()`, a `w.wait.ask()` or a worker, waits that long for an answer. norman closes its panes and tab, along with any pane you opened in that tab, and keeps its worktrees and scratch files. A later worker step opens a new pane, and one that shares a `w.session()` with an earlier step resumes the same conversation there. A worker that asked the question resumes its conversation in a new pane once you answer it or ask it back, so its first reply takes a little longer. If claude does not come back from that resume, the step fails. A job is not parked while one of its workers is working or has background work running, nor while its question needs the worker's pane, such as when the worker stopped at a screen or without a result. `norman show` tells whether a job is parked, and so does `norman ls --json`.
 
 A subject is any text. A PR, issue or Discussion URL becomes `owner/repo#123`, and a comment URL keeps its anchor, as in `owner/repo#123/pullrequestreview-456`. Other text such as `ENG-123` is kept as given, and so is an organization Discussion URL, since it names no repository. Only one unfinished job may exist per workflow and subject. `w.subject` is the normalized subject, `w.subjectRaw` the subject as given, and `w.repo` the `owner/repo` of a GitHub subject.
 
@@ -271,7 +271,7 @@ timeouts:
   command: 30m         # w.command() without timeout
   poll: 7d             # server-side fallback only; w.poll() requires timeout
   no_result: 10m       # how long a worker may sit idle without a valid result before you are asked
-  park: 1h             # how long a job waits in external before its panes and tab are closed; 0 keeps them open
+  park: 1h             # how long a job waits in external or for an answer before its panes and tab are closed; 0 keeps them open
 wait:
   idle_return: 10m     # how long norman wait blocks before returning with nothing
 claude:

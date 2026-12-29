@@ -51,6 +51,14 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		a.args.Model = fa.Model
 	}
 
+	// A stop answered to a screen is judged before anything else. It must not wait for a question
+	// still open beside it, nor come after the retry of an earlier answer in sendAnswers.
+	for _, q := range v.Questions {
+		if q.Source == "blocked" && q.Answered && q.Answer == ops.AnswerStop && q.AskedIdx > st.StartedIdx {
+			return false, ops.Stop(ctx, s.L, v.Issue.ID, "answered stop to "+q.QID)
+		}
+	}
+
 	pane := s.agentPane(ctx, a)
 	if pane == "" {
 		return false, s.launch(ctx, a, false)
@@ -69,11 +77,14 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 	}
 	// A wait for a human made from a result taken that way is left to the human, and the answer
 	// is delivered.
-	if (over && (ending || !leftToHuman)) || (alive && ag.Kind == "" && s.starting(st, ag)) {
+	if over && (ending || !leftToHuman) {
 		// A step past its timeout is ended before anything else is judged: a claude gone on
 		// purpose is not resumed, and its exit question is not turned into a human's question,
 		// also after a server restart lost the progress of the ending.
 		return s.checkAgentTimeout(ctx, a, pane)
+	}
+	if alive && ag.Kind == "" && s.starting(st, ag) {
+		return false, nil
 	}
 	if !alive || ag.Kind == "" {
 		s.mu.Lock()
@@ -82,14 +93,34 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 		if restarting {
 			return false, nil
 		}
+		if v.ParkedSinceDelivery && v.Issue.State == ledger.StateWaiting && !v.AskedBackPending(st) {
+			// Resumed once there is an answer or an ask-back to deliver. A pane the park could not
+			// close is tried again.
+			return false, s.park(ctx, v, st)
+		}
+		// Resuming again would only open one more pane each time, and a fresh claude would not
+		// know what the text refers to.
+		if last := lastLaunch(st); last != nil && last.Kind == job.DeliverResume && !st.PromptDeliveredSince(last.Idx) &&
+			!v.ParkedSinceDelivery && promptReached(st) && (v.AskedBackPending(st) || v.PendingAnswerDelivery(st) || answerHeld(v, st, last)) {
+			// The lookup that found claude gone may have failed, which paneAlive does not tell.
+			ag, alive, err := s.lookupPane(ctx, pane)
+			if err != nil || (alive && (ag.Kind != "" || ag.LaunchPending)) {
+				return false, err
+			}
+			return true, s.finishAgent(ctx, a, "failed", nil, "claude did not come back from --resume, so what the human wrote was not delivered")
+		}
 		s.logf(slog.LevelInfo, "claude is gone; resuming", "job", ledger.ShortID(v.Issue.ID), "pane", pane)
 		return false, s.launch(ctx, a, true)
 	}
 
 	trigger := v.LastPromptTrigger(st)
-	if ag.Status == herdr.StatusBlocked && v.Issue.State != ledger.StateWaiting {
+	askingBack := v.Issue.State == ledger.StateWaiting && v.AskedBackPending(st)
+	if ag.Status == herdr.StatusBlocked && (v.Issue.State != ledger.StateWaiting || askingBack) {
 		// Judged before any prompt, a blocked agent rejects prompts, so the prompt branches below
 		// would retry forever without a question or a timeout.
+		if slices.ContainsFunc(v.OpenQuestions(), func(q *job.QState) bool { return q.Source == "blocked" }) {
+			return false, nil
+		}
 		screen, _ := s.H.ReadAgent(ctx, pane, 40)
 		screen = lastLines(screen, 15)
 		question := "claude stopped at an unexpected screen. Its last lines are below.\n" + strings.TrimSpace(screen)
@@ -109,7 +140,7 @@ func (s *Server) stepAgent(ctx context.Context, v *job.View, st *job.Step) (bool
 			return false, s.sendAskBack(ctx, a, pane)
 		}
 		if !v.AwaitingAskedBackAnswer() {
-			return false, nil // waiting for answers; the timeout does not run
+			return false, s.park(ctx, v, st) // waiting for answers; the timeout does not run
 		}
 		// An ask-back was delivered, its reply (a needs_human result.json) is judged below.
 	}
@@ -209,6 +240,15 @@ func (s *Server) starting(st *job.Step, ag herdr.Agent) bool {
 	}
 	last := lastLaunch(st)
 	return last != nil && s.Now().Sub(last.Time) < s.Grace
+}
+
+// answerHeld reports whether claude was resumed to deliver an answer it has not been sent. A
+// screen met at that resume asks its own question, after which PendingAnswerDelivery no longer
+// sees the answer.
+func answerHeld(v *job.View, st *job.Step, resumed *job.Delivery) bool {
+	return slices.ContainsFunc(v.Questions, func(q *job.QState) bool {
+		return q.Answered && q.Source != "blocked" && q.AskedIdx > st.LastPromptIdx() && q.AnsweredIdx < resumed.Idx
+	})
 }
 
 // lastLines keeps the bottom of a screen. The top of a freshly started pane is the echoed claude
@@ -792,6 +832,10 @@ func (s *Server) finishAgent(ctx context.Context, a *agentCtx, status string, r 
 		return err
 	}
 	return s.finishStep(ctx, a.v, a.st, status, out, reason, func(_ *ledger.Tx, is *ledger.Issue) error {
+		// A step can fail while its question waits, and the workflow only goes on in running.
+		if is.State == ledger.StateWaiting {
+			is.State = ledger.StateRunning
+		}
 		// Later steps default to the first worktree, so adopted ones go first.
 		is.Worktrees = append(adopted, is.Worktrees...)
 		return nil
@@ -849,7 +893,16 @@ func (s *Server) sendAnswers(ctx context.Context, a *agentCtx, pane string) (boo
 			answered = append(answered, q)
 		}
 	}
+	// A screen can stop claude before an answer reaches it, as at a resume. The retry of that
+	// screen then only means to go on, and sending the step's prompt again would drop the answer.
+	undelivered := slices.ContainsFunc(answered, func(q *job.QState) bool { return q.Source != "blocked" })
+	passed := func(q *job.QState) bool {
+		return undelivered && q.Source == "blocked" && q.Answer == ops.AnswerRetry
+	}
 	for _, q := range answered {
+		if passed(q) {
+			continue
+		}
 		switch q.Answer {
 		case ops.AnswerStop:
 			return false, ops.Stop(ctx, s.L, v.Issue.ID, "answered stop to "+q.QID)
@@ -876,7 +929,9 @@ func (s *Server) sendAnswers(ctx context.Context, a *agentCtx, pane string) (boo
 	var b strings.Builder
 	b.WriteString("The human answered.\n")
 	for _, q := range answered {
-		fmt.Fprintf(&b, "- %s (%s): %s\n", q.QID, oneLine(q.Question.Question), q.Answer)
+		if !passed(q) {
+			fmt.Fprintf(&b, "- %s (%s): %s\n", q.QID, oneLine(q.Question.Question), q.Answer)
+		}
 	}
 	fmt.Fprintf(&b, "\nResume where you left off. When the work is done, write %s/result.json.\n", a.dir)
 	return false, s.sendPrompt(ctx, a, pane, b.String(), job.DeliverAnswer)
@@ -895,7 +950,7 @@ func (s *Server) sendAskBack(ctx context.Context, a *agentCtx, pane string) erro
 	}
 	var others []string
 	for _, q := range v.Questions {
-		if q.Answered && q.AskedIdx >= v.LastWaitingIdx {
+		if q.Answered && q.AskedIdx >= v.LastWaitingIdx && q.Source != "blocked" {
 			others = append(others, fmt.Sprintf("- %s: %s", q.QID, q.Answer))
 		}
 	}

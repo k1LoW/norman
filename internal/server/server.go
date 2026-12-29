@@ -40,7 +40,8 @@ type Server struct {
 	Grace time.Duration
 	// NoResult is how long an agent stays idle without a result before the human is asked.
 	NoResult time.Duration
-	// Park is how long a poll waits in external before the job is parked, 0 or less for never.
+	// Park is how long a poll waits in external, or a question waits for a human, before the job is
+	// parked, 0 or less for never.
 	Park time.Duration
 
 	wake chan struct{}

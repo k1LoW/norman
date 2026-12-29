@@ -712,16 +712,25 @@ func (s *Server) teardown(ctx context.Context, is *ledger.Issue) (ops.Remains, e
 	return left, errors.Join(errs...)
 }
 
-// park closes the panes and tab of a job whose poll st has waited in external for longer than
-// s.Park, and records issue.parked with what is still open. The worktrees, claims and scratch
-// stay, and the next agent step resumes its session in a new pane.
+// park closes the panes and tab of a job whose step st has waited for longer than s.Park, a poll
+// in external or an ask, any or agent step for a human's answer, and records issue.parked with what is
+// still open. The worktrees, claims and scratch stay, and the next agent step, or the agent step
+// that asked once the human answers or asks back, resumes its session in a new pane.
 func (s *Server) park(ctx context.Context, v *job.View, st *job.Step) error {
 	due := func(v *job.View) bool {
 		cur := v.InFlight()
-		return v.Issue.State == ledger.StateExternal && (len(v.Issue.Panes) > 0 || v.Issue.Tab != "") &&
-			cur != nil && cur.Attempt == st.Attempt
+		if cur == nil || cur.Attempt != st.Attempt || (len(v.Issue.Panes) == 0 && v.Issue.Tab == "") {
+			return false
+		}
+		switch v.Issue.State {
+		case ledger.StateExternal:
+			return cur.Kind == job.KindPoll && s.Now().Sub(cur.Started) > s.Park
+		case ledger.StateWaiting:
+			return parkableWait(v, cur) && s.Now().Sub(v.LastWaiting) > s.Park
+		}
+		return false
 	}
-	if s.Park <= 0 || s.Now().Sub(st.Started) <= s.Park || !due(v) {
+	if s.Park <= 0 || !due(v) {
 		return nil
 	}
 	// The poll check just before may have taken minutes or failed the job.
@@ -735,6 +744,13 @@ func (s *Server) park(ctx context.Context, v *job.View, st *job.Step) error {
 		return err
 	}
 	if s.inUse(v, agents) {
+		return nil
+	}
+	// A claude that stopped at a screen while its question waits gets no question of its own, so
+	// only its status tells that the human is needed in the pane.
+	if is.State == ledger.StateWaiting && slices.ContainsFunc(agents, func(ag herdr.Agent) bool {
+		return ag.Kind != "" && ag.Status == herdr.StatusBlocked && slices.Contains(is.Panes, ag.PaneID)
+	}) {
 		return nil
 	}
 	// Panes that are all gone already were lost outside norman, and their record stays so that the
@@ -764,6 +780,24 @@ func (s *Server) park(ctx context.Context, v *job.View, st *job.Step) error {
 	}
 	s.logf(slog.LevelInfo, "parked", "job", ledger.ShortID(is.ID))
 	return nil
+}
+
+// parkableWait reports whether the job waits only for a human's answer to questions of st that
+// its claude does not take part in. A blocked claude and one at its own question are left for the
+// human to look at or answer in the pane, and an ask-back is on its way to the claude or back.
+func parkableWait(v *job.View, st *job.Step) bool {
+	for _, q := range v.OpenQuestions() {
+		if q.Seq == nil || *q.Seq != st.Seq {
+			return false
+		}
+		switch {
+		case (st.Kind == job.KindAsk || st.Kind == job.KindAny) && q.Source == "ask":
+		case st.Kind == job.KindAgent && q.Source == "needs_human":
+		default:
+			return false
+		}
+	}
+	return !v.AskedBackPending(st) && !v.AwaitingAskedBackAnswer()
 }
 
 // inUse reports whether closing the job's panes would cut off a claude that works, for a human

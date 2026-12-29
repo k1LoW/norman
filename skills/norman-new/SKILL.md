@@ -60,7 +60,7 @@ IDs can be given in full or as the short ID (the last 8 characters). Write comma
 | `proposed` | Filed by automation. Waits for `norman approve` |
 | `queued` | Waits for a worker slot |
 | `running` | A step is running |
-| `waiting` | A question waits for a human answer |
+| `waiting` | A question waits for a human answer. After a long wait norman parks the job, and the worker that asked resumes in a new pane once the question is answered or asked back |
 | `external` | Waits on something outside norman, such as a merge or an approval. Takes no worker slot. After a long wait norman parks the job, which closes its panes and tab until the next step |
 | `failed` | Waits for a human to `retry` or `stop` it |
 | `done`, `canceled` | Finished |
