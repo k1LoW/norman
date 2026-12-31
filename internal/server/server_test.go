@@ -57,6 +57,7 @@ func newEnv(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(l.Repo.Close)
 	e := &env{t: t, ctx: ctx, l: l, fake: herdr.NewFake(), state: t.TempDir()}
 	e.fake.OnPrompt = func(p *herdr.FakePane, text string) {
 		m := resultPathRe.FindStringSubmatch(text)

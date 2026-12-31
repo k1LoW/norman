@@ -22,6 +22,9 @@ type Repo struct {
 	Dir string
 	// Env is appended to every git invocation. pre-receive sets the quarantine variables here.
 	Env []string
+
+	reader reader
+	memo   memo
 }
 
 func Open(dir string) *Repo { return &Repo{Dir: dir} }
@@ -50,6 +53,9 @@ func (r *Repo) IsBare(ctx context.Context) bool {
 
 // Resolve returns the object a ref points to, or "" when the ref does not exist.
 func (r *Repo) Resolve(ctx context.Context, ref string) (string, error) {
+	if o, ok := r.read(ctx, "info", ref+"^{commit}"); ok {
+		return o.sha, nil
+	}
 	out, err := r.run(ctx, nil, nil, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	if err != nil {
 		var ge *Error
@@ -63,6 +69,9 @@ func (r *Repo) Resolve(ctx context.Context, ref string) (string, error) {
 
 // ReadFile reads path at the given commit. ok is false when the path does not exist.
 func (r *Repo) ReadFile(ctx context.Context, commit, path string) (data []byte, ok bool, err error) {
+	if o, ok := r.read(ctx, "contents", commit+":"+path); ok && (o.sha == "" || o.typ == "blob") {
+		return o.data, o.sha != "", nil
+	}
 	out, err := r.run(ctx, nil, nil, "cat-file", "blob", commit+":"+path)
 	if err != nil {
 		if exists, _ := r.Exists(ctx, commit, path); !exists {
@@ -74,6 +83,9 @@ func (r *Repo) ReadFile(ctx context.Context, commit, path string) (data []byte, 
 }
 
 func (r *Repo) Exists(ctx context.Context, commit, path string) (bool, error) {
+	if o, ok := r.read(ctx, "info", commit+":"+path); ok {
+		return o.sha != "", nil
+	}
 	_, err := r.run(ctx, nil, nil, "cat-file", "-e", commit+":"+path)
 	return err == nil, nil
 }
@@ -94,7 +106,7 @@ func (r *Repo) ListTree(ctx context.Context, commit, dir string, recursive bool)
 	} else {
 		args = append(args, spec)
 	}
-	out, err := r.run(ctx, nil, nil, args...)
+	out, err := r.runAt(ctx, []string{commit}, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +285,7 @@ func (r *Repo) Log(ctx context.Context, rev, grep string, firstParent bool) ([]C
 		args = append(args, "--fixed-strings", "--grep="+grep)
 	}
 	args = append(args, rev, "--")
-	out, err := r.run(ctx, nil, nil, args...)
+	out, err := r.runAt(ctx, []string{rev}, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -301,11 +313,11 @@ func (r *Repo) Log(ctx context.Context, rev, grep string, firstParent bool) ([]C
 }
 
 func (r *Repo) CommitInfo(ctx context.Context, sha string) (Commit, error) {
-	out, err := r.Git(ctx, "show", "-s", "--format=%H%x01%P%x01%cI%x01%B", sha)
+	out, err := r.runAt(ctx, []string{sha}, "show", "-s", "--format=%H%x01%P%x01%cI%x01%B", sha)
 	if err != nil {
 		return Commit{}, err
 	}
-	f := strings.SplitN(out, "\x01", 4)
+	f := strings.SplitN(strings.TrimRight(string(out), "\n"), "\x01", 4)
 	if len(f) != 4 {
 		return Commit{}, fmt.Errorf("unexpected commit format for %s", sha)
 	}
@@ -315,7 +327,7 @@ func (r *Repo) CommitInfo(ctx context.Context, sha string) (Commit, error) {
 
 // IsAncestor reports whether a is an ancestor of b.
 func (r *Repo) IsAncestor(ctx context.Context, a, b string) bool {
-	_, err := r.run(ctx, nil, nil, "merge-base", "--is-ancestor", a, b)
+	_, err := r.runAt(ctx, []string{a, b}, "merge-base", "--is-ancestor", a, b)
 	return err == nil
 }
 
