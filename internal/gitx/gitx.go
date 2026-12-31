@@ -106,7 +106,18 @@ func (r *Repo) ListTree(ctx context.Context, commit, dir string, recursive bool)
 	} else {
 		args = append(args, spec)
 	}
-	out, err := r.runAt(ctx, []string{commit}, args...)
+	// The tree can be gone while the commit is still there, so a kept list needs both.
+	listed := commit + "^{tree}"
+	if dir != "" {
+		listed = commit + ":" + strings.TrimSuffix(dir, "/")
+	}
+	var out []byte
+	var err error
+	if o, ok := r.read(ctx, "info", listed); ok && o.sha != "" {
+		out, err = r.runAt(ctx, []string{commit}, args...)
+	} else {
+		out, err = r.run(ctx, nil, nil, args...)
+	}
 	if err != nil {
 		return nil, err
 	}

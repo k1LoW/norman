@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -158,6 +159,115 @@ func TestReadsDoNotTakeANameForAShorterOne(t *testing.T) {
 	for _, p := range []string{"b\r", "b\x00c"} {
 		if ok, err := r.Exists(t.Context(), sha, p); err != nil || ok {
 			t.Errorf("Exists(%q) = %v, %v", p, ok, err)
+		}
+	}
+}
+
+func TestReadsFailForARepositoryThatIsGone(t *testing.T) {
+	const ref = "refs/heads/main"
+	r := newRepo(t)
+	sha := commit(t, r, "", "first", Change{Path: "file", Data: []byte("x")})
+	if err := r.UpdateRef(t.Context(), ref, sha, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Log(t.Context(), sha, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Resolve(t.Context(), ref); err != nil || got != sha {
+		t.Fatalf("Resolve = %q, %v", got, err)
+	}
+	if err := os.Rename(r.Dir, r.Dir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Resolve(t.Context(), ref); err == nil {
+		t.Errorf("Resolve = %q; want an error", got)
+	}
+	if cs, err := r.Log(t.Context(), sha, "", false); err == nil {
+		t.Errorf("Log = %d commits; want an error", len(cs))
+	}
+	if err := os.Rename(r.Dir+".away", r.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Resolve(t.Context(), ref); err != nil || got != sha {
+		t.Errorf("Resolve after it is back = %q, %v", got, err)
+	}
+}
+
+func TestReadsSeeReplacedAndPrunedCommits(t *testing.T) {
+	r := newRepo(t)
+	first := commit(t, r, "", "first", Change{Path: "file", Data: []byte("x")})
+	second := commit(t, r, first, "second")
+	git := func(args ...string) {
+		t.Helper()
+		if _, err := r.Git(t.Context(), args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logged := func(rev string, want int) {
+		t.Helper()
+		cs, err := r.Log(t.Context(), rev, "", false)
+		if want == 0 && err == nil {
+			t.Errorf("Log = %d commits; want an error", len(cs))
+		} else if want != 0 && (err != nil || len(cs) != want) {
+			t.Errorf("Log = %d commits, %v; want %d", len(cs), err, want)
+		}
+	}
+	message := func(want string) {
+		t.Helper()
+		if c, err := r.CommitInfo(t.Context(), second); err != nil || strings.TrimSpace(c.Message) != want {
+			t.Errorf("CommitInfo = %q, %v; want %q", c.Message, err, want)
+		}
+	}
+	logged(second, 2)
+	message("second")
+	git("replace", second, first)
+	logged(second, 1)
+	message("first")
+	// A replace ref that is packed is removed by rewriting packed-refs alone.
+	git("pack-refs", "--all")
+	message("first")
+	git("replace", "-d", second)
+	logged(second, 2)
+	message("second")
+
+	// A loose object.
+	git("prune", "--expire=now")
+	logged(second, 0)
+
+	// A packed one, which the git kept for reads has open.
+	third := commit(t, r, "", "third", Change{Path: "file", Data: []byte("y")})
+	git("update-ref", "refs/heads/main", third)
+	git("repack", "-adq")
+	logged(third, 1)
+	if ok, err := r.Exists(t.Context(), third, "file"); err != nil || !ok {
+		t.Fatalf("Exists = %v, %v", ok, err)
+	}
+	git("update-ref", "-d", "refs/heads/main")
+	git("-c", "gc.reflogExpire=now", "-c", "gc.reflogExpireUnreachable=now", "gc", "--quiet", "--prune=now")
+	logged(third, 0)
+	if ok, err := r.Exists(t.Context(), third, "file"); err != nil || ok {
+		t.Errorf("Exists of a pruned commit = %v, %v", ok, err)
+	}
+}
+
+func TestListTreeFailsForATreeThatIsGone(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "files", Change{Path: "dir/file", Data: []byte("x")})
+	for _, dir := range []string{"", "dir"} {
+		if es, err := r.ListTree(t.Context(), sha, dir, true); err != nil || len(es) != 1 {
+			t.Fatalf("ListTree(%q) = %v, %v", dir, es, err)
+		}
+	}
+	for dir, rev := range map[string]string{"dir": sha + ":dir", "": sha + "^{tree}"} {
+		tree, err := r.Git(t.Context(), "rev-parse", rev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(r.Dir, "objects", tree[:2], tree[2:])); err != nil {
+			t.Fatal(err)
+		}
+		if es, err := r.ListTree(t.Context(), sha, dir, true); err == nil {
+			t.Errorf("ListTree(%q) = %v; want an error", dir, es)
 		}
 	}
 }
