@@ -21,6 +21,8 @@ type reader struct {
 	cmd *exec.Cmd
 	in  io.WriteCloser
 	out *bufio.Reader
+	// fresh is set until the first answer of cmd has been asked for.
+	fresh bool
 }
 
 // object is what the reader answers, the zero object for a name that does not exist. data is set
@@ -47,7 +49,13 @@ func (r *Repo) read(ctx context.Context, command, name string) (o object, ok boo
 	}
 	p := b.cmd.Process
 	stop := context.AfterFunc(ctx, func() { _ = p.Kill() })
-	o, err := b.ask(command, name)
+	var err error
+	if b.fresh {
+		err = b.skipStartup()
+	}
+	if err == nil {
+		o, err = b.ask(command, name)
+	}
 	if !stop() || err != nil {
 		b.close()
 		return object{}, false
@@ -72,8 +80,28 @@ func (r *reader) start(repo *Repo) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	r.cmd, r.in, r.out = cmd, in, bufio.NewReader(out)
+	r.cmd, r.in, r.out, r.fresh = cmd, in, bufio.NewReader(out), true
 	return nil
+}
+
+// skipStartup discards what git says as it starts, such as a warning about a deprecated config key,
+// which ask would take for part of its first answer. It asks for a ref that does not exist and
+// drops every line up to that answer.
+func (r *reader) skipStartup() error {
+	const name = "refs/norman/startup"
+	if _, err := io.WriteString(r.in, "info "+name+"\n"); err != nil {
+		return err
+	}
+	for {
+		line, err := r.out.ReadString('\n')
+		if err != nil {
+			return err
+		}
+		if line == name+" missing\n" {
+			r.fresh = false
+			return nil
+		}
+	}
 }
 
 func (r *reader) ask(command, name string) (object, error) {

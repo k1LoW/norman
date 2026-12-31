@@ -125,3 +125,23 @@ func TestReadFile(t *testing.T) {
 	}
 	check()
 }
+
+func TestReadsKeepOneGitThatWarnsAsItStarts(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "files", Change{Path: "file", Data: []byte("x")})
+	config := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(config, []byte("[core]\n\tfsyncObjectFiles = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.Env = []string{"GIT_CONFIG_GLOBAL=" + config}
+	read := func() *exec.Cmd {
+		t.Helper()
+		if got, ok, err := r.ReadFile(t.Context(), sha, "file"); err != nil || !ok || string(got) != "x" {
+			t.Fatalf("ReadFile = %q, %v, %v", got, ok, err)
+		}
+		return r.reader.cmd
+	}
+	if first := read(); first == nil || read() != first {
+		t.Error("the git kept for reads was given up")
+	}
+}
