@@ -36,7 +36,9 @@ type object struct {
 // plain answer, as for a broken ref or a git that cannot start. The caller then runs a git of its
 // own, whose exit status and stderr say what is wrong.
 func (r *Repo) read(ctx context.Context, command, name string) (o object, ok bool) {
-	if ctx.Err() != nil || strings.Contains(name, "\n") {
+	// A request is one line, so git would read a name with a newline as two. It also drops a CR at
+	// the end of the line and cuts a name at a NUL, which would answer for another name.
+	if ctx.Err() != nil || strings.ContainsAny(name, "\n\x00") || strings.HasSuffix(name, "\r") {
 		return object{}, false
 	}
 	b := &r.reader

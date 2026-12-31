@@ -145,3 +145,19 @@ func TestReadsKeepOneGitThatWarnsAsItStarts(t *testing.T) {
 		t.Error("the git kept for reads was given up")
 	}
 }
+
+func TestReadsDoNotTakeANameForAShorterOne(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "files",
+		Change{Path: "a", Data: []byte("plain")},
+		Change{Path: "a\r", Data: []byte("with CR")},
+		Change{Path: "b", Data: []byte("plain")})
+	if got, ok, err := r.ReadFile(t.Context(), sha, "a\r"); err != nil || !ok || string(got) != "with CR" {
+		t.Errorf("ReadFile = %q, %v, %v", got, ok, err)
+	}
+	for _, p := range []string{"b\r", "b\x00c"} {
+		if ok, err := r.Exists(t.Context(), sha, p); err != nil || ok {
+			t.Errorf("Exists(%q) = %v, %v", p, ok, err)
+		}
+	}
+}
