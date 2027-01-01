@@ -2,6 +2,7 @@ package gitx
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -350,5 +351,88 @@ func TestReadsKeepOneGitThatWarnsAtEveryLookup(t *testing.T) {
 	}
 	if first := read(); first == nil || read() != first {
 		t.Error("the git kept for reads was given up")
+	}
+}
+
+// Each change is to a file that a running git does not read again, or to one that its output
+// depends on.
+func TestReadsAnswerAsAGitStartedForThem(t *testing.T) {
+	write := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, change := range map[string]func(t *testing.T, r *Repo, global, first, second string){
+		"shallow": func(t *testing.T, r *Repo, _, _, second string) {
+			write(t, filepath.Join(r.Dir, "shallow"), second+"\n")
+		},
+		"grafts": func(t *testing.T, r *Repo, _, _, second string) {
+			write(t, filepath.Join(r.Dir, "info", "grafts"), second+"\n")
+		},
+		"global config": func(t *testing.T, _ *Repo, global, _, _ string) {
+			write(t, global, "[core]\n\tuseReplaceRefs = false\n")
+		},
+		"replace ref written in place": func(t *testing.T, r *Repo, _, first, second string) {
+			write(t, filepath.Join(r.Dir, "refs", "replace", second), second+"\n")
+		},
+		"removed ancestor": func(t *testing.T, r *Repo, _, first, _ string) {
+			if err := os.Remove(filepath.Join(r.Dir, "objects", first[:2], first[2:])); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			global := filepath.Join(t.TempDir(), "gitconfig")
+			write(t, global, "")
+			r := newRepo(t)
+			r.Env = []string{"GIT_CONFIG_GLOBAL=" + global}
+			first := commit(t, r, "", "first", Change{Path: "file", Data: []byte("one")})
+			second := commit(t, r, first, "second", Change{Path: "file", Data: []byte("two")})
+			if name == "global config" || name == "replace ref written in place" {
+				if _, err := r.Git(t.Context(), "replace", second, first); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(r *Repo) string {
+				data, ok, err := r.ReadFile(t.Context(), second, "file")
+				cs, lerr := r.Log(t.Context(), second, "", false)
+				return fmt.Sprintf("%q %v %v, log of %d %v", data, ok, err != nil, len(cs), lerr != nil)
+			}
+			own := func() string {
+				o := Open(r.Dir)
+				o.Env = r.Env
+				defer o.Close()
+				return read(o)
+			}
+			before := read(r)
+			change(t, r, global, first, second)
+			want := own()
+			if want == before {
+				t.Fatalf("the change makes no difference: %s", want)
+			}
+			if got := read(r); got != want {
+				t.Errorf("read = %s; want %s", got, want)
+			}
+		})
+	}
+}
+
+func TestReadsSeeAnAlternateRemoved(t *testing.T) {
+	other := newRepo(t)
+	sha := commit(t, other, "", "files", Change{Path: "file", Data: []byte("x")})
+	r := newRepo(t)
+	alternates := filepath.Join(r.Dir, "objects", "info", "alternates")
+	if err := os.WriteFile(alternates, []byte(filepath.Join(other.Dir, "objects")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.Exists(t.Context(), sha, "file"); err != nil || !ok {
+		t.Fatalf("Exists = %v, %v", ok, err)
+	}
+	if err := os.Remove(alternates); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := r.Exists(t.Context(), sha, "file"); err != nil || ok {
+		t.Errorf("Exists = %v, %v; want false", ok, err)
 	}
 }

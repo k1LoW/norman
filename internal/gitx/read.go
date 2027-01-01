@@ -26,7 +26,7 @@ type reader struct {
 	// seen is the repository as of the last read. It outlives git.
 	seen stamp
 	// unkept is set when no git may be kept for seen.
-	unkept bool
+	unkept, checked bool
 }
 
 // batch is the running git.
@@ -44,12 +44,17 @@ type batch struct {
 }
 
 // stamp is the state of the files of a repository whose change a running git can miss. It keeps
-// packs open, so it still reads pruned objects, and it loads the config and the replace refs only
-// once. It also answers "missing", with no complaint, for a repository that was moved away or cannot
+// packs open, so it still reads pruned objects, and it loads the config, the replace refs, the
+// shallow list, the grafts and the alternates only once. It also answers "missing", with no complaint, for a repository that was moved away or cannot
 // be read.
-type stamp [6]os.FileInfo
+type stamp [9]os.FileInfo
 
-var stampPaths = [...]string{"HEAD", "objects/pack", "refs/replace", "packed-refs", "reftable/tables.list", "config"}
+var stampPaths = [...]string{
+	"HEAD", "objects/pack", "refs/replace", "packed-refs", "reftable/tables.list", "config",
+	"shallow", "info/grafts", alternates,
+}
+
+const alternates = "objects/info/alternates"
 
 // stampOf fails when dir cannot be read as a repository. A path other than HEAD need not exist.
 func stampOf(dir string) (s stamp, err error) {
@@ -92,8 +97,28 @@ func (r *Repo) refresh() bool {
 		return true
 	}
 	r.reader.close()
-	r.reader.seen, r.reader.unkept = now, false
+	r.reader.seen, r.reader.checked = now, false
 	return false
+}
+
+// keepable reports whether a git may be kept for the repository as it is now. Replace refs are
+// not allowed, since whether git follows them is up to config files anywhere on the machine, and a
+// ref file written in place leaves no trace in the stamp. Nor are alternates, whose own packs the
+// stamp does not cover. A ledger that norman made has neither. The caller holds the lock.
+func (r *Repo) keepable(ctx context.Context) bool {
+	b := &r.reader
+	if b.checked {
+		return !b.unkept
+	}
+	if _, err := os.Stat(filepath.Join(r.Dir, alternates)); !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	out, err := r.run(ctx, nil, nil, "for-each-ref", "--count=1", "refs/replace/")
+	if err != nil {
+		return false
+	}
+	b.checked, b.unkept = true, len(out) > 0
+	return !b.unkept
 }
 
 // object is what the reader answers, the zero object for a name that does not exist. data is set
@@ -117,14 +142,14 @@ func (r *Repo) read(ctx context.Context, command, name string) (o object, ok boo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r.refresh()
-	if b.unkept {
+	if !r.keepable(ctx) {
 		return object{}, false
 	}
 	if b.git == nil {
 		git, err := r.startBatch(ctx)
 		// Git would fail the same way at every read.
 		if errors.Is(err, errUnreadable) {
-			b.unkept = true
+			b.checked, b.unkept = true, true
 		}
 		if err != nil {
 			return object{}, false
