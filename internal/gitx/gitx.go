@@ -24,7 +24,6 @@ type Repo struct {
 	Env []string
 
 	reader reader
-	memo   memo
 }
 
 func Open(dir string) *Repo { return &Repo{Dir: dir} }
@@ -106,18 +105,7 @@ func (r *Repo) ListTree(ctx context.Context, commit, dir string, recursive bool)
 	} else {
 		args = append(args, spec)
 	}
-	// The tree can be gone while the commit is still there, so a kept list needs both.
-	listed := commit + "^{tree}"
-	if dir != "" {
-		listed = commit + ":" + strings.TrimSuffix(dir, "/")
-	}
-	var out []byte
-	var err error
-	if o, ok := r.read(ctx, "info", listed); ok && o.sha != "" {
-		out, err = r.runAt(ctx, []string{commit}, args...)
-	} else {
-		out, err = r.run(ctx, nil, nil, args...)
-	}
+	out, err := r.run(ctx, nil, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +284,7 @@ func (r *Repo) Log(ctx context.Context, rev, grep string, firstParent bool) ([]C
 		args = append(args, "--fixed-strings", "--grep="+grep)
 	}
 	args = append(args, rev, "--")
-	out, err := r.runAt(ctx, []string{rev}, args...)
+	out, err := r.run(ctx, nil, nil, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -324,11 +312,11 @@ func (r *Repo) Log(ctx context.Context, rev, grep string, firstParent bool) ([]C
 }
 
 func (r *Repo) CommitInfo(ctx context.Context, sha string) (Commit, error) {
-	out, err := r.runAt(ctx, []string{sha}, "show", "-s", "--format=%H%x01%P%x01%cI%x01%B", sha)
+	out, err := r.Git(ctx, "show", "-s", "--format=%H%x01%P%x01%cI%x01%B", sha)
 	if err != nil {
 		return Commit{}, err
 	}
-	f := strings.SplitN(strings.TrimRight(string(out), "\n"), "\x01", 4)
+	f := strings.SplitN(out, "\x01", 4)
 	if len(f) != 4 {
 		return Commit{}, fmt.Errorf("unexpected commit format for %s", sha)
 	}
@@ -338,7 +326,7 @@ func (r *Repo) CommitInfo(ctx context.Context, sha string) (Commit, error) {
 
 // IsAncestor reports whether a is an ancestor of b.
 func (r *Repo) IsAncestor(ctx context.Context, a, b string) bool {
-	_, err := r.runAt(ctx, []string{a, b}, "merge-base", "--is-ancestor", a, b)
+	_, err := r.run(ctx, nil, nil, "merge-base", "--is-ancestor", a, b)
 	return err == nil
 }
 

@@ -271,3 +271,21 @@ func TestListTreeFailsForATreeThatIsGone(t *testing.T) {
 		}
 	}
 }
+
+func TestListTreeFailsForANestedTreeThatIsGone(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "files", Change{Path: "dir/sub/file", Data: []byte("x")})
+	if es, err := r.ListTree(t.Context(), sha, "dir", true); err != nil || len(es) != 1 {
+		t.Fatalf("ListTree = %v, %v", es, err)
+	}
+	tree, err := r.Git(t.Context(), "rev-parse", sha+":dir/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(r.Dir, "objects", tree[:2], tree[2:])); err != nil {
+		t.Fatal(err)
+	}
+	if es, err := r.ListTree(t.Context(), sha, "dir", true); err == nil {
+		t.Errorf("ListTree = %v; want an error", es)
+	}
+}

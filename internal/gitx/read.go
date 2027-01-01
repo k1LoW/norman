@@ -72,7 +72,7 @@ func sameStamp(s, t stamp) bool {
 	return true
 }
 
-// refresh gives up the git and the memo when the repository is no longer the one they have read.
+// refresh gives up the git when the repository is no longer the one it has read.
 // It reports whether that one is still there. The caller holds the lock of the reader.
 func (r *Repo) refresh() bool {
 	now, err := stampOf(r.Dir)
@@ -81,7 +81,6 @@ func (r *Repo) refresh() bool {
 	}
 	r.reader.close()
 	r.reader.seen = now
-	r.memo.clear()
 	return false
 }
 
@@ -220,66 +219,3 @@ func (r *Repo) Close() {
 }
 
 var shaRe = regexp.MustCompile(`^[0-9a-f]{40}$`)
-
-// maxMemo bounds the bytes kept in a memo. Every new head of a job adds its whole log.
-const maxMemo = 16 << 20
-
-// memo keeps the output of git commands whose answer stays the same as long as the repository
-// does. refresh clears it.
-type memo struct {
-	mu   sync.Mutex
-	size int
-	// gen counts the clears, so that an output made before one is not kept after it.
-	gen int
-	m   map[string][]byte
-}
-
-func (m *memo) clear() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.m, m.size = nil, 0
-	m.gen++
-}
-
-// runAt is run for a command that depends on nothing but revs. When they are all commit IDs, and
-// not refs, its output is kept. A failure is not, since a fetch can bring the missing object.
-// Callers must not modify the output.
-func (r *Repo) runAt(ctx context.Context, revs []string, args ...string) ([]byte, error) {
-	for _, rev := range revs {
-		// Asking for the object also refreshes the memo, and catches one pruned as a loose file,
-		// which leaves no trace in the stamp.
-		if !shaRe.MatchString(rev) {
-			return r.run(ctx, nil, nil, args...)
-		}
-		if o, ok := r.read(ctx, "info", rev); !ok || o.sha == "" {
-			return r.run(ctx, nil, nil, args...)
-		}
-	}
-	key := strings.Join(args, "\x00")
-	c := &r.memo
-	c.mu.Lock()
-	out, ok := c.m[key]
-	gen := c.gen
-	c.mu.Unlock()
-	if ok {
-		return out, nil
-	}
-	out, err := r.run(ctx, nil, nil, args...)
-	if err != nil {
-		return out, err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	n := len(key) + len(out)
-	if c.gen != gen || n > maxMemo {
-		return out, nil
-	}
-	if c.m == nil || c.size+n > maxMemo {
-		c.m, c.size = map[string][]byte{}, 0
-	}
-	if _, ok := c.m[key]; !ok {
-		c.m[key] = out
-		c.size += n
-	}
-	return out, nil
-}
