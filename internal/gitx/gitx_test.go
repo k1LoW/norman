@@ -26,6 +26,15 @@ func newRepo(t *testing.T) *Repo {
 	return r
 }
 
+// keepsGit reports whether the git of this machine lets one be kept for reads. An older one, as
+// before 2.42, does not name its config files.
+func keepsGit(t *testing.T) bool {
+	t.Helper()
+	err := exec.Command("git", "var", "GIT_CONFIG_GLOBAL").Run()
+	var ee *exec.ExitError
+	return !errors.As(err, &ee) || ee.ExitCode() != 129
+}
+
 func commit(t *testing.T, r *Repo, parent, msg string, changes ...Change) string {
 	t.Helper()
 	var parents []string
@@ -126,6 +135,9 @@ func TestReadFile(t *testing.T) {
 	check()
 	r.Close()
 	check()
+	if !keepsGit(t) {
+		return
+	}
 	// The git process dies on its own, as when something outside norman kills it.
 	if err := r.reader.git.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
@@ -148,7 +160,7 @@ func TestReadsKeepOneGitThatWarnsAsItStarts(t *testing.T) {
 		}
 		return r.reader.git
 	}
-	if first := read(); first == nil || read() != first {
+	if first := read(); (first != nil) != keepsGit(t) || read() != first {
 		t.Error("the git kept for reads was given up")
 	}
 }
@@ -441,12 +453,15 @@ func TestReadsKeepOneGitThatWarnsAtEveryLookup(t *testing.T) {
 		}
 		return r.reader.git
 	}
-	if first := read(); first == nil || read() != first {
+	if first := read(); (first != nil) != keepsGit(t) || read() != first {
 		t.Error("the git kept for reads was given up")
 	}
 }
 
 func TestADroppedRepoLeavesNoGit(t *testing.T) {
+	if !keepsGit(t) {
+		t.Skip("no git is kept")
+	}
 	dir := newRepo(t).Dir
 	git := func() *exec.Cmd {
 		r := Open(dir)
@@ -519,8 +534,8 @@ func TestReadsKeepNoGitForObjectsElsewhere(t *testing.T) {
 		}
 	}
 	resolve()
-	if r.reader.git == nil {
-		t.Fatal("no git is kept")
+	if (r.reader.git != nil) != keepsGit(t) {
+		t.Fatalf("a git is kept: %v", r.reader.git != nil)
 	}
 	r.Env = []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + t.TempDir()}
 	resolve()
@@ -558,8 +573,8 @@ func TestReadsFailForAConfigOutsideTheRepositoryThatIsBroken(t *testing.T) {
 				t.Fatalf("Resolve = %q, %v", got, err)
 			}
 			git := r.reader.git
-			if git == nil {
-				t.Fatal("no git is kept")
+			if (git != nil) != keepsGit(t) {
+				t.Fatalf("a git is kept: %v", git != nil)
 			}
 			if _, err := r.Resolve(t.Context(), sha); err != nil || r.reader.git != git {
 				t.Fatalf("the git is not kept: %v", err)
@@ -567,7 +582,7 @@ func TestReadsFailForAConfigOutsideTheRepositoryThatIsBroken(t *testing.T) {
 			if tt.broken == "unmet" {
 				// A new git does not read it, so the reader only has to start over.
 				write(tt.broken, "[x]\n\ty = 1\n")
-				if _, err := r.Resolve(t.Context(), sha); err != nil || r.reader.git == git {
+				if _, err := r.Resolve(t.Context(), sha); err != nil || keepsGit(t) && r.reader.git == git {
 					t.Errorf("the git is still kept: %v", err)
 				}
 				return
@@ -659,11 +674,11 @@ func TestReadsSeeAConfigThatChangesWhileItsFilesAreListed(t *testing.T) {
 	}
 	// A git that switches the include right after it has first listed the config.
 	write("git", fmt.Sprintf(`#!/bin/sh
-"%s" "$@"
+%[1]q "$@"
 s=$?
-if [ "$1" = config ] && [ -e "%s/next" ]; then mv "%s/next" "%s/global"; fi
+if [ "$1" = config ] && [ -e %[2]q ]; then mv %[2]q %[3]q; fi
 exit $s
-`, git, dir, dir, dir), 0o700)
+`, git, filepath.Join(dir, "next"), filepath.Join(dir, "global")), 0o700)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	r.Env = []string{"GIT_CONFIG_GLOBAL=" + filepath.Join(dir, "global")}
 	resolve := func() {
