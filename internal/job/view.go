@@ -57,6 +57,18 @@ type StartedData struct {
 	Checked bool `json:"checked,omitempty"`
 }
 
+// IssueStartedData is the data of issue.started.
+type IssueStartedData struct {
+	WorkflowRev string `json:"workflow_rev"`
+	// Node is recorded so that a later retry or clean of the job goes to the node whose disk and
+	// Herdr hold what the job left.
+	Node string `json:"node,omitempty"`
+	// LedgerLink marks a job whose w.ledger is reached through its link under rev/jobs/. A job first
+	// started by a server from before the link has none and keeps rev/<workflow_rev>/, which its
+	// recorded args name, so that it still replays after an upgrade.
+	LedgerLink bool `json:"ledger_link,omitempty"`
+}
+
 type DeliveredData struct {
 	Seq      int    `json:"seq"`
 	Attempt  string `json:"attempt"`
@@ -206,6 +218,8 @@ type View struct {
 	LastWaiting    time.Time // last issue.waiting
 	LastWaitingIdx int       // its position, unless it is for a screen met after an ask-back
 	Cleaned        bool
+	// LedgerLink is IssueStartedData.LedgerLink of the first start.
+	LedgerLink bool
 	// Parked is set from when norman closes the panes and tab of a job waiting in external or for
 	// a human until a step opens new ones, also when the job has stopped waiting by then. A
 	// finished job is never parked.
@@ -250,6 +264,9 @@ func Build(is *ledger.Issue, ref, head string, evs []ledger.EventCommit) *View {
 			// Use the first start because replay after a retry must see the same clock as the first run.
 			if v.StartedAt.IsZero() {
 				v.StartedAt = e.Time
+				// The first start decides, because the recorded args hold the path it gave.
+				var d IssueStartedData
+				v.LedgerLink = e.Decode(&d) == nil && d.LedgerLink
 			}
 		case ledger.EvStepStarted:
 			// An ask-back belongs to the step whose question it was about, which may have ended
@@ -915,7 +932,27 @@ func (p Paths) StepDir(id string, seq int) string { //nostyle:recvtype
 	return filepath.Join(p.State, "jobs", id, "steps", strconv.Itoa(seq))
 }
 func (p Paths) RevDir(sha string) string      { return filepath.Join(p.State, "rev", sha) }       //nostyle:recvtype
+func (p Paths) RevRoot() string               { return filepath.Join(p.State, "rev") }            //nostyle:recvtype
 func (p Paths) SessionDir(uuid string) string { return filepath.Join(p.State, "sessions", uuid) } //nostyle:recvtype
+
+// linkedName is the directory w.ledger names. It is a real directory reached through a link,
+// because find, grep -r and cp -R do not follow a link that is their operand.
+const linkedName = "ledger"
+
+// LinkedExport is the export of sha that the ledger links of jobs lead to.
+func (p Paths) LinkedExport(sha string) string { //nostyle:recvtype
+	return filepath.Join(p.State, "rev", "linked", sha, linkedName)
+}
+
+// LedgerLink is the link of job id to the directory holding the LinkedExport of its revision.
+func (p Paths) LedgerLink(id string) string { //nostyle:recvtype
+	return filepath.Join(p.State, "rev", "jobs", id)
+}
+
+// LedgerPath is w.ledger of a job with a ledger link.
+func (p Paths) LedgerPath(id string) string { //nostyle:recvtype
+	return filepath.Join(p.LedgerLink(id), linkedName)
+}
 func (p Paths) Settings(uuid string) string { //nostyle:recvtype
 	return filepath.Join(p.State, "sessions", uuid, "settings.json")
 }

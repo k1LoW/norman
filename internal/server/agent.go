@@ -1202,8 +1202,10 @@ func (s *Server) writeSettings(ctx context.Context, a *agentCtx, rev string) (st
 	for _, d := range a.args.AddDirs {
 		allow = append(allow, edit(d))
 	}
-	allow = append(allow, "Read(/"+filepath.Clean(s.Paths.RevDir(a.v.Issue.WorkflowRev))+"/**)")
-	deny = append(deny, edit(filepath.Join(s.Paths.State, "rev")))
+	// The whole root, because a claude left open across a retry keeps these settings while the
+	// job's ledger link moves to another export.
+	allow = append(allow, "Read(/"+filepath.Clean(s.Paths.RevRoot())+"/**)")
+	deny = append(deny, edit(s.Paths.RevRoot()))
 	perms["allow"], perms["deny"] = allow, deny
 	// auto turns into manual mode when it is unavailable, and falls back to prompting after
 	// repeated classifier denials. A prompt in the pane stalls the job, so refuse instead and

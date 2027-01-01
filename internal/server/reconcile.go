@@ -246,7 +246,7 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		}
 	}
 	_, err = ops.Emit(ctx, s.L, ledger.JobRef(is.ID), ledger.CommitOptions{CreateFrom: mainHead, MustNotExist: true},
-		ledger.EvIssueStarted, is.ID, is.Subject, startedData(mainHead, s.L.Node), func(tx *ledger.Tx, cur *ledger.Issue) error {
+		ledger.EvIssueStarted, is.ID, is.Subject, job.IssueStartedData{WorkflowRev: mainHead, Node: s.L.Node, LedgerLink: true}, func(tx *ledger.Tx, cur *ledger.Issue) error {
 			// Canceled since the pass listed it, before the issue lock was taken.
 			if cur.State != ledger.StateQueued {
 				return ledger.ErrAbort
@@ -275,16 +275,6 @@ func (s *Server) startJob(ctx context.Context, is *ledger.Issue) error {
 		s.logf(slog.LevelInfo, "started", "job", ledger.ShortID(is.ID), "workflow", is.Workflow, "subject", is.Subject)
 	}
 	return err
-}
-
-// startedData is the data of issue.started. The node is recorded so that a later retry or clean of
-// the job goes to the node whose disk and Herdr hold what the job left.
-func startedData(rev, node string) map[string]any {
-	d := map[string]any{"workflow_rev": rev}
-	if node != "" {
-		d["node"] = node
-	}
-	return d
 }
 
 // reconcileJob is one reconcile step for a running job.
@@ -340,11 +330,11 @@ func (s *Server) reconcileJob(ctx context.Context, id string) error {
 // env builds what the workflow sees.
 func (s *Server) env(ctx context.Context, v *job.View) (workflow.Env, error) {
 	is := v.Issue
-	revDir, err := s.exportRev(ctx, is.WorkflowRev)
+	ledgerPath, err := s.ledgerDir(ctx, v)
 	if err != nil {
 		return workflow.Env{}, err
 	}
-	e := workflow.Env{Subject: is.Subject, SubjectRaw: is.SubjectRaw, Params: is.Params, Ledger: revDir, Request: s.request(ctx, v)}
+	e := workflow.Env{Subject: is.Subject, SubjectRaw: is.SubjectRaw, Params: is.Params, Ledger: ledgerPath, Request: s.request(ctx, v)}
 	if e.SubjectRaw == "" {
 		e.SubjectRaw = is.Subject // filed before subject_raw was recorded
 	}
@@ -382,17 +372,58 @@ func (s *Server) request(ctx context.Context, v *job.View) string {
 	return ledger.Request(v.Issue.Body)
 }
 
-// exportRev writes playbooks/ and settings/ at rev to rev/<sha>/ once; it is never rewritten.
+// ledgerDir exports the job's workflow_rev and returns the path w.ledger gives. Step args are
+// compared as strings on replay, so the path must not change when a retry moves workflow_rev.
+func (s *Server) ledgerDir(ctx context.Context, v *job.View) (string, error) {
+	rev := v.Issue.WorkflowRev
+	// A job with a link needs this export too, for the system prompt its claude is launched with.
+	dir, err := s.exportRev(ctx, rev)
+	if err != nil || !v.LedgerLink {
+		return dir, err
+	}
+	linked := s.Paths.LinkedExport(rev)
+	if err := s.export(ctx, rev, linked); err != nil {
+		return "", err
+	}
+	link, path := s.Paths.LedgerLink(v.Issue.ID), s.Paths.LedgerPath(v.Issue.ID)
+	target, err := filepath.Rel(filepath.Dir(link), filepath.Dir(linked))
+	if err != nil {
+		return "", err
+	}
+	if cur, err := os.Readlink(link); err == nil && cur == target {
+		return path, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		return "", err
+	}
+	// Renamed into place, so that a claude still open from before a retry never finds it missing.
+	tmp := link + ".tmp-" + uuid.NewString()[:8]
+	if err := os.Symlink(target, tmp); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, link); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return path, nil
+}
+
+// exportRev exports rev to rev/<sha>/ and returns that directory.
 func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
 	dir := s.Paths.RevDir(rev)
+	return dir, s.export(ctx, rev, dir)
+}
+
+// export writes playbooks/ and settings/ at rev to dir once; it is never rewritten.
+func (s *Server) export(ctx context.Context, rev, dir string) error {
 	if _, err := os.Stat(dir); err == nil {
-		return dir, nil
+		return nil
 	}
 	tmp := dir + ".tmp-" + uuid.NewString()[:8]
 	for _, top := range []string{"playbooks", "settings"} {
 		entries, err := s.L.Repo.ListTree(ctx, rev, top, true)
 		if err != nil {
-			return "", err
+			return err
 		}
 		for _, e := range entries {
 			if e.Type != "blob" {
@@ -400,28 +431,28 @@ func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
 			}
 			data, _, err := s.L.Repo.ReadFile(ctx, rev, e.Path)
 			if err != nil {
-				return "", err
+				return err
 			}
 			p := filepath.Join(tmp, filepath.FromSlash(e.Path))
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return "", err
+				return err
 			}
 			if err := os.WriteFile(p, data, 0o444); err != nil { //nolint:gosec // a read-only export that workers and tools read
-				return "", err
+				return err
 			}
 		}
 	}
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.Rename(tmp, dir); err != nil {
 		os.RemoveAll(tmp)
 		if _, statErr := os.Stat(dir); statErr == nil {
-			return dir, nil
+			return nil
 		}
-		return "", err
+		return err
 	}
-	return dir, nil
+	return nil
 }
 
 // startStep commits step.started, the intent, before anything is done.
@@ -578,11 +609,15 @@ func (s *Server) completeJob(ctx context.Context, v *job.View) error {
 	return nil
 }
 
-// removeScratch frees the disk a finished job's scratch files take. A failure is only logged,
-// because the job's record is already final and a leftover file costs nothing but disk.
+// removeScratch frees the disk a finished job's scratch files take and removes its ledger link,
+// not the export the link points at. A failure is only logged, because the job's record is already
+// final and a leftover file costs nothing but disk.
 func (s *Server) removeScratch(id string) {
 	if err := s.Paths.RemoveScratch(id); err != nil {
 		s.logf(slog.LevelWarn, "remove job scratch", "job", ledger.ShortID(id), "err", err)
+	}
+	if err := os.Remove(s.Paths.LedgerLink(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		s.logf(slog.LevelWarn, "remove job ledger link", "job", ledger.ShortID(id), "err", err)
 	}
 }
 
