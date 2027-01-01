@@ -85,7 +85,7 @@ func sameStamp(s, t stamp) bool {
 			}
 			continue
 		}
-		if !os.SameFile(a, b) || !a.ModTime().Equal(b.ModTime()) || a.Size() != b.Size() {
+		if !os.SameFile(a, b) || !a.ModTime().Equal(b.ModTime()) || a.Size() != b.Size() || a.Mode() != b.Mode() {
 			return false
 		}
 	}

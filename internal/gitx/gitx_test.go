@@ -464,3 +464,24 @@ func TestADroppedRepoLeavesNoGit(t *testing.T) {
 	}
 	t.Error("the git kept for reads is still there")
 }
+
+func TestReadsFailForAConfigThatCannotBeRead(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads a file of any mode")
+	}
+	r := newRepo(t)
+	sha := commit(t, r, "", "first")
+	if err := r.UpdateRef(t.Context(), "refs/heads/main", sha, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Resolve(t.Context(), "refs/heads/main"); err != nil || got != sha {
+		t.Fatalf("Resolve = %q, %v", got, err)
+	}
+	config := filepath.Join(r.Dir, "config")
+	if err := os.Chmod(config, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Resolve(t.Context(), "refs/heads/main"); err == nil {
+		t.Errorf("Resolve = %q; want an error", got)
+	}
+}
