@@ -211,12 +211,16 @@ var errConfigChanged = errors.New("the config changed while its files were liste
 // list is made again after they are looked at, since a config that changed in between may name
 // other files.
 func (r *Repo) settledConfigFiles(ctx context.Context) (paths []string, infos []os.FileInfo, known bool, err error) {
-	paths, known, err = r.configFiles(ctx)
+	roots, known, err := r.configRoots(ctx)
+	if err != nil || !known {
+		return nil, nil, known, err
+	}
+	paths, known, err = r.includedConfigs(ctx, roots)
 	if err != nil || !known {
 		return nil, nil, known, err
 	}
 	infos = statAll(paths)
-	again, known, err := r.configFiles(ctx)
+	again, known, err := r.includedConfigs(ctx, roots)
 	if err != nil || !known {
 		return nil, nil, known, err
 	}
@@ -244,8 +248,19 @@ func (r *Repo) gitVar(ctx context.Context, name string) (value string, known boo
 
 // configFiles lists the files whose change can change the config of git. An include counts
 // whatever its condition, which only a change of HEAD or of another of these files can flip.
-// known is false when not all of them can be told, as with a git too old to name its own.
+// known is false when not all of them can be told, as with a git before 2.42, which does not name
+// its own. No git is kept then.
 func (r *Repo) configFiles(ctx context.Context) (paths []string, known bool, err error) {
+	roots, known, err := r.configRoots(ctx)
+	if err != nil || !known {
+		return nil, known, err
+	}
+	return r.includedConfigs(ctx, roots)
+}
+
+// configRoots lists the system and the global config files. They follow from the environment and
+// the build of git alone.
+func (r *Repo) configRoots(ctx context.Context) (paths []string, known bool, err error) {
 	env := append(os.Environ(), r.Env...)
 	// Git separates the global files with a newline, so a path holding one cannot be told.
 	for _, kv := range env {
@@ -270,12 +285,18 @@ func (r *Repo) configFiles(ctx context.Context) (paths []string, known bool, err
 	if global != "" {
 		paths = append(paths, strings.Split(global, "\n")...)
 	}
+	return paths, true, nil
+}
+
+// includedConfigs adds to roots the files that the config names.
+func (r *Repo) includedConfigs(ctx context.Context, roots []string) (paths []string, known bool, err error) {
+	paths = slices.Clone(roots)
 	list, err := r.run(ctx, nil, nil, "config", "--list", "--show-origin", "-z")
 	if err != nil {
 		return nil, false, err
 	}
 	var home string
-	for _, kv := range env {
+	for _, kv := range append(os.Environ(), r.Env...) {
 		if v, ok := strings.CutPrefix(kv, "HOME="); ok {
 			home = v
 		}
