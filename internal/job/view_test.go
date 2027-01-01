@@ -143,3 +143,19 @@ func TestParked(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildTakesLedgerLinkFromTheFirstStart(t *testing.T) {
+	started := func(link bool) ledger.EventCommit {
+		b, err := json.Marshal(IssueStartedData{WorkflowRev: "abc", LedgerLink: link})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ledger.EventCommit{Event: &ledger.Event{Type: ledger.EvIssueStarted, Data: b}, Time: time.Unix(1, 0)}
+	}
+	for _, first := range []bool{false, true} {
+		v := Build(&ledger.Issue{}, "", "", []ledger.EventCommit{started(first), started(!first)})
+		if v.LedgerLink != first {
+			t.Fatalf("first start has ledger_link %v, got %v", first, v.LedgerLink)
+		}
+	}
+}

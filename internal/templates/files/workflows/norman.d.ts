@@ -177,6 +177,9 @@ export interface Workflow {
   readonly params: Record<string, unknown>;
   /** The body at filing time, not the current body of the issue file. */
   readonly request: string;
-  /** Absolute path of the read-only export of playbooks/ and settings/ at workflow_rev. */
+  /**
+   * Absolute path of the read-only export of playbooks/ and settings/ at workflow_rev. The path
+   * stays the same when the job is retried, while its contents follow workflow_rev.
+   */
   readonly ledger: string;
 }

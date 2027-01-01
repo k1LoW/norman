@@ -3,5 +3,5 @@
   "title": "issue.started v1 data",
   "type": "object",
   "required": ["workflow_rev"],
-  "properties": {"workflow_rev": {"type": "string"}}
+  "properties": {"workflow_rev": {"type": "string"}, "ledger_link": {"type": "boolean"}}
 }

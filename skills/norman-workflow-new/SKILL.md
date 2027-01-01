@@ -38,7 +38,7 @@ Write a workflow for [norman](https://github.com/k1LoW/norman). A workflow is a 
 | `w.session()` | A value that lets several `w.agent()` calls share one claude conversation |
 | `fail(reason)` | Fails the job. It cannot be caught |
 | `s.string / s.int / s.bool / s.array / s.object` | Declares the shape of `outputs`. The worker must return it, and the result is typed from it |
-| `w.subject`, `w.subjectRaw`, `w.repo`, `w.params`, `w.request`, `w.ledger` | The issue's normalized subject, the subject as given (such as a URL), the `owner/repo` of a GitHub subject, `--param` values, the body at filing time, and the read-only export of `playbooks/` and `settings/` |
+| `w.subject`, `w.subjectRaw`, `w.repo`, `w.params`, `w.request`, `w.ledger` | The issue's normalized subject, the subject as given (such as a URL), the `owner/repo` of a GitHub subject, `--param` values, the body at filing time, and the read-only export of `playbooks/` and `settings/` (`w.ledger` keeps its path when the job is retried, while its contents follow `workflow_rev`) |
 
 ## Rules
 
