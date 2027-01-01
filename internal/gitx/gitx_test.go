@@ -495,10 +495,11 @@ func TestAReadStopsWaitingWhenItsContextIsDone(t *testing.T) {
 	defer r.reader.unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	done := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
-		_, err := r.Resolve(ctx, "HEAD")
-		done <- err
+		defer close(done)
+		// What it answers is that of a git started with a done context, which is not the matter here.
+		_, _ = r.Resolve(ctx, "HEAD")
 	}()
 	select {
 	case <-done:
