@@ -205,32 +205,56 @@ func (r *Repo) keepable(ctx context.Context) bool {
 	return !b.unkept
 }
 
+// gitVar is the value of a variable of git var, "" when it has none. known is false for a git
+// that does not have the variable, as before 2.42 for those of the config files.
+func (r *Repo) gitVar(ctx context.Context, name string) (value string, known bool, err error) {
+	out, err := r.run(ctx, nil, nil, "var", name)
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return strings.TrimSuffix(string(out), "\n"), true, nil
+	case errors.As(err, &ee) && ee.ExitCode() == 1:
+		return "", true, nil
+	case errors.As(err, &ee) && ee.ExitCode() == 129:
+		return "", false, nil
+	}
+	return "", false, err
+}
+
 // configFiles lists the files whose change can change the config of git. An include counts
 // whatever its condition, which only a change of HEAD or of another of these files can flip.
 // known is false when not all of them can be told, as with a git too old to name its own.
 func (r *Repo) configFiles(ctx context.Context) (paths []string, known bool, err error) {
-	vars, err := r.run(ctx, nil, nil, "var", "-l")
-	if err != nil {
+	env := append(os.Environ(), r.Env...)
+	// Git separates the global files with a newline, so a path holding one cannot be told.
+	for _, kv := range env {
+		name, value, _ := strings.Cut(kv, "=")
+		if (name == "GIT_CONFIG_GLOBAL" || name == "HOME" || name == "XDG_CONFIG_HOME") && strings.Contains(value, "\n") {
+			return nil, false, nil
+		}
+	}
+	// These are named even when empty or not there, unlike in the list of the config. Each is
+	// asked for by itself, since in the list of all variables a value can pass for one of them.
+	system, known, err := r.gitVar(ctx, "GIT_CONFIG_SYSTEM")
+	if err != nil || !known {
 		return nil, false, err
 	}
-	// These are named even when empty or not there, unlike in the list of the config.
-	for line := range strings.SplitSeq(string(vars), "\n") {
-		if p, ok := strings.CutPrefix(line, "GIT_CONFIG_GLOBAL="); ok {
-			paths, known = append(paths, p), true
-		}
-		if p, ok := strings.CutPrefix(line, "GIT_CONFIG_SYSTEM="); ok {
-			paths = append(paths, p)
-		}
+	global, known, err := r.gitVar(ctx, "GIT_CONFIG_GLOBAL")
+	if err != nil || !known {
+		return nil, false, err
 	}
-	if !known {
-		return nil, false, nil
+	if system != "" {
+		paths = append(paths, system)
+	}
+	if global != "" {
+		paths = append(paths, strings.Split(global, "\n")...)
 	}
 	list, err := r.run(ctx, nil, nil, "config", "--list", "--show-origin", "-z")
 	if err != nil {
 		return nil, false, err
 	}
 	var home string
-	for _, kv := range append(os.Environ(), r.Env...) {
+	for _, kv := range env {
 		if v, ok := strings.CutPrefix(kv, "HOME="); ok {
 			home = v
 		}

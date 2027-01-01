@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -606,5 +607,31 @@ func TestReadsFailForAPackThatCannotBeRead(t *testing.T) {
 	}
 	if got, ok, _ := r.ReadFile(t.Context(), sha, "file"); ok {
 		t.Errorf("ReadFile = %q; want nothing", got)
+	}
+}
+
+func TestReadsTellEveryGlobalConfigFile(t *testing.T) {
+	home := t.TempDir()
+	r := newRepo(t)
+	// A value that reads like a line of the list of all variables.
+	r.Env = []string{"HOME=" + home, "XDG_CONFIG_HOME=", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=x.y", "GIT_CONFIG_VALUE_0=1\nGIT_CONFIG_GLOBAL=/forged"}
+	paths, known, err := r.configFiles(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !known {
+		t.Skip("git does not name its config files")
+	}
+	for _, p := range []string{filepath.Join(home, ".gitconfig"), filepath.Join(home, ".config", "git", "config")} {
+		if !slices.Contains(paths, p) {
+			t.Errorf("configFiles = %q; want %s", paths, p)
+		}
+	}
+	if slices.Contains(paths, "/forged") {
+		t.Errorf("configFiles = %q", paths)
+	}
+	r.Env = []string{"HOME=" + home + "\nx"}
+	if _, known, err := r.configFiles(t.Context()); err != nil || known {
+		t.Errorf("configFiles with a newline in HOME: known = %v, %v", known, err)
 	}
 }
