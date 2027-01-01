@@ -506,3 +506,23 @@ func TestAReadStopsWaitingWhenItsContextIsDone(t *testing.T) {
 		t.Fatal("Resolve still waits")
 	}
 }
+
+func TestReadsKeepNoGitForObjectsElsewhere(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "first")
+	resolve := func() {
+		t.Helper()
+		if got, err := r.Resolve(t.Context(), sha); err != nil || got != sha {
+			t.Fatalf("Resolve = %q, %v", got, err)
+		}
+	}
+	resolve()
+	if r.reader.git == nil {
+		t.Fatal("no git is kept")
+	}
+	r.Env = []string{"GIT_ALTERNATE_OBJECT_DIRECTORIES=" + t.TempDir()}
+	resolve()
+	if r.reader.git != nil {
+		t.Error("a git is kept")
+	}
+}

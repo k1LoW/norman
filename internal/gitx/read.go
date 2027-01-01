@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,6 +149,28 @@ func (r *Repo) keepable(ctx context.Context) bool {
 	return !b.unkept
 }
 
+// redirects are the variables that move what git reads to where the stamp does not look.
+var redirects = []string{
+	"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_REFERENCE_BACKEND",
+	"GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE",
+}
+
+// redirected reports whether git is given one of redirects, as a pre-receive hook is for the
+// objects in quarantine, or another GIT_DIR.
+func (r *Repo) redirected() bool {
+	for _, kv := range append(os.Environ(), r.Env...) {
+		if name, _, _ := strings.Cut(kv, "="); slices.Contains(redirects, name) {
+			return true
+		}
+	}
+	for _, kv := range r.Env {
+		if dir, ok := strings.CutPrefix(kv, "GIT_DIR="); ok && dir != r.Dir {
+			return true
+		}
+	}
+	return false
+}
+
 // object is what the reader answers, the zero object for a name that does not exist. data is set
 // only for the contents command.
 type object struct {
@@ -171,6 +194,11 @@ func (r *Repo) read(ctx context.Context, command, name string) (o object, ok boo
 	}
 	defer b.unlock()
 	r.refresh()
+	// Not a part of keepable, whose answer is kept while Env may change.
+	if r.redirected() {
+		b.close()
+		return object{}, false
+	}
 	if !r.keepable(ctx) {
 		return object{}, false
 	}

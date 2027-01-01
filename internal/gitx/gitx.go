@@ -20,7 +20,7 @@ var ErrRefConflict = errors.New("ref was updated concurrently")
 
 type Repo struct {
 	Dir string
-	// Env is appended to every git invocation. pre-receive sets the quarantine variables here.
+	// Env is appended to every git invocation.
 	Env []string
 
 	reader reader
