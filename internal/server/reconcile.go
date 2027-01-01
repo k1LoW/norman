@@ -375,14 +375,23 @@ func (s *Server) request(ctx context.Context, v *job.View) string {
 // ledgerDir exports the job's workflow_rev and returns the path w.ledger gives. Step args are
 // compared as strings on replay, so the path must not change when a retry moves workflow_rev.
 func (s *Server) ledgerDir(ctx context.Context, v *job.View) (string, error) {
-	dir, err := s.exportRev(ctx, v.Issue.WorkflowRev)
+	rev := v.Issue.WorkflowRev
+	// A job with a link needs this export too, for the system prompt its claude is launched with.
+	dir, err := s.exportRev(ctx, rev)
 	if err != nil || !v.LedgerLink {
 		return dir, err
 	}
-	link := s.Paths.LedgerLink(v.Issue.ID)
-	target := filepath.Join("..", filepath.Base(dir))
+	linked := s.Paths.LinkedExport(rev)
+	if err := s.export(ctx, rev, linked); err != nil {
+		return "", err
+	}
+	link, path := s.Paths.LedgerLink(v.Issue.ID), s.Paths.LedgerPath(v.Issue.ID)
+	target, err := filepath.Rel(filepath.Dir(link), filepath.Dir(linked))
+	if err != nil {
+		return "", err
+	}
 	if cur, err := os.Readlink(link); err == nil && cur == target {
-		return link, nil
+		return path, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
 		return "", err
@@ -396,20 +405,25 @@ func (s *Server) ledgerDir(ctx context.Context, v *job.View) (string, error) {
 		_ = os.Remove(tmp)
 		return "", err
 	}
-	return link, nil
+	return path, nil
 }
 
-// exportRev writes playbooks/ and settings/ at rev to rev/<sha>/ once; it is never rewritten.
+// exportRev exports rev to rev/<sha>/ and returns that directory.
 func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
 	dir := s.Paths.RevDir(rev)
+	return dir, s.export(ctx, rev, dir)
+}
+
+// export writes playbooks/ and settings/ at rev to dir once; it is never rewritten.
+func (s *Server) export(ctx context.Context, rev, dir string) error {
 	if _, err := os.Stat(dir); err == nil {
-		return dir, nil
+		return nil
 	}
 	tmp := dir + ".tmp-" + uuid.NewString()[:8]
 	for _, top := range []string{"playbooks", "settings"} {
 		entries, err := s.L.Repo.ListTree(ctx, rev, top, true)
 		if err != nil {
-			return "", err
+			return err
 		}
 		for _, e := range entries {
 			if e.Type != "blob" {
@@ -417,28 +431,28 @@ func (s *Server) exportRev(ctx context.Context, rev string) (string, error) {
 			}
 			data, _, err := s.L.Repo.ReadFile(ctx, rev, e.Path)
 			if err != nil {
-				return "", err
+				return err
 			}
 			p := filepath.Join(tmp, filepath.FromSlash(e.Path))
 			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return "", err
+				return err
 			}
 			if err := os.WriteFile(p, data, 0o444); err != nil { //nolint:gosec // a read-only export that workers and tools read
-				return "", err
+				return err
 			}
 		}
 	}
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
-		return "", err
+		return err
 	}
 	if err := os.Rename(tmp, dir); err != nil {
 		os.RemoveAll(tmp)
 		if _, statErr := os.Stat(dir); statErr == nil {
-			return dir, nil
+			return nil
 		}
-		return "", err
+		return err
 	}
-	return dir, nil
+	return nil
 }
 
 // startStep commits step.started, the intent, before anything is done.

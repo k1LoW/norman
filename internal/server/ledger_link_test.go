@@ -23,7 +23,7 @@ func TestRetryReplaysAStepThatPassedTheLedgerPath(t *testing.T) {
 import type { Workflow } from "norman";
 export default function (w: Workflow) {
   w.agent({ prompt: "follow " + w.ledger + "/playbooks/p.md" });
-  w.command(["grep", "-q", "v2", w.ledger + "/playbooks/p.md"]);
+  w.command(["grep", "-rq", "v2", w.ledger]);
 }`,
 	})
 	e.reply = func(string, string) any {
@@ -67,6 +67,26 @@ export default function (w: Workflow) {
 	}
 	if _, err := os.Stat(e.srv.Paths.RevDir(v.Issue.WorkflowRev)); err != nil {
 		t.Fatalf("removing the link must keep the export: %v", err)
+	}
+}
+
+func TestToolsFollowTheLedgerPathGivenAsTheirOperand(t *testing.T) {
+	e := newEnv(t)
+	e.push(map[string]string{
+		"playbooks/p.md": "v1\n",
+		"workflows/bare/main.ts": `
+import type { Workflow } from "norman";
+export default function (w: Workflow) {
+  w.command(["sh", "-c", "find " + w.ledger + " -name p.md | grep -q ."]);
+  w.command(["grep", "-rq", "v1", w.ledger]);
+  w.command(["sh", "-c", "d=$(mktemp -d) && cp -R " + w.ledger + " $d/x && test -f $d/x/playbooks/p.md && rm -rf $d"]);
+}`,
+	})
+	id := e.file("bare", "")
+	e.passes(4)
+	if got := e.state_(id); got != ledger.StateDone {
+		e.dump(id)
+		t.Fatalf("want done, got %s", got)
 	}
 }
 
