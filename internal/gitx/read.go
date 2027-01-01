@@ -22,13 +22,25 @@ import (
 // changes are not, which is what stamp is for.
 type reader struct {
 	mu  sync.Mutex
+	git *batch
+	// seen is the repository as of the last read. It outlives git.
+	seen stamp
+	// unkept is set when no git may be kept for seen.
+	unkept bool
+}
+
+// batch is the running git.
+type batch struct {
 	cmd *exec.Cmd
 	in  io.WriteCloser
 	out *bufio.Reader
-	// fresh is set until the first answer of cmd has been asked for.
-	fresh bool
-	// seen is the repository as of the last read. It outlives cmd.
-	seen stamp
+	// errs is a file that takes the stderr of cmd. Git writes a complaint before the answer it is
+	// about, so the size of the file tells whether an answer came with one. A pipe would fill up
+	// and block git unless drained all along.
+	errs *os.File
+	// noise holds the lines git wrote as it was started. Some, as for a damaged pack index, come
+	// again with every lookup.
+	noise map[string]bool
 }
 
 // stamp is the state of the files of a repository whose change a running git can miss. It keeps
@@ -80,7 +92,7 @@ func (r *Repo) refresh() bool {
 		return true
 	}
 	r.reader.close()
-	r.reader.seen = now
+	r.reader.seen, r.reader.unkept = now, false
 	return false
 }
 
@@ -92,8 +104,9 @@ type object struct {
 }
 
 // read asks the reader for name with command, "info" or "contents". ok is false when it gives no
-// plain answer, as for a broken ref, a git that cannot start or a repository that is not there. The caller then runs a git of its
-// own, whose exit status and stderr say what is wrong.
+// plain answer, as for a broken ref, a damaged object, a git that cannot start or a repository
+// that is not there. The caller then runs a git of its own, whose exit status and stderr say what
+// is wrong.
 func (r *Repo) read(ctx context.Context, command, name string) (o object, ok bool) {
 	// A request is one line, so git would read a name with a newline as two. It also drops a CR at
 	// the end of the line and cuts a name at a NUL, which would answer for another name.
@@ -104,23 +117,33 @@ func (r *Repo) read(ctx context.Context, command, name string) (o object, ok boo
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r.refresh()
-	if b.cmd == nil {
-		if err := b.start(r); err != nil {
+	if b.unkept {
+		return object{}, false
+	}
+	if b.git == nil {
+		git, err := r.startBatch(ctx)
+		// Git would fail the same way at every read.
+		if errors.Is(err, errUnreadable) {
+			b.unkept = true
+		}
+		if err != nil {
 			return object{}, false
 		}
+		b.git = git
 	}
-	p := b.cmd.Process
-	stop := context.AfterFunc(ctx, func() { _ = p.Kill() })
-	var err error
-	if b.fresh {
-		err = b.skipStartup()
-	}
-	if err == nil {
-		o, err = b.ask(command, name)
-	}
-	if !stop() || err != nil {
+	o, said, err := b.git.ask(ctx, command, name)
+	// A git that has complained may remember what it could not read and answer "missing" for it
+	// from then on, so it is not asked again.
+	if err != nil || !b.git.isNoise(said) {
 		b.close()
 		return object{}, false
+	}
+	// A damaged pack can also be why git does not find an object.
+	if o.sha == "" && len(said) > 0 {
+		return object{}, false
+	}
+	if b.git.grown() {
+		b.close()
 	}
 	// The repository can change while git reads it.
 	if !r.refresh() {
@@ -129,52 +152,115 @@ func (r *Repo) read(ctx context.Context, command, name string) (o object, ok boo
 	return o, true
 }
 
-func (r *reader) start(repo *Repo) error {
+var errUnreadable = errors.New("git cannot read the repository")
+
+// startBatch starts a git and has it load what it loads only once, such as packs, grafts and the
+// commit graph, so that what it warns about them is not taken for a complaint about a read.
+func (r *Repo) startBatch(ctx context.Context) (_ *batch, err error) {
+	errs, err := os.CreateTemp("", "norman-git-stderr-*")
+	if err != nil {
+		return nil, err
+	}
+	// Only the open file is needed.
+	_ = os.Remove(errs.Name())
 	cmd := exec.Command("git", "cat-file", "--batch-command")
-	cmd.Env = append(append(os.Environ(), "GIT_DIR="+repo.Dir), repo.Env...)
+	cmd.Env = append(append(os.Environ(), "GIT_DIR="+r.Dir), r.Env...)
+	cmd.Stderr = errs
+	b := &batch{cmd: cmd, errs: errs}
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return err
+		_ = errs.Close()
+		return nil, err
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		_ = errs.Close()
+		return nil, err
 	}
-	// In one stream with the answers, a complaint about a name comes ahead of its answer, so that
-	// ask does not take a broken ref, which git also answers with "missing", for a missing one.
-	cmd.Stderr = cmd.Stdout
 	if err := cmd.Start(); err != nil {
-		return err
+		_ = errs.Close()
+		return nil, err
 	}
-	r.cmd, r.in, r.out, r.fresh = cmd, in, bufio.NewReader(out), true
-	return nil
+	b.in, b.out = in, bufio.NewReader(out)
+	defer func() {
+		if err == nil {
+			return
+		}
+		if fi, serr := errs.Stat(); serr == nil && fi.Size() > 0 && ctx.Err() == nil {
+			err = fmt.Errorf("%w: %w", errUnreadable, err)
+		}
+		b.close()
+	}()
+	// No object has this ID, so looking for it goes through every pack.
+	_, said, err := b.ask(ctx, "info", strings.Repeat("0", 39)+"1")
+	if err != nil {
+		return nil, err
+	}
+	head, saidOfHead, err := b.ask(ctx, "info", "HEAD^{commit}")
+	if err != nil {
+		return nil, err
+	}
+	// HEAD of a new repository points to no commit yet. One that git cannot read is another matter.
+	if head.sha == "" && len(saidOfHead) > 0 {
+		return nil, errors.New("git cannot read HEAD")
+	}
+	b.noise = map[string]bool{}
+	for _, line := range append(said, saidOfHead...) {
+		b.noise[line] = true
+	}
+	return b, nil
 }
 
-// skipStartup discards what git says as it starts, such as a warning about a deprecated config key,
-// which ask would take for part of its first answer. It asks for a ref that does not exist and
-// drops every line up to that answer.
-func (r *reader) skipStartup() error {
-	const name = "refs/norman/startup"
-	if _, err := io.WriteString(r.in, "info "+name+"\n"); err != nil {
-		return err
-	}
-	for {
-		line, err := r.out.ReadString('\n')
-		if err != nil {
-			return err
-		}
-		if line == name+" missing\n" {
-			r.fresh = false
-			return nil
+func (b *batch) isNoise(lines []string) bool {
+	for _, line := range lines {
+		if !b.noise[line] {
+			return false
 		}
 	}
+	return true
 }
 
-func (r *reader) ask(command, name string) (object, error) {
-	if _, err := io.WriteString(r.in, command+" "+name+"\n"); err != nil {
+// grown reports whether the noise of a long-running git has made its stderr large.
+func (b *batch) grown() bool {
+	fi, err := b.errs.Stat()
+	return err != nil || fi.Size() > 1<<20
+}
+
+// ask sends one request. said holds the lines git wrote to stderr while answering it.
+func (b *batch) ask(ctx context.Context, command, name string) (o object, said []string, err error) {
+	before, err := b.errs.Stat()
+	if err != nil {
+		return object{}, nil, err
+	}
+	p := b.cmd.Process
+	stop := context.AfterFunc(ctx, func() { _ = p.Kill() })
+	o, err = b.answer(command, name)
+	if !stop() && err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return object{}, nil, err
+	}
+	after, err := b.errs.Stat()
+	if err != nil {
+		return object{}, nil, err
+	}
+	if n := after.Size() - before.Size(); n > 0 {
+		buf := make([]byte, n)
+		// ReadAt leaves alone the offset that git writes at.
+		if _, err := b.errs.ReadAt(buf, before.Size()); err != nil {
+			return object{}, nil, err
+		}
+		said = strings.Split(strings.TrimSuffix(string(buf), "\n"), "\n")
+	}
+	return o, said, nil
+}
+
+func (b *batch) answer(command, name string) (object, error) {
+	if _, err := io.WriteString(b.in, command+" "+name+"\n"); err != nil {
 		return object{}, err
 	}
-	line, err := r.out.ReadString('\n')
+	line, err := b.out.ReadString('\n')
 	if err != nil {
 		return object{}, err
 	}
@@ -192,22 +278,30 @@ func (r *reader) ask(command, name string) (object, error) {
 	o := object{sha: f[0], typ: f[1]}
 	if command == "contents" {
 		buf := make([]byte, size+1) // a newline follows the contents
-		if _, err := io.ReadFull(r.out, buf); err != nil {
+		if _, err := io.ReadFull(b.out, buf); err != nil {
 			return object{}, err
+		}
+		if buf[size] != '\n' {
+			return object{}, fmt.Errorf("contents of %s do not end where they should", name)
 		}
 		o.data = buf[:size:size]
 	}
 	return o, nil
 }
 
+func (b *batch) close() {
+	_ = b.in.Close()
+	_ = b.cmd.Process.Kill()
+	_ = b.cmd.Wait()
+	_ = b.errs.Close()
+}
+
 func (r *reader) close() {
-	if r.cmd == nil {
+	if r.git == nil {
 		return
 	}
-	_ = r.in.Close()
-	_ = r.cmd.Process.Kill()
-	_ = r.cmd.Wait()
-	r.cmd = nil
+	r.git.close()
+	r.git = nil
 }
 
 // Close ends the git process kept for reads. The Repo stays usable, and the next read starts

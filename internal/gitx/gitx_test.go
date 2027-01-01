@@ -1,6 +1,7 @@
 package gitx
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -121,7 +122,7 @@ func TestReadFile(t *testing.T) {
 	r.Close()
 	check()
 	// The git process dies on its own, as when something outside norman kills it.
-	if err := r.reader.cmd.Process.Kill(); err != nil {
+	if err := r.reader.git.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
 	check()
@@ -135,12 +136,12 @@ func TestReadsKeepOneGitThatWarnsAsItStarts(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Env = []string{"GIT_CONFIG_GLOBAL=" + config}
-	read := func() *exec.Cmd {
+	read := func() *batch {
 		t.Helper()
 		if got, ok, err := r.ReadFile(t.Context(), sha, "file"); err != nil || !ok || string(got) != "x" {
 			t.Fatalf("ReadFile = %q, %v, %v", got, ok, err)
 		}
-		return r.reader.cmd
+		return r.reader.git
 	}
 	if first := read(); first == nil || read() != first {
 		t.Error("the git kept for reads was given up")
@@ -287,5 +288,67 @@ func TestListTreeFailsForANestedTreeThatIsGone(t *testing.T) {
 	}
 	if es, err := r.ListTree(t.Context(), sha, "dir", true); err == nil {
 		t.Errorf("ListTree = %v; want an error", es)
+	}
+}
+
+func TestReadFileFailsForADamagedBlob(t *testing.T) {
+	r := newRepo(t)
+	// Short enough that git's complaint about it is longer than the blob.
+	sha := commit(t, r, "", "files", Change{Path: "file", Data: []byte(strings.Repeat("a", 40))})
+	blob, err := r.Git(t.Context(), "rev-parse", sha+":file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := filepath.Join(r.Dir, "objects", blob[:2], blob[2:])
+	b, err := os.ReadFile(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[len(b)-1] ^= 0xff // the checksum
+	if err := os.Chmod(object, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(object, b, 0o600); err != nil { //nolint:gosec // an object of the test repository
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got, ok, err := r.ReadFile(t.Context(), sha, "file"); ok || err == nil {
+			t.Errorf("ReadFile = %q, %v, %v; want an error", got, ok, err)
+		}
+	}
+}
+
+func TestReadsDoNotWaitWhenAnyRefExists(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "first")
+	// A name the git kept for reads once asked for, expecting no answer but "missing".
+	if err := r.UpdateRef(t.Context(), "refs/norman/startup", sha, ""); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if got, err := r.Resolve(ctx, "refs/norman/startup"); err != nil || got != sha {
+		t.Errorf("Resolve = %q, %v; want %q", got, err, sha)
+	}
+}
+
+func TestReadsKeepOneGitThatWarnsAtEveryLookup(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "files", Change{Path: "file", Data: []byte("x")})
+	for _, ext := range []string{".idx", ".pack"} {
+		p := filepath.Join(r.Dir, "objects", "pack", "pack-"+sha+ext)
+		if err := os.WriteFile(p, []byte("garbage"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() *batch {
+		t.Helper()
+		if got, ok, err := r.ReadFile(t.Context(), sha, "file"); err != nil || !ok || string(got) != "x" {
+			t.Fatalf("ReadFile = %q, %v, %v", got, ok, err)
+		}
+		return r.reader.git
+	}
+	if first := read(); first == nil || read() != first {
+		t.Error("the git kept for reads was given up")
 	}
 }
