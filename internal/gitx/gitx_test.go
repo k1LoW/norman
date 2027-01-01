@@ -526,3 +526,54 @@ func TestReadsKeepNoGitForObjectsElsewhere(t *testing.T) {
 		t.Error("a git is kept")
 	}
 }
+
+func TestReadsFailForAConfigOutsideTheRepositoryThatIsBroken(t *testing.T) {
+	for _, tt := range []struct {
+		name, broken string
+	}{
+		{"the global config", "global"},
+		{"an included file", "included"},
+		{"a file included by an included one", "nested"},
+		{"a file that an include names before it is there", "absent"},
+		{"a file included on a condition that does not hold", "unmet"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			write := func(name, content string) {
+				t.Helper()
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write("global", "[include]\n\tpath = included\n\tpath = absent\n[includeIf \"onbranch:other\"]\n\tpath = unmet\n")
+			write("included", "[include]\n\tpath = nested\n")
+			write("nested", "")
+			write("unmet", "")
+			r := newRepo(t)
+			sha := commit(t, r, "", "first")
+			r.Env = []string{"GIT_CONFIG_GLOBAL=" + filepath.Join(dir, "global")}
+			if got, err := r.Resolve(t.Context(), sha); err != nil || got != sha {
+				t.Fatalf("Resolve = %q, %v", got, err)
+			}
+			git := r.reader.git
+			if git == nil {
+				t.Fatal("no git is kept")
+			}
+			if _, err := r.Resolve(t.Context(), sha); err != nil || r.reader.git != git {
+				t.Fatalf("the git is not kept: %v", err)
+			}
+			if tt.broken == "unmet" {
+				// A new git does not read it, so the reader only has to start over.
+				write(tt.broken, "[x]\n\ty = 1\n")
+				if _, err := r.Resolve(t.Context(), sha); err != nil || r.reader.git == git {
+					t.Errorf("the git is still kept: %v", err)
+				}
+				return
+			}
+			write(tt.broken, "broken [\n")
+			if got, err := r.Resolve(t.Context(), sha); err == nil {
+				t.Errorf("Resolve = %q; want an error", got)
+			}
+		})
+	}
+}

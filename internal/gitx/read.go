@@ -31,6 +31,8 @@ type reader struct {
 	cleanup runtime.Cleanup
 	// seen is the repository as of the last read. It outlives git.
 	seen stamp
+	// configs are the config files git reads, and those it would read once made.
+	configs []string
 	// unkept is set when no git may be kept for seen.
 	unkept, checked bool
 }
@@ -74,25 +76,30 @@ func (r *reader) unlock() { <-r.sem() }
 // stamp is the state of the files of a repository whose change a running git can miss. It keeps
 // packs open, so it still reads pruned objects, and it loads the config, the replace refs, the
 // shallow list, the grafts and the alternates only once. It also answers "missing", with no complaint, for a repository that was moved away or cannot
-// be read.
-type stamp [9]os.FileInfo
+// be read. The config files outside the repository are a part of it too.
+type stamp struct {
+	repo, configs []os.FileInfo
+	// env is what of the environment says where git finds its config.
+	env string
+}
 
 var stampPaths = [...]string{
 	"HEAD", "objects/pack", "refs/replace", "packed-refs", "reftable/tables.list", "config",
-	"shallow", "info/grafts", alternates,
+	"config.worktree", "shallow", "info/grafts", alternates,
 }
 
 const alternates = "objects/info/alternates"
 
 // stampOf fails when dir cannot be read as a repository. A path other than HEAD need not exist.
-func stampOf(dir string) (s stamp, err error) {
+func stampOf(dir string, configs, env []string) (s stamp, err error) {
 	head, err := os.Open(filepath.Join(dir, "HEAD"))
 	if err != nil {
 		return s, err
 	}
 	_ = head.Close()
+	s = stamp{repo: make([]os.FileInfo, len(stampPaths)), configs: statAll(configs), env: configEnv(env)}
 	for i, p := range stampPaths {
-		s[i], err = os.Stat(filepath.Join(dir, p))
+		s.repo[i], err = os.Stat(filepath.Join(dir, p))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return s, err
 		}
@@ -100,8 +107,36 @@ func stampOf(dir string) (s stamp, err error) {
 	return s, nil
 }
 
+// statAll gives nil for a file that cannot be looked at, as for one that is not there.
+func statAll(paths []string) []os.FileInfo {
+	infos := make([]os.FileInfo, len(paths))
+	for i, p := range paths {
+		if fi, err := os.Stat(p); err == nil {
+			infos[i] = fi
+		}
+	}
+	return infos
+}
+
+func configEnv(env []string) string {
+	var kept []string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "GIT_") || strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "XDG_CONFIG_HOME=") {
+			kept = append(kept, kv)
+		}
+	}
+	return strings.Join(kept, "\x00")
+}
+
 // sameStamp compares times too, since a file made again can get the inode of the one it replaces.
 func sameStamp(s, t stamp) bool {
+	return s.env == t.env && sameFiles(s.repo, t.repo) && sameFiles(s.configs, t.configs)
+}
+
+func sameFiles(s, t []os.FileInfo) bool {
+	if len(s) != len(t) {
+		return false
+	}
 	for i, a := range s {
 		b := t[i]
 		if a == nil || b == nil {
@@ -120,7 +155,7 @@ func sameStamp(s, t stamp) bool {
 // refresh gives up the git when the repository is no longer the one it has read.
 // It reports whether that one is still there. The caller holds the lock of the reader.
 func (r *Repo) refresh() bool {
-	now, err := stampOf(r.Dir)
+	now, err := stampOf(r.Dir, r.reader.configs, append(os.Environ(), r.Env...))
 	if err == nil && sameStamp(now, r.reader.seen) {
 		return true
 	}
@@ -145,8 +180,74 @@ func (r *Repo) keepable(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	b.checked, b.unkept = true, len(out) > 0
+	configs, known, err := r.configFiles(ctx)
+	// Not kept as checked, so a config that is broken now is looked at again.
+	if err != nil {
+		return false
+	}
+	// Before a git is started, so that a change made after it has loaded them is seen.
+	b.configs, b.seen.configs = configs, statAll(configs)
+	b.checked, b.unkept = true, len(out) > 0 || !known
 	return !b.unkept
+}
+
+// configFiles lists the files whose change can change the config of git. An include counts
+// whatever its condition, which only a change of HEAD or of another of these files can flip.
+// known is false when not all of them can be told, as with a git too old to name its own.
+func (r *Repo) configFiles(ctx context.Context) (paths []string, known bool, err error) {
+	vars, err := r.run(ctx, nil, nil, "var", "-l")
+	if err != nil {
+		return nil, false, err
+	}
+	// These are named even when empty or not there, unlike in the list of the config.
+	for line := range strings.SplitSeq(string(vars), "\n") {
+		if p, ok := strings.CutPrefix(line, "GIT_CONFIG_GLOBAL="); ok {
+			paths, known = append(paths, p), true
+		}
+		if p, ok := strings.CutPrefix(line, "GIT_CONFIG_SYSTEM="); ok {
+			paths = append(paths, p)
+		}
+	}
+	if !known {
+		return nil, false, nil
+	}
+	list, err := r.run(ctx, nil, nil, "config", "--list", "--show-origin", "-z")
+	if err != nil {
+		return nil, false, err
+	}
+	var home string
+	for _, kv := range append(os.Environ(), r.Env...) {
+		if v, ok := strings.CutPrefix(kv, "HOME="); ok {
+			home = v
+		}
+	}
+	fields := strings.Split(string(list), "\x00")
+	for i := 0; i+1 < len(fields); i += 2 {
+		file, inFile := strings.CutPrefix(fields[i], "file:")
+		if inFile {
+			paths = append(paths, file)
+		}
+		key, target, _ := strings.Cut(fields[i+1], "\n")
+		include := key == "include.path" || strings.HasPrefix(key, "includeif.") && strings.HasSuffix(key, ".path")
+		if !include || target == "" {
+			continue
+		}
+		switch rest, underHome := strings.CutPrefix(target, "~/"); {
+		case underHome:
+			target = filepath.Join(home, rest)
+		case strings.HasPrefix(target, "~"), strings.HasPrefix(target, "%("):
+			return nil, false, nil
+		case filepath.IsAbs(target):
+		case inFile:
+			target = filepath.Join(filepath.Dir(file), target)
+		default:
+			return nil, false, nil
+		}
+		paths = append(paths, target)
+	}
+	slices.Sort(paths)
+	// The null device changes whenever anything is written to it.
+	return slices.DeleteFunc(slices.Compact(paths), func(p string) bool { return p == os.DevNull }), true, nil
 }
 
 // redirects are the variables that move what git reads to where the stamp does not look.
