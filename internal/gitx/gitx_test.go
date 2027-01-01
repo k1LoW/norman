@@ -635,3 +635,47 @@ func TestReadsTellEveryGlobalConfigFile(t *testing.T) {
 		t.Errorf("configFiles with a newline in HOME: known = %v, %v", known, err)
 	}
 }
+
+func TestReadsSeeAConfigThatChangesWhileItsFilesAreListed(t *testing.T) {
+	r := newRepo(t)
+	if _, known, err := r.configFiles(t.Context()); err != nil || !known {
+		t.Skipf("git does not name its config files: %v", err)
+	}
+	sha := commit(t, r, "", "first")
+	dir := t.TempDir()
+	write := func(name, content string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("global", "[include]\n\tpath = a\n", 0o600)
+	write("next", "[include]\n\tpath = b\n", 0o600)
+	write("a", "", 0o600)
+	write("b", "", 0o600)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A git that switches the include right after it has first listed the config.
+	write("git", fmt.Sprintf(`#!/bin/sh
+"%s" "$@"
+s=$?
+if [ "$1" = config ] && [ -e "%s/next" ]; then mv "%s/next" "%s/global"; fi
+exit $s
+`, git, dir, dir, dir), 0o700)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	r.Env = []string{"GIT_CONFIG_GLOBAL=" + filepath.Join(dir, "global")}
+	resolve := func() {
+		t.Helper()
+		if got, err := r.Resolve(t.Context(), sha); err != nil || got != sha {
+			t.Fatalf("Resolve = %q, %v", got, err)
+		}
+	}
+	resolve()
+	resolve()
+	write("b", "broken [\n", 0o600)
+	if got, err := r.Resolve(t.Context(), sha); err == nil {
+		t.Errorf("Resolve = %q; want an error", got)
+	}
+}

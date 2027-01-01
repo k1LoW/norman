@@ -194,15 +194,36 @@ func (r *Repo) keepable(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
-	configs, known, err := r.configFiles(ctx)
-	// Not kept as checked, so a config that is broken now is looked at again.
+	configs, infos, known, err := r.settledConfigFiles(ctx)
+	// Not kept as checked, so a config that is broken or changing now is looked at again.
 	if err != nil {
 		return false
 	}
-	// Before a git is started, so that a change made after it has loaded them is seen.
-	b.configs, b.seen.configs = configs, statAll(configs)
+	// Stated before a git is started, so that a change made after it has loaded them is seen.
+	b.configs, b.seen.configs = configs, infos
 	b.checked, b.unkept = true, len(out) > 0 || !known
 	return !b.unkept
+}
+
+var errConfigChanged = errors.New("the config changed while its files were listed")
+
+// settledConfigFiles is configFiles with the state the files were in when they were listed. The
+// list is made again after they are looked at, since a config that changed in between may name
+// other files.
+func (r *Repo) settledConfigFiles(ctx context.Context) (paths []string, infos []os.FileInfo, known bool, err error) {
+	paths, known, err = r.configFiles(ctx)
+	if err != nil || !known {
+		return nil, nil, known, err
+	}
+	infos = statAll(paths)
+	again, known, err := r.configFiles(ctx)
+	if err != nil || !known {
+		return nil, nil, known, err
+	}
+	if !slices.Equal(paths, again) || !sameFiles(infos, statAll(again)) {
+		return nil, nil, false, errConfigChanged
+	}
+	return paths, infos, true, nil
 }
 
 // gitVar is the value of a variable of git var, "" when it has none. known is false for a git
