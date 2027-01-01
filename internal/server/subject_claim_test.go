@@ -162,6 +162,7 @@ func TestPassKeepsTheSubjectClaimWhileARetryHoldsTheIssueLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cli.Repo.Close)
 	unlock, err := cli.LockIssues(e.ctx)
 	if err != nil {
 		t.Fatal(err)

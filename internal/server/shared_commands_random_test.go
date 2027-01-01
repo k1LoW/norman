@@ -29,6 +29,7 @@ func TestSharedRandomInterleavingWithCommands(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(l.Repo.Close)
 				l.Node = e.l.Node
 				clis[e] = l
 			}

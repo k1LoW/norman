@@ -2810,6 +2810,7 @@ func TestRetryDuringCleanIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cli.Repo.Close)
 	retried := make(chan error, 1)
 	e.srv.H = &retryDuringClose{Herdr: e.fake, fn: func() { go func() { retried <- ops.Retry(e.ctx, cli, id) }() }}
 	err = e.srv.Clean(e.ctx, id, time.Time{})

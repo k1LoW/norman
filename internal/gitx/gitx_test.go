@@ -2,11 +2,14 @@ package gitx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -252,6 +255,24 @@ func TestReadsSeeReplacedAndPrunedCommits(t *testing.T) {
 	}
 }
 
+func TestListTreeFailsForANestedTreeThatIsGone(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "files", Change{Path: "dir/sub/file", Data: []byte("x")})
+	if es, err := r.ListTree(t.Context(), sha, "dir", true); err != nil || len(es) != 1 {
+		t.Fatalf("ListTree = %v, %v", es, err)
+	}
+	tree, err := r.Git(t.Context(), "rev-parse", sha+":dir/sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(r.Dir, "objects", tree[:2], tree[2:])); err != nil {
+		t.Fatal(err)
+	}
+	if es, err := r.ListTree(t.Context(), sha, "dir", true); err == nil {
+		t.Errorf("ListTree = %v; want an error", es)
+	}
+}
+
 func TestListTreeFailsForATreeThatIsGone(t *testing.T) {
 	r := newRepo(t)
 	sha := commit(t, r, "", "files", Change{Path: "dir/file", Data: []byte("x")})
@@ -271,24 +292,6 @@ func TestListTreeFailsForATreeThatIsGone(t *testing.T) {
 		if es, err := r.ListTree(t.Context(), sha, dir, true); err == nil {
 			t.Errorf("ListTree(%q) = %v; want an error", dir, es)
 		}
-	}
-}
-
-func TestListTreeFailsForANestedTreeThatIsGone(t *testing.T) {
-	r := newRepo(t)
-	sha := commit(t, r, "", "files", Change{Path: "dir/sub/file", Data: []byte("x")})
-	if es, err := r.ListTree(t.Context(), sha, "dir", true); err != nil || len(es) != 1 {
-		t.Fatalf("ListTree = %v, %v", es, err)
-	}
-	tree, err := r.Git(t.Context(), "rev-parse", sha+":dir/sub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(r.Dir, "objects", tree[:2], tree[2:])); err != nil {
-		t.Fatal(err)
-	}
-	if es, err := r.ListTree(t.Context(), sha, "dir", true); err == nil {
-		t.Errorf("ListTree = %v; want an error", es)
 	}
 }
 
@@ -330,27 +333,6 @@ func TestReadsDoNotWaitWhenAnyRefExists(t *testing.T) {
 	defer cancel()
 	if got, err := r.Resolve(ctx, "refs/norman/startup"); err != nil || got != sha {
 		t.Errorf("Resolve = %q, %v; want %q", got, err, sha)
-	}
-}
-
-func TestReadsKeepOneGitThatWarnsAtEveryLookup(t *testing.T) {
-	r := newRepo(t)
-	sha := commit(t, r, "", "files", Change{Path: "file", Data: []byte("x")})
-	for _, ext := range []string{".idx", ".pack"} {
-		p := filepath.Join(r.Dir, "objects", "pack", "pack-"+sha+ext)
-		if err := os.WriteFile(p, []byte("garbage"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	read := func() *batch {
-		t.Helper()
-		if got, ok, err := r.ReadFile(t.Context(), sha, "file"); err != nil || !ok || string(got) != "x" {
-			t.Fatalf("ReadFile = %q, %v, %v", got, ok, err)
-		}
-		return r.reader.git
-	}
-	if first := read(); first == nil || read() != first {
-		t.Error("the git kept for reads was given up")
 	}
 }
 
@@ -435,4 +417,45 @@ func TestReadsSeeAnAlternateRemoved(t *testing.T) {
 	if ok, err := r.Exists(t.Context(), sha, "file"); err != nil || ok {
 		t.Errorf("Exists = %v, %v; want false", ok, err)
 	}
+}
+
+func TestReadsKeepOneGitThatWarnsAtEveryLookup(t *testing.T) {
+	r := newRepo(t)
+	sha := commit(t, r, "", "files", Change{Path: "file", Data: []byte("x")})
+	for _, ext := range []string{".idx", ".pack"} {
+		p := filepath.Join(r.Dir, "objects", "pack", "pack-"+sha+ext)
+		if err := os.WriteFile(p, []byte("garbage"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() *batch {
+		t.Helper()
+		if got, ok, err := r.ReadFile(t.Context(), sha, "file"); err != nil || !ok || string(got) != "x" {
+			t.Fatalf("ReadFile = %q, %v, %v", got, ok, err)
+		}
+		return r.reader.git
+	}
+	if first := read(); first == nil || read() != first {
+		t.Error("the git kept for reads was given up")
+	}
+}
+
+func TestADroppedRepoLeavesNoGit(t *testing.T) {
+	dir := newRepo(t).Dir
+	git := func() *exec.Cmd {
+		r := Open(dir)
+		if _, err := r.Resolve(t.Context(), "refs/heads/main"); err != nil {
+			t.Fatal(err)
+		}
+		return r.reader.git.cmd
+	}()
+	// The process is reaped by the cleanup, so waiting for it here would race with that.
+	for range 100 {
+		runtime.GC()
+		if err := git.Process.Signal(syscall.Signal(0)); errors.Is(err, os.ErrProcessDone) {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Error("the git kept for reads is still there")
 }

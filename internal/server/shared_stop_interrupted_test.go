@@ -29,6 +29,7 @@ func TestSharedInterruptedStopDoesNotRunTwice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cli.Repo.Close)
 	cli.Node = "a"
 	// The third fetch of the mirror by the CLI (runningElsewhere, ClaimShared, then Stop's own)
 	// hangs, as over a slow network.

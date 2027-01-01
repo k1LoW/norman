@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,13 +24,15 @@ import (
 type reader struct {
 	mu  sync.Mutex
 	git *batch
+	// cleanup ends git when the Repo is dropped without a Close.
+	cleanup runtime.Cleanup
 	// seen is the repository as of the last read. It outlives git.
 	seen stamp
 	// unkept is set when no git may be kept for seen.
 	unkept, checked bool
 }
 
-// batch is the running git.
+// batch is the running git. It must not refer to its Repo, or the cleanup would never run.
 type batch struct {
 	cmd *exec.Cmd
 	in  io.WriteCloser
@@ -155,6 +158,7 @@ func (r *Repo) read(ctx context.Context, command, name string) (o object, ok boo
 			return object{}, false
 		}
 		b.git = git
+		b.cleanup = runtime.AddCleanup(r, (*batch).close, git)
 	}
 	o, said, err := b.git.ask(ctx, command, name)
 	// A git that has complained may remember what it could not read and answer "missing" for it
@@ -325,6 +329,7 @@ func (r *reader) close() {
 	if r.git == nil {
 		return
 	}
+	r.cleanup.Stop()
 	r.git.close()
 	r.git = nil
 }
