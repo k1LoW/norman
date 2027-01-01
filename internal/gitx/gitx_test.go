@@ -485,3 +485,24 @@ func TestReadsFailForAConfigThatCannotBeRead(t *testing.T) {
 		t.Errorf("Resolve = %q; want an error", got)
 	}
 }
+
+func TestAReadStopsWaitingWhenItsContextIsDone(t *testing.T) {
+	r := newRepo(t)
+	// Another read that does not finish.
+	if !r.reader.lock(t.Context()) {
+		t.Fatal("cannot lock")
+	}
+	defer r.reader.unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Resolve(ctx, "HEAD")
+		done <- err
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Resolve still waits")
+	}
+}

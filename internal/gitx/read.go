@@ -22,8 +22,10 @@ import (
 // reads. Git looks refs up again for each request, so a ref moved by another process is seen. Other
 // changes are not, which is what stamp is for.
 type reader struct {
-	mu  sync.Mutex
-	git *batch
+	// held is a lock that a caller can stop waiting for, made by once so that a zero Repo works.
+	once sync.Once
+	held chan struct{}
+	git  *batch
 	// cleanup ends git when the Repo is dropped without a Close.
 	cleanup runtime.Cleanup
 	// seen is the repository as of the last read. It outlives git.
@@ -45,6 +47,28 @@ type batch struct {
 	// again with every lookup.
 	noise map[string]bool
 }
+
+func (r *reader) sem() chan struct{} {
+	r.once.Do(func() { r.held = make(chan struct{}, 1) })
+	return r.held
+}
+
+// lock reports false, and does not hold the lock, when ctx is done first.
+func (r *reader) lock(ctx context.Context) bool {
+	select {
+	case r.sem() <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	// Both may have been ready, and asking the git with a done context would kill it.
+	if ctx.Err() != nil {
+		r.unlock()
+		return false
+	}
+	return true
+}
+
+func (r *reader) unlock() { <-r.sem() }
 
 // stamp is the state of the files of a repository whose change a running git can miss. It keeps
 // packs open, so it still reads pruned objects, and it loads the config, the replace refs, the
@@ -138,12 +162,14 @@ type object struct {
 func (r *Repo) read(ctx context.Context, command, name string) (o object, ok bool) {
 	// A request is one line, so git would read a name with a newline as two. It also drops a CR at
 	// the end of the line and cuts a name at a NUL, which would answer for another name.
-	if ctx.Err() != nil || strings.ContainsAny(name, "\n\x00") || strings.HasSuffix(name, "\r") {
+	if strings.ContainsAny(name, "\n\x00") || strings.HasSuffix(name, "\r") {
 		return object{}, false
 	}
 	b := &r.reader
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if !b.lock(ctx) {
+		return object{}, false
+	}
+	defer b.unlock()
 	r.refresh()
 	if !r.keepable(ctx) {
 		return object{}, false
@@ -337,8 +363,8 @@ func (r *reader) close() {
 // Close ends the git process kept for reads. The Repo stays usable, and the next read starts
 // another. A process that is about to exit need not call it, since git ends with its stdin.
 func (r *Repo) Close() {
-	r.reader.mu.Lock()
-	defer r.reader.mu.Unlock()
+	r.reader.sem() <- struct{}{}
+	defer r.reader.unlock()
 	r.reader.close()
 }
 
