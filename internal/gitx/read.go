@@ -79,6 +79,9 @@ func (r *reader) unlock() { <-r.sem() }
 // be read. The config files outside the repository are a part of it too.
 type stamp struct {
 	repo, configs []os.FileInfo
+	// The files of objects/pack, whose change of mode leaves the directory as it was.
+	packNames []string
+	packs     []os.FileInfo
 	// env is what of the environment says where git finds its config.
 	env string
 }
@@ -104,6 +107,16 @@ func stampOf(dir string, configs, env []string) (s stamp, err error) {
 			return s, err
 		}
 	}
+	entries, err := os.ReadDir(filepath.Join(dir, "objects", "pack"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return s, err
+	}
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		s.packNames = append(s.packNames, e.Name())
+		paths[i] = filepath.Join(dir, "objects", "pack", e.Name())
+	}
+	s.packs = statAll(paths)
 	return s, nil
 }
 
@@ -130,7 +143,8 @@ func configEnv(env []string) string {
 
 // sameStamp compares times too, since a file made again can get the inode of the one it replaces.
 func sameStamp(s, t stamp) bool {
-	return s.env == t.env && sameFiles(s.repo, t.repo) && sameFiles(s.configs, t.configs)
+	return s.env == t.env && sameFiles(s.repo, t.repo) && sameFiles(s.configs, t.configs) &&
+		slices.Equal(s.packNames, t.packNames) && sameFiles(s.packs, t.packs)
 }
 
 func sameFiles(s, t []os.FileInfo) bool {

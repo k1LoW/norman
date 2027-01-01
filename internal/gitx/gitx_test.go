@@ -578,3 +578,33 @@ func TestReadsFailForAConfigOutsideTheRepositoryThatIsBroken(t *testing.T) {
 		})
 	}
 }
+
+func TestReadsFailForAPackThatCannotBeRead(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads a file of any mode")
+	}
+	r := newRepo(t)
+	sha := commit(t, r, "", "files", Change{Path: "file", Data: []byte("x")})
+	if err := r.UpdateRef(t.Context(), "refs/heads/main", sha, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Git(t.Context(), "repack", "-adq"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Git(t.Context(), "prune-packed", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := r.ReadFile(t.Context(), sha, "file"); err != nil || !ok || string(got) != "x" {
+		t.Fatalf("ReadFile = %q, %v, %v", got, ok, err)
+	}
+	packs, err := filepath.Glob(filepath.Join(r.Dir, "objects", "pack", "*.pack"))
+	if err != nil || len(packs) != 1 {
+		t.Fatalf("packs = %v, %v", packs, err)
+	}
+	if err := os.Chmod(packs[0], 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, _ := r.ReadFile(t.Context(), sha, "file"); ok {
+		t.Errorf("ReadFile = %q; want nothing", got)
+	}
+}
