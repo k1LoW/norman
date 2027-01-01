@@ -274,24 +274,29 @@ func TestListTreeFailsForANestedTreeThatIsGone(t *testing.T) {
 }
 
 func TestListTreeFailsForATreeThatIsGone(t *testing.T) {
-	r := newRepo(t)
-	sha := commit(t, r, "", "files", Change{Path: "dir/file", Data: []byte("x")})
-	for _, dir := range []string{"", "dir"} {
-		if es, err := r.ListTree(t.Context(), sha, dir, true); err != nil || len(es) != 1 {
-			t.Fatalf("ListTree(%q) = %v, %v", dir, es, err)
-		}
-	}
-	for dir, rev := range map[string]string{"dir": sha + ":dir", "": sha + "^{tree}"} {
-		tree, err := r.Git(t.Context(), "rev-parse", rev)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(filepath.Join(r.Dir, "objects", tree[:2], tree[2:])); err != nil {
-			t.Fatal(err)
-		}
-		if es, err := r.ListTree(t.Context(), sha, dir, true); err == nil {
-			t.Errorf("ListTree(%q) = %v; want an error", dir, es)
-		}
+	for _, tt := range []struct {
+		dir, tree string
+	}{
+		{"", "^{tree}"},
+		{"dir", ":dir"},
+	} {
+		t.Run(fmt.Sprintf("dir=%q", tt.dir), func(t *testing.T) {
+			r := newRepo(t)
+			sha := commit(t, r, "", "files", Change{Path: "dir/file", Data: []byte("x")})
+			if es, err := r.ListTree(t.Context(), sha, tt.dir, true); err != nil || len(es) != 1 {
+				t.Fatalf("ListTree = %v, %v", es, err)
+			}
+			tree, err := r.Git(t.Context(), "rev-parse", sha+tt.tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(r.Dir, "objects", tree[:2], tree[2:])); err != nil {
+				t.Fatal(err)
+			}
+			if es, err := r.ListTree(t.Context(), sha, tt.dir, true); err == nil {
+				t.Errorf("ListTree = %v; want an error", es)
+			}
+		})
 	}
 }
 
