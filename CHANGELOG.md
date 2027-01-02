@@ -1,5 +1,15 @@
 # Changelog
 
+## [v0.9.1](https://github.com/k1LoW/norman/compare/v0.9.0...v0.9.1) - 2027-01-02
+
+### Fix bug 🐛
+- fix: keep the path w.ledger gives stable across retries by @k1LoW in https://github.com/k1LoW/norman/pull/68
+### Dependency Updates ⬆️
+- chore(deps): bump github.com/hajimehoshi/ekuma from 0.5.2 to 0.6.1 in the dependencies group by @dependabot[bot] in https://github.com/k1LoW/norman/pull/62
+- chore(deps): bump golang.org/x/text from 0.14.0 to 0.39.0 by @dependabot[bot] in https://github.com/k1LoW/norman/pull/64
+### Other Changes
+- fix: read the ledger through one git kept open per repository by @k1LoW in https://github.com/k1LoW/norman/pull/66
+
 ## [v0.9.0](https://github.com/k1LoW/norman/compare/v0.8.0...v0.9.0) - 2026-12-29
 
 ### New Features 🎉
