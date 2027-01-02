@@ -51,6 +51,7 @@ func TestSharedPassDoesNotWaitForAStopOfAnotherIssue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cli.Repo.Close)
 	cli.Node = "a"
 	mirror := a.l.Mirror(a.ctx)
 	release := holdNextPush(t, mirror)

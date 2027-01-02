@@ -58,6 +58,7 @@ func newSharedEnvs(t *testing.T, before func(a *env)) (a, b *env) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(l.Repo.Close)
 	l.Node = "b"
 	if err := l.SetMirror(b.ctx, mirror); err != nil {
 		t.Fatal(err)

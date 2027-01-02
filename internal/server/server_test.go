@@ -38,6 +38,43 @@ type env struct {
 	reply func(dir, prompt string) any
 }
 
+// emptyLedger is a ledger just after ledger.Init, which runs about 20 git commands. Every test
+// starts from a copy of it.
+var emptyLedger string
+
+func TestMain(m *testing.M) {
+	os.Exit(func() int {
+		dir, err := os.MkdirTemp("", "norman-server-test-*")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		defer os.RemoveAll(dir)
+		// newEnv sets these for each test, too late for the ledger made here.
+		os.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+		os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		emptyLedger = filepath.Join(dir, "ledger.git")
+		l, err := ledger.Init(context.Background(), emptyLedger, "/bin/true", time.Now())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		l.Repo.Close()
+		return m.Run()
+	}())
+}
+
+func newLedger(ctx context.Context, path string) (*ledger.Ledger, error) {
+	if err := os.CopyFS(path, os.DirFS(emptyLedger)); err != nil {
+		return nil, err
+	}
+	// The hooks name the path of their ledger.
+	if err := ledger.WriteHooks(path, "/bin/true"); err != nil {
+		return nil, err
+	}
+	return ledger.Open(ctx, path)
+}
+
 var resultPathRe = regexp.MustCompile(`(/\S+)/result\.json`)
 
 func newEnv(t *testing.T) *env {
@@ -53,10 +90,11 @@ func newEnv(t *testing.T) *env {
 	}
 	t.Setenv("PATH", ghqBin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx := context.Background()
-	l, err := ledger.Init(ctx, filepath.Join(t.TempDir(), "ledger.git"), "/bin/true", time.Now())
+	l, err := newLedger(ctx, filepath.Join(t.TempDir(), "ledger.git"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(l.Repo.Close)
 	e := &env{t: t, ctx: ctx, l: l, fake: herdr.NewFake(), state: t.TempDir()}
 	e.fake.OnPrompt = func(p *herdr.FakePane, text string) {
 		m := resultPathRe.FindStringSubmatch(text)
@@ -2772,6 +2810,7 @@ func TestRetryDuringCleanIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cli.Repo.Close)
 	retried := make(chan error, 1)
 	e.srv.H = &retryDuringClose{Herdr: e.fake, fn: func() { go func() { retried <- ops.Retry(e.ctx, cli, id) }() }}
 	err = e.srv.Clean(e.ctx, id, time.Time{})

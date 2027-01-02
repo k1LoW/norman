@@ -129,6 +129,7 @@ func TestSharedInterruptedApproveGivesTheClaimBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(cli.Repo.Close)
 	cli.Node = "a"
 	// The fetch after the claim hangs, as over a slow network.
 	dir := t.TempDir()
@@ -283,6 +284,7 @@ func TestIssueLockWaitStopsOnCtrlC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(other.Repo.Close)
 	unlock, err := other.LockIssues(e.ctx)
 	if err != nil {
 		t.Fatal(err)
